@@ -1413,6 +1413,7 @@ async function appendJournalRecordAsync(
 
 export class SessionStore {
   private readonly sessionsDir: string;
+  private readonly subagentIndexDir: string;
   private readonly lockTimeoutMs: number;
   private readonly lockStaleMs: number;
   private readonly journalMaxBytes: number;
@@ -1426,9 +1427,11 @@ export class SessionStore {
   private readonly sessionOpQueues = new Map<string, Promise<void>>();
   private readonly deleteEpochs = new Map<string, number>();
   private sessionsDirReady = false;
+  private subagentIndexInitialization?: Promise<void>;
 
   constructor(dataDir: string, options: SessionStoreOptions = {}) {
     this.sessionsDir = path.join(dataDir, "sessions");
+    this.subagentIndexDir = path.join(this.sessionsDir, ".subagents-v1");
     this.lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
     this.lockStaleMs = options.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
     this.journalMaxBytes = options.journalMaxBytes ?? DEFAULT_JOURNAL_MAX_BYTES;
@@ -1440,7 +1443,10 @@ export class SessionStore {
 
   private async ensureSessionsDirAsync(): Promise<void> {
     if (this.sessionsDirReady) return;
-    await fs.promises.mkdir(this.sessionsDir, { recursive: true });
+    const created = await fs.promises.mkdir(this.sessionsDir, { recursive: true });
+    if (created !== undefined) {
+      await this.markSubagentIndexReadyAsync().catch(() => {});
+    }
     this.sessionsDirReady = true;
   }
 
@@ -2291,6 +2297,10 @@ export class SessionStore {
       if (!SESSION_ID_PATTERN.test(id)) continue;
       ids.push(id);
     }
+    return await this.listSummariesAsync(ids, existingFiles);
+  }
+
+  private async listSummariesAsync(ids: readonly string[], existingFiles?: ReadonlySet<string>): Promise<SessionSummary[]> {
     const sessions: SessionSummary[] = [];
     const concurrency = Math.min(16, Math.max(1, ids.length));
     let nextIndex = 0;
@@ -2302,7 +2312,7 @@ export class SessionStore {
         try {
           sessions.push(
             await this.readSummaryAsync(id, {
-              hasSummary: existingFiles.has(`${id}.json.meta`),
+              hasSummary: existingFiles?.has(`${id}.json.meta`),
             }),
           );
         } catch (error) {
@@ -2325,10 +2335,91 @@ export class SessionStore {
     return sessions;
   }
 
+  private async markSubagentIndexReadyAsync(): Promise<void> {
+    await fs.promises.mkdir(this.subagentIndexDir, { recursive: true });
+    await fs.promises.writeFile(path.join(this.subagentIndexDir, ".ready-v2"), "", { flag: "a", mode: 0o600 });
+  }
+
+  private async addSubagentIndexEntryAsync(parentId: string | undefined, id: string): Promise<void> {
+    if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
+    await this.writeSubagentIndexMarkerAsync(parentId, id);
+  }
+
+  private async writeSubagentIndexMarkerAsync(group: string, id: string): Promise<void> {
+    const directory = path.join(this.subagentIndexDir, group);
+    const marker = path.join(directory, id);
+    await fs.promises.mkdir(directory, { recursive: true });
+    await fs.promises.writeFile(marker, "", { flag: "a", mode: 0o600 });
+    if (this.snapshotFsync) {
+      await syncParentDirAsync(marker);
+      await syncParentDirAsync(directory);
+      await syncParentDirAsync(this.subagentIndexDir);
+    }
+  }
+
+  private async removeSubagentIndexEntryAsync(parentId: string | undefined, id: string): Promise<void> {
+    if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
+    // Lookups also verify ownership, so a failed cleanup can only leave an unused marker.
+    await fs.promises.unlink(path.join(this.subagentIndexDir, parentId, id)).catch(() => {});
+  }
+
+  private async initializeSubagentIndexAsync(): Promise<void> {
+    try {
+      await fs.promises.access(path.join(this.subagentIndexDir, ".ready-v2"));
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    // Legacy sessions predate the index. Concurrent saves write their entries
+    // before committing the session, and concurrent migrations are idempotent.
+    for (const session of await this.listAsync()) {
+      await this.addSubagentIndexEntryAsync(session.subagentParentSessionId, session.id);
+      if (session.corrupt === true) await this.writeSubagentIndexMarkerAsync(".unresolved", session.id);
+    }
+    await this.markSubagentIndexReadyAsync();
+  }
+
+  private async readSubagentIndexGroupAsync(group: string): Promise<string[]> {
+    try {
+      const names = await fs.promises.readdir(path.join(this.subagentIndexDir, group));
+      return names.filter((id) => SESSION_ID_PATTERN.test(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  async listSubagentSessionsAsync(parentId: string): Promise<SessionSummary[]> {
+    if (!SESSION_ID_PATTERN.test(parentId)) return [];
+    let ids: string[];
+    let unresolved: Set<string>;
+    try {
+      this.subagentIndexInitialization ??= this.initializeSubagentIndexAsync().finally(() => {
+        this.subagentIndexInitialization = undefined;
+      });
+      await this.subagentIndexInitialization;
+      // Read unresolved IDs first so concurrent repair cannot move an ID past both reads.
+      unresolved = new Set(await this.readSubagentIndexGroupAsync(".unresolved"));
+      ids = await this.readSubagentIndexGroupAsync(parentId);
+    } catch {
+      return (await this.listAsync()).filter((session) => session.subagentParentSessionId === parentId);
+    }
+    const summaries = await this.listSummariesAsync([...new Set([...ids, ...unresolved])]);
+    for (const session of summaries) {
+      if (!unresolved.has(session.id) || session.corrupt === true) continue;
+      try {
+        await this.addSubagentIndexEntryAsync(session.subagentParentSessionId, session.id);
+        await fs.promises.unlink(path.join(this.subagentIndexDir, ".unresolved", session.id));
+      } catch {
+        // Retry the repair on a later lookup if the marker could not be moved.
+      }
+    }
+    return summaries.filter((session) => session.subagentParentSessionId === parentId);
+  }
+
   async deleteSubagentSessionsAsync(parentId: string, retainedIds: ReadonlySet<string> = new Set()): Promise<void> {
-    if (!SESSION_ID_PATTERN.test(parentId)) return;
-    for (const child of await this.listAsync()) {
-      if (child.subagentParentSessionId === parentId && !retainedIds.has(child.id)) {
+    for (const child of await this.listSubagentSessionsAsync(parentId)) {
+      if (!retainedIds.has(child.id)) {
         await this.deleteAsync(child.id);
       }
     }
@@ -2344,6 +2435,10 @@ export class SessionStore {
         return false;
       }
       return await this.withLockAsync(id, async () => {
+        const summary = await this.tryReadCachedSummaryAsync(id);
+        const parentId = summary === undefined
+          ? (await this.readCompositeLockedAsync(id, false, false).catch(() => undefined))?.state.subagentParentSessionId
+          : summary.subagentParentSessionId;
         let removed = false;
         try {
           await fs.promises.unlink(this.snapshotPath(id));
@@ -2362,6 +2457,8 @@ export class SessionStore {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
         await Promise.all([
+          this.removeSubagentIndexEntryAsync(parentId, id),
+          fs.promises.unlink(path.join(this.subagentIndexDir, ".unresolved", id)).catch(() => {}),
           fs.promises.rm(path.join(this.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
           fs.promises.rm(this.cursorChunkDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.attachmentDir(id), { recursive: true, force: true }),
@@ -2421,6 +2518,7 @@ export class SessionStore {
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
+        await this.addSubagentIndexEntryAsync(snapshotSession.subagentParentSessionId, id);
         await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.snapshotFsync, false);
         await this.rememberCommittedSaveAsync(id, snapshotSession, fingerprints, 0, generation, null);
         return;
@@ -2489,6 +2587,12 @@ export class SessionStore {
         ...storedDiff,
         ...(compactForAttachments ? { compactAttachments: true } : {}),
       };
+      const previousParentId = entry.meta.subagentParentSessionId;
+      const parentChanged = previousParentId !== snapshotSession.subagentParentSessionId;
+      if (parentChanged) {
+        // Keep the old marker in case journal recovery restores the previous owner.
+        await this.addSubagentIndexEntryAsync(snapshotSession.subagentParentSessionId, id);
+      }
       const appendFailure = await appendJournalRecordAsync(journalPath, `${JSON.stringify(record)}\n`);
       if (appendFailure !== undefined) {
         if (appendFailure.restored) {
@@ -2527,6 +2631,9 @@ export class SessionStore {
           finalJournalStat = await this.compactJournalAsync(id, stored, nextGeneration);
           generation = nextGeneration;
           committedRecords = 0;
+          if (finalJournalStat === null && parentChanged && typeof previousParentId === "string") {
+            await this.removeSubagentIndexEntryAsync(previousParentId, id);
+          }
         } catch {
           // The journal append already committed this save.
         }

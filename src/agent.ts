@@ -4094,8 +4094,8 @@ export class HarnessCore {
     }
     const candidateIds = new Set<string>(session.subagents?.keys() ?? []);
     try {
-      for (const child of await this.store.listAsync()) {
-        if (child.subagentParentSessionId === session.id) candidateIds.add(child.id);
+      for (const child of await this.store.listSubagentSessionsAsync(session.id)) {
+        candidateIds.add(child.id);
       }
     } catch {
       // Fall back to in-memory candidates if store listing fails.
@@ -5065,7 +5065,7 @@ export class HarnessCore {
   private async loadStoredSubagents(session: AgentSession): Promise<void> {
     if (session.storedSubagentsLoaded === true) return;
     try {
-      const summaries = await this.store.listAsync();
+      const summaries = await this.store.listSubagentSessionsAsync(session.id);
       const { cache, orphanedUndoneIds } = this.partitionStoredSubagents(session, summaries);
       for (const id of orphanedUndoneIds) {
         try {

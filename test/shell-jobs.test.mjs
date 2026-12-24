@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
@@ -334,6 +335,156 @@ test("clipped shell output is searchable after reloading and follows a fork inde
   }
 });
 
+test("a slow shell log write backpressures only its own pipe", { timeout: 15_000 }, async (t) => {
+  const workspace = tempDir("shell-backpressure-ws");
+  const dataDir = tempDir("shell-backpressure-data");
+  const firstWrite = Promise.withResolvers();
+  const releaseWrite = Promise.withResolvers();
+  const stderrReceived = Promise.withResolvers();
+  const controller = new AbortController();
+  const stopped = new Promise((_, reject) => {
+    t.signal.addEventListener("abort", () => reject(t.signal.reason), { once: true });
+  });
+  let running;
+  try {
+    const stdout = "α".repeat(350_000) + "stdout end";
+    const stderr = "β".repeat(180_000) + "stderr end";
+    const shellOutputDirectory = new SessionStore(dataDir).shellOutputDirectory("source");
+    const open = fs.promises.open;
+    t.mock.method(fs.promises, "open", async (...args) => {
+      const file = await open(...args);
+      if (typeof args[0] === "string" && path.basename(args[0]) === "stdout.log") {
+        const write = file.write.bind(file);
+        file.write = async (...writeArgs) => {
+          firstWrite.resolve();
+          await releaseWrite.promise;
+          return await write(...writeArgs);
+        };
+      }
+      return file;
+    });
+    const context = {
+      workspace: new Workspace(workspace),
+      config: makeConfig(dataDir),
+      signal: controller.signal,
+    };
+    let stdoutSeen = 0;
+    let stderrSeen = 0;
+    running = executeTool("run_snippet", {
+      language: "node",
+      content: `
+        const { write } = require("node:fs");
+        const output = Buffer.from("α".repeat(350_000) + "stdout end");
+        function writeNext(offset) {
+          if (offset === output.length) return;
+          write(1, output, offset, output.length - offset, (error, bytes) => {
+            if (error) throw error;
+            writeNext(offset + bytes);
+          });
+        }
+        writeNext(0);
+        setTimeout(() => process.stderr.write("β".repeat(180_000) + "stderr end"), 150);
+      `,
+    }, {
+      ...context, shellOutputDirectory,
+      onOutput: (stream, text) => {
+        if (stream === "stdout") stdoutSeen += text.length;
+        else stderrSeen += text.length;
+        if (stderrSeen === stderr.length) stderrReceived.resolve();
+      },
+    });
+    await Promise.race([firstWrite.promise, stopped]);
+    const blockedAt = stdoutSeen;
+    const other = await executeTool("run_snippet", { language: "node", content: 'console.log("ready")' }, context);
+    assert.equal(other.rawOutput.stdout.trim(), "ready");
+    await Promise.race([stderrReceived.promise, stopped]);
+    assert.equal(stdoutSeen, blockedAt);
+    assert.ok(blockedAt < stdout.length);
+    releaseWrite.resolve();
+    const result = await running;
+    assert.equal(result.isError, false);
+    const saved = path.join(shellOutputDirectory, result.rawOutput.output_id);
+    assert.equal(await fs.promises.readFile(path.join(saved, "stdout.log"), "utf8"), stdout);
+    assert.equal(await fs.promises.readFile(path.join(saved, "stderr.log"), "utf8"), stderr);
+  } finally {
+    releaseWrite.resolve();
+    controller.abort();
+    await Promise.race([running?.catch(() => {}), delay(2500, undefined, { ref: false })]);
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("stalled log writes cannot hold up a shell timeout, cancellation, or successful exit", { timeout: 20_000 }, async (t) => {
+  const workspace = tempDir("shell-stalled-ws");
+  const dataDir = tempDir("shell-stalled-data");
+  const gates = new Map();
+  const open = fs.promises.open;
+  const rm = fs.promises.rm;
+  t.mock.method(fs.promises, "open", async (...args) => {
+    const file = await open(...args);
+    const gate = typeof args[0] === "string" ? gates.get(path.dirname(path.dirname(args[0]))) : undefined;
+    if (gate !== undefined && path.basename(args[0]) === "stdout.log") {
+      const write = file.write.bind(file);
+      file.write = async (...writeArgs) => {
+        gate.started.resolve();
+        await gate.release.promise;
+        return await write(...writeArgs);
+      };
+    }
+    return file;
+  });
+  t.mock.method(fs.promises, "rm", async (...args) => {
+    await rm(...args);
+    if (typeof args[0] === "string") gates.get(path.dirname(args[0]))?.cleaned.resolve();
+  });
+
+  try {
+    for (const outcome of ["timeout", "cancel", "exit"]) {
+      const shellOutputDirectory = path.join(dataDir, outcome);
+      const gate = { started: Promise.withResolvers(), release: Promise.withResolvers(), cleaned: Promise.withResolvers() };
+      gates.set(shellOutputDirectory, gate);
+      const controller = new AbortController();
+      const running = executeTool("run_snippet", {
+        language: "node",
+        content: outcome === "exit"
+          ? 'process.stdout.write("x".repeat(30_000));'
+          : 'process.stdout.write("x".repeat(300_000)); setTimeout(() => {}, 30_000);',
+        timeout_ms: outcome === "timeout" ? 2000 : 10_000,
+      }, {
+        workspace: new Workspace(workspace), config: makeConfig(dataDir), signal: controller.signal, shellOutputDirectory,
+      });
+      const result = running.then((value) => ({ value }), (error) => ({ error }));
+      try {
+        await Promise.race([gate.started.promise, delay(5000, undefined, { ref: false }).then(() => assert.fail("log write never started"))]);
+        if (outcome === "cancel") controller.abort();
+        const finished = await Promise.race([
+          result,
+          delay(5500, undefined, { ref: false }).then(() => assert.fail(`shell ${outcome} waited for the stalled write`)),
+        ]);
+        if (outcome === "cancel") {
+          assert.equal(finished.error?.name, "AbortError");
+        } else {
+          assert.equal(finished.value.rawOutput.timedOut, outcome === "timeout");
+          assert.equal(finished.value.rawOutput.output_id, undefined);
+          assert.match(finished.value.output, /clipped shell output could not be saved/u);
+        }
+      } finally {
+        controller.abort();
+        gate.release.resolve();
+        await Promise.race([
+          Promise.all([result, gate.cleaned.promise]),
+          delay(3000, undefined, { ref: false }).then(() => assert.fail("stalled log was not cleaned up")),
+        ]);
+      }
+      assert.deepEqual(await fs.promises.readdir(shellOutputDirectory), []);
+    }
+  } finally {
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
 test("saved shell output caps each stream separately and reports omitted bytes after a fork", async () => {
   const workspace = tempDir("saved-shell-limit-ws");
   const dataDir = tempDir("saved-shell-limit-data");
@@ -433,8 +584,9 @@ test("saved shell output pages within long lines and returns every match with co
     const capture = new ShellOutputCapture(shellOutputDirectory);
     const prefix = `${"x".repeat(1999)}😀${"y".repeat(65_533 - 2003)}`;
     const longLine = `${prefix}MATCH first-following-context ${"z".repeat(600)}MATCH second-following-context`;
-    capture.append("stdout", `${longLine}\r\n\r\nlast line`);
-    const { id } = capture.finish(true);
+    await capture.append("stdout", `${longLine}\r\n\r\nlast line`);
+    const { id } = await capture.finish(true, new AbortController().signal);
+    await capture.discard();
     const context = {
       workspace: new Workspace(workspace), config: makeConfig(dataDir), signal: new AbortController().signal, shellOutputDirectory,
     };
@@ -472,14 +624,14 @@ test("saved shell output pages within long lines and returns every match with co
 
     const incomplete = new ShellOutputCapture(shellOutputDirectory);
     try {
-      incomplete.append("stdout", "pending batch ".repeat(20_000));
+      await incomplete.append("stdout", "pending batch ".repeat(20_000));
       const partialId = fs.readdirSync(shellOutputDirectory).find((name) => name !== id);
       assert.match(partialId, /^[a-f0-9]{32}$/u);
       assert.match((await read({ output_id: partialId })).output, /not found in this session/u);
       await store.copyShellOutputAsync("probe", "copied");
       assert.deepEqual(fs.readdirSync(store.shellOutputDirectory("copied")), [id]);
     } finally {
-      incomplete.discard();
+      await incomplete.discard();
     }
   } finally {
     removeDir(workspace);

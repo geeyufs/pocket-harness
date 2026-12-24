@@ -22,7 +22,8 @@ interface BufferedStream {
   bytes: number;
   acceptedBytes: number;
   truncated?: true;
-  fd?: number;
+  file?: fs.promises.FileHandle;
+  pending?: Promise<void>;
 }
 
 export class ShellOutputCapture {
@@ -32,6 +33,8 @@ export class ShellOutputCapture {
     stdout: { bytes: 0, acceptedBytes: 0 },
     stderr: { bytes: 0, acceptedBytes: 0 },
   };
+  private opening?: Promise<void>;
+  private discarding?: Promise<void>;
   private started = false;
   private failed = false;
 
@@ -39,8 +42,8 @@ export class ShellOutputCapture {
     this.outputDirectory = path.join(directory, this.id);
   }
 
-  append(stream: ShellOutputStream, text: string): void {
-    if (this.failed) return;
+  append(stream: ShellOutputStream, text: string): Promise<void> | undefined {
+    if (this.failed || this.discarding !== undefined) return;
     const state = this.streams[stream];
     if (state.truncated || text.length === 0) return;
     try {
@@ -58,86 +61,104 @@ export class ShellOutputCapture {
         length = input.length;
       }
       state.acceptedBytes += length;
-      for (let offset = 0; offset < length;) {
-        const count = Math.min(length - offset, BATCH_BYTES - state.bytes);
-        const size = state.bytes + count;
-        const capacity = state.buffer?.length ?? 0;
-        if (size > capacity) {
-          const expanded = Buffer.allocUnsafe(Math.min(BATCH_BYTES, Math.max(size, capacity * 2, 4096)));
-          state.buffer?.copy(expanded, 0, 0, state.bytes);
-          state.buffer = expanded;
-        }
-        input.copy(state.buffer!, state.bytes, offset, offset + count);
-        state.bytes = size;
-        offset += count;
-        if (size === BATCH_BYTES) this.flush(stream);
-      }
+      const write = state.pending === undefined
+        ? this.buffer(stream, input, 0, length)
+        : state.pending.then(() => this.buffer(stream, input, 0, length));
+      if (write === undefined) return;
+      const pending = write.catch(() => { this.failed = true; }).finally(() => {
+        if (state.pending === pending) delete state.pending;
+      });
+      state.pending = pending;
+      return pending;
     } catch {
       this.failed = true;
-      this.discard();
     }
   }
 
-  finish(clipped: boolean): { id: string; truncatedStreams: ShellOutputStream[] } | undefined {
-    if (!clipped || this.failed) {
-      this.discard();
-      return undefined;
+  private buffer(stream: ShellOutputStream, input: Buffer, offset: number, length: number): Promise<void> | undefined {
+    if (this.failed || this.discarding !== undefined || offset >= length) return;
+    const state = this.streams[stream];
+    const count = Math.min(length - offset, BATCH_BYTES - state.bytes);
+    const size = state.bytes + count;
+    const capacity = state.buffer?.length ?? 0;
+    if (size > capacity) {
+      const expanded = Buffer.allocUnsafe(Math.min(BATCH_BYTES, Math.max(size, capacity * 2, 4096)));
+      state.buffer?.copy(expanded, 0, 0, state.bytes);
+      state.buffer = expanded;
     }
+    input.copy(state.buffer!, state.bytes, offset, offset + count);
+    state.bytes = size;
+    if (size === BATCH_BYTES) {
+      return this.flush(stream).then(() => this.buffer(stream, input, offset + count, length));
+    }
+  }
+
+  async finish(clipped: boolean, signal: AbortSignal): Promise<{ id: string; truncatedStreams: ShellOutputStream[] } | undefined> {
+    let published = false;
     try {
-      for (const stream of STREAMS) this.flush(stream);
-      for (const stream of STREAMS) this.close(stream);
+      if (!clipped || signal.aborted || this.discarding !== undefined) return;
+      await Promise.all(STREAMS.map((stream) => this.streams[stream].pending));
+      if (this.failed || signal.aborted) return;
+      const writes = await Promise.allSettled(STREAMS.map((stream) => this.flush(stream)));
+      if (writes.some((write) => write.status === "rejected")) return;
+      for (const stream of STREAMS) await this.close(stream);
       const truncatedStreams = STREAMS.filter((stream) => this.streams[stream].truncated);
       for (const stream of truncatedStreams) {
-        fs.writeFileSync(path.join(this.outputDirectory, SHELL_OUTPUT_TRUNCATION_FILES[stream]), "", { flag: "wx", mode: 0o600 });
+        await fs.promises.writeFile(path.join(this.outputDirectory, SHELL_OUTPUT_TRUNCATION_FILES[stream]), "", { flag: "wx", mode: 0o600 });
       }
       // Publish only after both streams are closed. Renaming a directory on
       // Windows can fail while an indexer has a handle to one of its files.
-      fs.writeFileSync(path.join(this.outputDirectory, SHELL_OUTPUT_COMPLETE_FILE), "", { flag: "wx", mode: 0o600 });
+      if (signal.aborted) return;
+      await fs.promises.writeFile(path.join(this.outputDirectory, SHELL_OUTPUT_COMPLETE_FILE), "", { flag: "wx", mode: 0o600 });
+      if (signal.aborted) return;
+      published = true;
       this.started = false;
       return { id: this.id, truncatedStreams };
     } catch {
-      this.discard();
+      // Keep the command result on storage failure.
       return undefined;
+    } finally {
+      if (!published) await this.discard();
     }
   }
 
-  discard(): void {
-    for (const stream of STREAMS) {
-      const state = this.streams[stream];
-      delete state.buffer;
-      state.bytes = 0;
-      state.acceptedBytes = 0;
-      delete state.truncated;
-      try { this.close(stream); } catch { /* Keep the command result on storage failure. */ }
-    }
-    if (this.started) {
-      try { fs.rmSync(this.outputDirectory, { recursive: true, force: true }); } catch { /* Session deletion also removes incomplete logs. */ }
-      this.started = false;
-    }
+  discard(): Promise<void> {
+    this.discarding ??= this.removeOutput();
+    return this.discarding;
   }
 
-  private close(stream: ShellOutputStream): void {
+  private async removeOutput(): Promise<void> {
+    await Promise.all(STREAMS.map((stream) => this.streams[stream].pending));
+    await Promise.allSettled(STREAMS.map((stream) => this.close(stream)));
+    for (const stream of STREAMS) delete this.streams[stream].buffer;
+    if (!this.started) return;
+    await fs.promises.rm(this.outputDirectory, { recursive: true, force: true }).catch(() => {});
+  }
+
+  private async close(stream: ShellOutputStream): Promise<void> {
     const state = this.streams[stream];
-    if (state.fd === undefined) return;
-    const fd = state.fd;
-    delete state.fd;
-    fs.closeSync(fd);
+    const file = state.file;
+    delete state.file;
+    await file?.close();
   }
 
-  private flush(stream: ShellOutputStream): void {
+  private async openDirectory(): Promise<void> {
+    await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    if (!(await fs.promises.lstat(this.directory)).isDirectory()) throw new Error("Invalid shell output directory.");
+    await fs.promises.mkdir(this.outputDirectory, { mode: 0o700 });
+    this.started = true;
+  }
+
+  private async flush(stream: ShellOutputStream): Promise<void> {
     const state = this.streams[stream];
     if (state.bytes === 0) return;
-    if (!this.started) {
-      fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-      if (!fs.lstatSync(this.directory).isDirectory()) throw new Error("Invalid shell output directory.");
-      fs.mkdirSync(this.outputDirectory, { mode: 0o700 });
-      this.started = true;
-    }
-    state.fd ??= fs.openSync(path.join(this.outputDirectory, `${stream}.log`), "wx", 0o600);
+    this.opening ??= this.openDirectory();
+    await this.opening;
+    state.file ??= await fs.promises.open(path.join(this.outputDirectory, `${stream}.log`), "wx", 0o600);
     for (let offset = 0; offset < state.bytes;) {
-      const written = fs.writeSync(state.fd, state.buffer!, offset, state.bytes - offset);
-      if (written === 0) throw new Error("Shell log write made no progress.");
-      offset += written;
+      const { bytesWritten } = await state.file.write(state.buffer!, offset, state.bytes - offset);
+      if (bytesWritten === 0) throw new Error("Shell log write made no progress.");
+      offset += bytesWritten;
     }
     state.bytes = 0;
   }

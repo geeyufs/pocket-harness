@@ -1152,12 +1152,21 @@ function toInternalError(error: unknown): Error {
 }
 
 const SESSION_LIST_PAGE_SIZE = 50;
+const SESSION_LIST_SNAPSHOT_LIMIT = 8;
+const SESSION_LIST_SNAPSHOT_TTL_MS = 2 * 60_000;
+const SESSION_LIST_CURSOR = /^(?:([0-9a-f]{32}):)?([0-9]+)$/u;
 
 export function createAcpApp(
   config: HarnessConfig,
   options?: { forceFullAccess?: boolean },
 ): { app: acp.AgentApp; close: () => void } {
   const store = new SessionStore(config.dataDir);
+  const sessionListSnapshots = new Map<string, {
+    cwd: string | undefined;
+    archived: acp.SessionArchiveFilter;
+    expiresAt: number;
+    sessions: acp.SessionInfo[];
+  }>();
   const catalog = new ModelCatalog(config, (message) => debugLog(config, message));
   const core = new HarnessCore(config, store, catalog, options);
   const mcpManager = new McpManager((message) => debugLog(config, message));
@@ -2337,37 +2346,49 @@ export function createAcpApp(
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path.");
       }
       let offset = 0;
+      let snapshotId: string | undefined;
       const cursor = context.params.cursor;
       if (cursor !== undefined && cursor !== null) {
-        if (typeof cursor !== "string" || !/^\d+$/u.test(cursor)) {
+        const match = typeof cursor === "string" ? SESSION_LIST_CURSOR.exec(cursor) : null;
+        if (match === null || match[0] !== cursor || !Number.isSafeInteger(Number(match[2]))) {
           throw acp.RequestError.invalidParams({ cursor }, "Invalid session list cursor.");
         }
-        offset = Number(cursor);
+        snapshotId = match[1];
+        offset = Number(match[2]);
       }
-      const targetCwdKey = typeof cwd === "string" ? sessionCwdKey(cwd) : undefined;
-      const cwdKeyCache = targetCwdKey === undefined ? undefined : new Map<string, string>();
-      const cachedCwdKey = (value: string): string => {
-        let key = cwdKeyCache!.get(value);
-        if (key === undefined) {
-          key = sessionCwdKey(value);
-          cwdKeyCache!.set(value, key);
+      const requestedCwd = cwd ?? undefined;
+      const now = Date.now();
+      for (const [id, entry] of sessionListSnapshots) {
+        if (entry.expiresAt <= now) sessionListSnapshots.delete(id);
+      }
+      const snapshot = snapshotId === undefined ? undefined : sessionListSnapshots.get(snapshotId);
+      let all: acp.SessionInfo[];
+      if (snapshotId !== undefined) {
+        if (snapshot === undefined || snapshot.cwd !== requestedCwd || snapshot.archived !== archived) {
+          throw acp.RequestError.invalidParams({ cursor }, "Session list cursor is unavailable. Restart from the first page.");
         }
-        return key;
-      };
-      const all = (await store.listAsync()).filter((session) => {
-        if (session.subagentParentSessionId !== undefined) return false;
-        if (archived === "exclude" && session.archived === true) return false;
-        if (archived === "only" && session.archived !== true) return false;
-        if (targetCwdKey === undefined) return true;
-        if (session.corrupt === true && session.cwd === "") return true;
-        return cachedCwdKey(session.cwd) === targetCwdKey;
-      });
-      const page = all.slice(offset, offset + SESSION_LIST_PAGE_SIZE);
-      const nextOffset = offset + page.length;
-      return {
-        sessions: page.map((session) => ({
+        all = snapshot.sessions;
+      } else {
+        const targetCwdKey = requestedCwd === undefined ? undefined : sessionCwdKey(requestedCwd);
+        const cwdKeyCache = new Map<string, string>();
+        const cachedCwdKey = (value: string): string => {
+          let key = cwdKeyCache.get(value);
+          if (key === undefined) {
+            key = sessionCwdKey(value);
+            cwdKeyCache.set(value, key);
+          }
+          return key;
+        };
+        all = (await store.listAsync()).filter((session) => {
+          if (session.subagentParentSessionId !== undefined) return false;
+          if (archived === "exclude" && session.archived === true) return false;
+          if (archived === "only" && session.archived !== true) return false;
+          if (targetCwdKey === undefined) return true;
+          if (session.corrupt === true && session.cwd === "") return true;
+          return cachedCwdKey(session.cwd) === targetCwdKey;
+        }).map((session) => ({
           sessionId: session.id,
-          cwd: session.cwd || (typeof cwd === "string" ? cwd : process.cwd()),
+          cwd: session.cwd || requestedCwd || process.cwd(),
           ...(session.additionalDirectories.length > 0
             ? { additionalDirectories: session.additionalDirectories }
             : {}),
@@ -2377,8 +2398,26 @@ export function createAcpApp(
           ...(session.corrupt === true
             ? { _meta: { corrupt: true, error: session.error } }
             : {}),
-        })),
-        ...(nextOffset < all.length ? { nextCursor: String(nextOffset) } : {}),
+        }));
+        // Numeric legacy offsets still apply to a fresh listing.
+        if (offset + SESSION_LIST_PAGE_SIZE < all.length) {
+          if (sessionListSnapshots.size >= SESSION_LIST_SNAPSHOT_LIMIT) {
+            sessionListSnapshots.delete(sessionListSnapshots.keys().next().value!);
+          }
+          snapshotId = NodeCrypto.randomUUID().replaceAll("-", "");
+          sessionListSnapshots.set(snapshotId, {
+            cwd: requestedCwd,
+            archived,
+            expiresAt: Date.now() + SESSION_LIST_SNAPSHOT_TTL_MS,
+            sessions: all,
+          });
+        }
+      }
+      const page = all.slice(offset, offset + SESSION_LIST_PAGE_SIZE);
+      const nextOffset = offset + page.length;
+      return {
+        sessions: page,
+        ...(snapshotId !== undefined && nextOffset < all.length ? { nextCursor: `${snapshotId}:${nextOffset}` } : {}),
       };
     })
     .onRequest("session/status", (context) => {
@@ -2725,6 +2764,7 @@ export function createAcpApp(
     app,
     close: () => {
       catalog.dispose();
+      sessionListSnapshots.clear();
       for (const controller of suggestionJobs.values()) controller.abort();
       suggestionJobs.clear();
       visibleSuggestions.clear();

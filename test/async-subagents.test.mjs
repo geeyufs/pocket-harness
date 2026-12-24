@@ -811,6 +811,7 @@ test("unread background completion notice appears on next turn and clears after 
     // subagent_cancel timeout returns early instead of hanging forever
     assert.equal(await core.prompt(session, { text: "Test cancel timeout" }, host, new AbortController().signal), "end_turn");
     releaseCancelTool?.();
+    await Promise.allSettled([...session.subagents.values()].map((child) => child.runPromise));
   } finally {
     releaseTool?.();
     releaseCancelTool?.();
@@ -1267,6 +1268,7 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
     const store = new SessionStore(root, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(server.address().port, root), store);
     session = await core.newSession(root);
+    const parentAbort = new AbortController();
     session.mcpTools = [
       {
         modelName: "sticky_pa",
@@ -1279,7 +1281,8 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
           type: "function",
           function: { name: "sticky_pa", description: "Blocks until released", parameters: { type: "object" } },
         },
-        call: async () => {
+        call: async (_args, signal) => {
+          signal.addEventListener("abort", () => queueMicrotask(() => parentAbort.abort()), { once: true });
           stickyStartedResolve();
           await new Promise((resolve) => {
             releaseSticky = resolve;
@@ -1303,8 +1306,6 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
     assert.equal(await core.prompt(session, { text: "Start sticky" }, host, new AbortController().signal), "end_turn");
     await stickyStarted;
     assert.ok(stickyId);
-    const parentAbort = new AbortController();
-    setTimeout(() => parentAbort.abort(), 40);
     assert.equal(
       await core.prompt(session, { text: "Cancel sticky and abort parent" }, host, parentAbort.signal),
       "cancelled",
@@ -1823,7 +1824,7 @@ test("reloading a parent session preserves failed and cancelled subagent states 
   }
 });
 
-test("saved sessions are not scanned for a new thread and never block a reopened one", async () => {
+test("the first normal prompt in a reopened session looks up only its stored subagents", async () => {
   const root = tempDir();
   const server = http.createServer(async (request, response) => {
     for await (const _chunk of request) { /* The request body does not matter here. */ }
@@ -1832,11 +1833,11 @@ test("saved sessions are not scanned for a new thread and never block a reopened
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const store = new SessionStore(path.join(root, "data"));
-    const scans = { listAsync: 0 };
-    const originalListAsync = store.listAsync.bind(store);
-    store.listAsync = (...args) => {
-      scans.listAsync += 1;
-      return originalListAsync(...args);
+    const lookups = [];
+    const listSubagents = store.listSubagentSessionsAsync.bind(store);
+    store.listSubagentSessionsAsync = (parentId) => {
+      lookups.push(parentId);
+      return listSubagents(parentId);
     };
     const core = new HarnessCore(makeConfig(server.address().port, path.join(root, "data")), store);
     const { host } = makeHost();
@@ -1845,7 +1846,7 @@ test("saved sessions are not scanned for a new thread and never block a reopened
     const parent = await core.newSession(root);
     await prompt(parent);
     await prompt(await core.forkSession(parent));
-    assert.deepEqual(scans, { listAsync: 0 });
+    assert.deepEqual(lookups, []);
 
     const child = await core.newSession(root, [], undefined, { subagentParentSessionId: parent.id });
     const reopened = await core.loadSessionAsync(parent.id);
@@ -1853,18 +1854,17 @@ test("saved sessions are not scanned for a new thread and never block a reopened
       await core.prompt(reopened, { text: "/efficient-mode status" }, host, new AbortController().signal),
       "end_turn",
     );
-    assert.deepEqual(scans, { listAsync: 0 });
+    assert.deepEqual(lookups, []);
     await prompt(reopened);
     await prompt(reopened);
-    assert.deepEqual(scans, { listAsync: 1 });
+    assert.deepEqual(lookups, [parent.id]);
     assert.deepEqual([...reopened.storedSubagentSummaries.keys()], [child.id]);
 
     const reopenedForCancel = await core.loadSessionAsync(parent.id);
     const controller = new AbortController();
-    const realListAsync = store.listAsync.bind(store);
-    store.listAsync = async (...args) => {
+    store.listSubagentSessionsAsync = async (parentId) => {
       controller.abort();
-      return await realListAsync(...args);
+      return await listSubagents(parentId);
     };
     assert.equal(
       await core.prompt(reopenedForCancel, { text: "Hello" }, host, controller.signal),

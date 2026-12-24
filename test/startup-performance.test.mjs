@@ -290,7 +290,7 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
   }
 });
 
-test("ACP session/list caches realpath lookups per call and session/load coalesces adjacent replay deltas", async () => {
+test("ACP session/list reuses filtered listings between pages and session/load coalesces replay deltas", async (t) => {
   const fsBuiltin = (await import("node:fs")).default;
   const { syncBuiltinESMExports } = await import("node:module");
   const { createAcpApp } = await import("../dist/acp.js");
@@ -412,6 +412,46 @@ test("ACP session/list caches realpath lookups per call and session/load coalesc
     assert.equal(listed.sessions.length, 5); // 4 ph_list_* + replayId
     // 7 sessions across only 2 unique cwds + 1 target cwd: at most 3 realpath calls instead of 14.
     assert.ok(realpathCalls <= 3, `expected <= 3 realpathSync.native calls, got ${realpathCalls}`);
+
+    await Promise.all(Array.from({ length: 96 }, (_, i) => store.saveAsync({
+      id: `ph_page_${String(i).padStart(3, "0")}`, cwd: workspaceA, additionalDirectories: [],
+      createdAt: now, updatedAt: now, messages: [], transcript: [],
+    })));
+    const scans = t.mock.method(SessionStore.prototype, "listAsync");
+    const list = (cursor, archived) => request("session/list", { cwd: workspaceA, cursor, archived });
+    const first = await list();
+    assert.equal(first.sessions.length, 50);
+    assert.equal(typeof first.nextCursor, "string");
+    await store.updateAsync(first.sessions[0].sessionId, (saved) => { saved.archived = true; });
+    const refreshed = await list();
+    assert.equal(refreshed.sessions.length, 50);
+    assert.equal(refreshed.sessions[0].sessionId, first.sessions[1].sessionId);
+    assert.notEqual(refreshed.nextCursor, first.nextCursor);
+
+    const second = await list(first.nextCursor);
+    const third = await list(second.nextCursor);
+    assert.equal(second.sessions.length, 50);
+    assert.equal(third.sessions.length, 1);
+    assert.equal(third.nextCursor, undefined);
+    assert.equal(new Set([...first.sessions, ...second.sessions, ...third.sessions].map((session) => session.sessionId)).size, 101);
+    assert.deepEqual(await list(first.nextCursor), second);
+    const refreshedSecond = await list(refreshed.nextCursor);
+    assert.equal(refreshedSecond.sessions[0].sessionId, second.sessions[1].sessionId);
+    assert.equal(scans.mock.callCount(), 2);
+    await assert.rejects(list(first.nextCursor, "only"), /Restart from the first page/u);
+    await assert.rejects(list("9007199254740992"), /Invalid session list cursor/u);
+    assert.deepEqual((await list("50")).sessions, refreshedSecond.sessions);
+    assert.equal(scans.mock.callCount(), 3);
+    for (let i = 0; i < 7; i++) await list();
+    await assert.rejects(list(first.nextCursor), /Restart from the first page/u);
+    const oldestRemaining = await list();
+    const readTime = Date.now();
+    const clock = t.mock.method(Date, "now", () => readTime + 120_001);
+    try {
+      await assert.rejects(list(oldestRemaining.nextCursor), /Restart from the first page/u);
+    } finally {
+      clock.mock.restore();
+    }
 
     notifications.length = 0;
     await request("session/load", { sessionId: replayId, cwd: workspaceA, mcpServers: [] });

@@ -7827,10 +7827,12 @@ async function runChildProcess(
   extraEnv?: NodeJS.ProcessEnv,
 ): Promise<{ result: ToolResult; timedOut: boolean }> {
   const maxStreamChars = 200_000;
+  const shutdownGraceMs = 2000;
   const capture = context.shellOutputDirectory === undefined ? undefined : new ShellOutputCapture(context.shellOutputDirectory);
 
   return await new Promise((resolve) => {
     let settled = false;
+    let completing = false;
     let timedOut = false;
     let aborted = false;
     let stdout = "";
@@ -7842,6 +7844,8 @@ async function runChildProcess(
     let spawnError: Error | undefined;
     let abortFallback: NodeJS.Timeout | undefined;
     let timeoutFallback: NodeJS.Timeout | undefined;
+    let captureFallback: NodeJS.Timeout | undefined;
+    let giveUpCapture: (() => void) | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     const stdoutAnsi = createAnsiStreamStripper();
@@ -7859,12 +7863,16 @@ async function runChildProcess(
       code: number | null,
       closeSignal: NodeJS.Signals | null,
       terminationUnconfirmed = false,
+      saved?: Awaited<ReturnType<ShellOutputCapture["finish"]>>,
     ): ToolResult => {
       const exitCode = code ?? (closeSignal ? 128 : null);
       const cleanStdout = stripAnsi(stdout);
       const cleanStderr = stripAnsi(stderr);
       const stdoutText = stdoutTruncated ? cleanStdout.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStdout, SHELL_PREVIEW_STREAM_CHARS);
       const stderrText = stderrTruncated ? cleanStderr.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStderr, SHELL_PREVIEW_STREAM_CHARS);
+      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > SHELL_PREVIEW_STREAM_CHARS;
+      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > SHELL_PREVIEW_STREAM_CHARS;
+      const clipped = stdoutDisplayTruncated || stderrDisplayTruncated;
       const lines: string[] = [];
       if (timedOut) {
         lines.push(
@@ -7877,8 +7885,6 @@ async function runChildProcess(
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
-      const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > SHELL_PREVIEW_STREAM_CHARS;
-      const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > SHELL_PREVIEW_STREAM_CHARS;
       const stdoutRawTruncated = stdoutTruncated || cleanStdout.length > 10_000;
       const stderrRawTruncated = stderrTruncated || cleanStderr.length > 10_000;
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
@@ -7887,8 +7893,6 @@ async function runChildProcess(
       );
       lines.push(`stdout:\n${stdoutText || "(empty)"}${stdoutTruncated ? "\n(earlier stdout truncated)" : ""}`);
       lines.push(`stderr:\n${stderrText || "(empty)"}${stderrTruncated ? "\n(earlier stderr truncated)" : ""}`);
-      const clipped = stdoutDisplayTruncated || stderrDisplayTruncated;
-      const saved = capture?.finish(clipped && !aborted);
       const truncatedStreams = saved?.truncatedStreams ?? [];
       const savedTruncation = truncatedStreams.length > 0
         ? `\nSaved ${truncatedStreams.join(" and ")} reached the ${SHELL_OUTPUT_LIMIT_MIB} MiB limit per stream. Later output was omitted from the log.`
@@ -7925,8 +7929,8 @@ async function runChildProcess(
       clearTimeout(timer);
       if (abortFallback !== undefined) clearTimeout(abortFallback);
       if (timeoutFallback !== undefined) clearTimeout(timeoutFallback);
+      if (captureFallback !== undefined) clearTimeout(captureFallback);
       context.signal.removeEventListener("abort", onAbort);
-      capture?.discard();
       resolve({ result, timedOut });
     };
 
@@ -7934,37 +7938,33 @@ async function runChildProcess(
       timedOut = true;
       terminateProcessTree(child.pid);
       timeoutFallback = setTimeout(() => {
-        if (settled) return;
-        flushStreams();
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finish(buildResult(child.exitCode, child.signalCode, true));
-      }, 2000);
+        if (giveUpCapture !== undefined) giveUpCapture();
+        else void complete(child.exitCode, child.signalCode, true);
+      }, shutdownGraceMs);
       timeoutFallback.unref?.();
     }, timeoutMs);
 
     const onAbort = () => {
       aborted = true;
-      capture?.discard();
-      terminateProcessTree(child.pid);
+      if (!completing) {
+        void capture?.discard();
+        terminateProcessTree(child.pid);
+      }
       abortFallback = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
         finish({
           output: "Error: Command cancelled.",
           isError: true,
           rawOutput: { cancelled: true },
         });
-      }, 2000);
+      }, shutdownGraceMs);
       abortFallback.unref?.();
     };
-    if (context.signal.aborted) {
-      onAbort();
-      return;
-    }
-    context.signal.addEventListener("abort", onAbort, { once: true });
 
-    const appendClean = (stream: "stdout" | "stderr", clean: string): void => {
+    const appendClean = (stream: "stdout" | "stderr", clean: string): Promise<void> | undefined => {
       if (settled || clean.length === 0) return;
-      if (!aborted) capture?.append(stream, clean);
+      const write = !aborted ? capture?.append(stream, clean) : undefined;
       if (stream === "stdout") {
         if (!aborted && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
@@ -7980,37 +7980,82 @@ async function runChildProcess(
           stderrTruncated = true;
         }
       }
+      return write;
     };
-    const appendOutput = (stream: "stdout" | "stderr", text: string): void => {
+    const appendOutput = (stream: "stdout" | "stderr", text: string): Promise<void> | undefined => {
       if (settled || text.length === 0) return;
       const clean = stream === "stdout" ? stdoutAnsi.push(text) : stderrAnsi.push(text);
-      appendClean(stream, clean);
+      return appendClean(stream, clean);
     };
-    const flushStreams = (): void => {
-      appendOutput("stdout", stdoutDecoder.end());
-      appendOutput("stderr", stderrDecoder.end());
-      appendClean("stdout", stdoutAnsi.end());
-      appendClean("stderr", stderrAnsi.end());
+    const complete = async (
+      code: number | null,
+      closeSignal: NodeJS.Signals | null,
+      terminationUnconfirmed = false,
+    ): Promise<void> => {
+      if (settled || completing) return;
+      completing = true;
+      clearTimeout(timer);
+      appendClean("stdout", stdoutAnsi.push(stdoutDecoder.end()) + stdoutAnsi.end());
+      appendClean("stderr", stderrAnsi.push(stderrDecoder.end()) + stderrAnsi.end());
+      if (terminationUnconfirmed) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        void capture?.discard();
+      }
+      if (terminationUnconfirmed || capture === undefined) {
+        finish(buildResult(code, closeSignal, terminationUnconfirmed));
+        return;
+      }
+      const captureDeadline = new AbortController();
+      giveUpCapture = () => {
+        captureDeadline.abort();
+        finish(buildResult(code, closeSignal));
+      };
+      captureFallback = setTimeout(giveUpCapture, shutdownGraceMs);
+      const clipped = stdoutTruncated || stderrTruncated ||
+        stripAnsi(stdout).length > SHELL_PREVIEW_STREAM_CHARS ||
+        stripAnsi(stderr).length > SHELL_PREVIEW_STREAM_CHARS;
+      const saved = await capture.finish(clipped, AbortSignal.any([context.signal, captureDeadline.signal]));
+      if (!settled) finish(buildResult(code, closeSignal, false, saved));
     };
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      // A detached child can keep the pipe open and write after the command was cancelled or timed out.
-      if (settled || aborted || timedOut) return;
-      stdoutBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
-      appendOutput("stdout", decodeChunk(stdoutDecoder, chunk));
-    });
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      if (settled || aborted || timedOut) return;
-      stderrBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
-      appendOutput("stderr", decodeChunk(stderrDecoder, chunk));
-    });
+    const readPipe = (
+      pipe: NonNullable<typeof child.stdout>,
+      stream: "stdout" | "stderr",
+      decoder: StringDecoder,
+    ): void => {
+      let writing = false;
+      const drain = (): void => {
+        if (writing || settled || completing) return;
+        for (let chunk: Buffer | string | null; (chunk = pipe.read()) !== null;) {
+          // A detached child can keep writing after cancellation or timeout.
+          if (aborted || timedOut) continue;
+          const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
+          if (stream === "stdout") stdoutBytes += bytes;
+          else stderrBytes += bytes;
+          const write = appendOutput(stream, decodeChunk(decoder, chunk));
+          if (write === undefined) continue;
+          writing = true;
+          void write.then(() => {
+            writing = false;
+            drain();
+          });
+          return;
+        }
+      };
+      // Pull chunks only when the capture can accept them. ChildProcess can
+      // resume stdio itself on exit, so pausing a flowing pipe is insufficient.
+      pipe.on("readable", drain);
+    };
+    if (child.stdout !== null) readPipe(child.stdout, "stdout", stdoutDecoder);
+    if (child.stderr !== null) readPipe(child.stderr, "stderr", stderrDecoder);
     child.on("error", (error) => {
       spawnError = error;
     });
     child.on("close", (code, closeSignal) => {
-      if (settled) return;
-      flushStreams();
-      finish(buildResult(code, closeSignal));
+      void complete(code, closeSignal);
     });
+    if (context.signal.aborted) onAbort();
+    else context.signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 

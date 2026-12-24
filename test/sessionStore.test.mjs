@@ -13,6 +13,93 @@ function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
 }
 
+test("subagent lookup migrates a legacy store once and verifies ownership of indexed children", async (t) => {
+  const dataDir = tempDir("subagent-index");
+  try {
+    const directory = path.join(dataDir, "sessions");
+    fs.mkdirSync(directory);
+    const now = new Date().toISOString();
+    const session = (id, parentId) => ({
+      id, cwd: dataDir, additionalDirectories: [], createdAt: now, updatedAt: now,
+      messages: [], transcript: [], subagentParentSessionId: parentId, __pocketHarnessGeneration: 1,
+    });
+    for (const saved of [session("legacy", "parent"), session("unrelated", "other"), session("top")]) {
+      fs.writeFileSync(path.join(directory, `${saved.id}.json`), JSON.stringify(saved));
+    }
+    const migrator = new SessionStore(dataDir, { snapshotFsync: false });
+    const writer = new SessionStore(dataDir, { snapshotFsync: false });
+    const listAll = migrator.listAsync.bind(migrator);
+    const scan = t.mock.method(migrator, "listAsync", async () => {
+      const listed = await listAll();
+      await writer.saveAsync(session("new-child", "parent"));
+      return listed;
+    });
+    const listIds = async (store, parentId) => (await store.listSubagentSessionsAsync(parentId)).map(({ id }) => id);
+    assert.deepEqual(await Promise.all([listIds(migrator, "parent"), listIds(migrator, "other")]), [
+      ["legacy", "new-child"], ["unrelated"],
+    ]);
+    assert.equal(scan.mock.callCount(), 1);
+
+    await writer.updateAsync("new-child", (saved) => { saved.subagentParentSessionId = "other"; });
+    // Simulate a leftover marker for a session whose snapshot was never committed.
+    const parentIndex = path.join(directory, ".subagents-v1", "parent");
+    fs.writeFileSync(path.join(parentIndex, "missing"), "");
+    fs.writeFileSync(path.join(directory, "legacy.json"), "\0");
+    const reader = new SessionStore(dataDir, { snapshotFsync: false });
+    const fullScan = t.mock.method(reader, "listAsync");
+    const reads = t.mock.method(reader, "readSummaryAsync");
+    const children = await reader.listSubagentSessionsAsync("parent");
+    assert.deepEqual(children.map(({ id, corrupt }) => ({ id, corrupt })), [{ id: "legacy", corrupt: true }]);
+    assert.deepEqual(reads.mock.calls.map(({ arguments: [id] }) => id).sort(), ["legacy", "missing", "new-child"]);
+    assert.deepEqual(await listIds(reader, "other"), ["new-child", "unrelated"]);
+    await reader.deleteSubagentSessionsAsync("parent");
+    assert.equal(fullScan.mock.callCount(), 0);
+    assert.equal(reader.exists("legacy"), false);
+    assert.equal(reader.exists("new-child"), true);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("migration retries unreadable child ownership without rescanning unrelated sessions", async (t) => {
+  const dataDir = tempDir("subagent-index-retry");
+  try {
+    const sessions = path.join(dataDir, "sessions");
+    fs.mkdirSync(sessions);
+    const now = new Date().toISOString();
+    const snapshot = path.join(sessions, "retry-child.json");
+    fs.writeFileSync(snapshot, JSON.stringify({
+      id: "retry-child", cwd: dataDir, additionalDirectories: [], createdAt: now, updatedAt: now,
+      messages: [], transcript: [], subagentParentSessionId: "parent", __pocketHarnessGeneration: 1,
+    }));
+    const migrator = new SessionStore(dataDir, { snapshotFsync: false });
+    t.mock.method(migrator, "readSummaryAsync", async () => {
+      throw Object.assign(new Error("temporarily locked"), { code: "EBUSY" });
+    });
+    assert.deepEqual(await migrator.listSubagentSessionsAsync("parent"), []);
+
+    const reader = new SessionStore(dataDir, { snapshotFsync: false });
+    const scans = t.mock.method(reader, "listAsync");
+    assert.deepEqual((await reader.listSubagentSessionsAsync("parent")).map(({ id }) => id), ["retry-child"]);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.deepEqual(fs.readdirSync(path.join(sessions, ".subagents-v1", ".unresolved")), []);
+    fs.unlinkSync(`${snapshot}.meta`);
+    await reader.deleteAsync("retry-child");
+    assert.deepEqual(fs.readdirSync(path.join(sessions, ".subagents-v1", "parent")), []);
+
+    const writer = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 1 });
+    await writer.saveAsync({
+      id: "moved-child", cwd: dataDir, additionalDirectories: [], createdAt: now, updatedAt: now,
+      messages: [], transcript: [], subagentParentSessionId: "parent",
+    });
+    await writer.updateAsync("moved-child", (saved) => { saved.subagentParentSessionId = "new-parent"; });
+    assert.deepEqual(fs.readdirSync(path.join(sessions, ".subagents-v1", "parent")), []);
+    assert.deepEqual((await reader.listSubagentSessionsAsync("new-parent")).map(({ id }) => id), ["moved-child"]);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
 test("core reports save conflicts and I/O errors, and retains the winning session", async () => {
   const dataDir = tempDir("core-save-errors");
   const workspace = tempDir("core-save-workspace");

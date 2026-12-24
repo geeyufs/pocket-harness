@@ -894,13 +894,13 @@ test("read_file suggests outline: true on partial reads of large supported files
     const txtRead = await executeTool("read_file", { path: "big.txt" }, ctx);
     assert.doesNotMatch(txtRead.output.split("\n")[0], /outline: true/);
 
-    // Shell clears FORCE_COLOR, sets NO_COLOR=1 and TERM=dumb, and strips raw CSI/OSC/DCS/APC/C1 escapes
-    // written directly to stdout (bypassing PowerShell $PSStyle rendering).
+    // Shell clears FORCE_COLOR, sets NO_COLOR=1 and TERM=dumb, and strips raw CSI/OSC/DCS/APC escapes
+    // written directly to stdout (bypassing PowerShell $PSStyle rendering). A lone C1 character is text.
     const streamed = [];
     const shellCmd =
       process.platform === "win32"
-        ? '[Console]::Out.WriteLine("NO_COLOR=" + $env:NO_COLOR + " FORCE=" + $env:FORCE_COLOR + " TERM=" + $env:TERM + " " + [char]27 + "[32;1mGREEN" + [char]27 + "(B" + [char]27 + "]8;;https://example.com" + [char]7 + "LINK" + [char]27 + "_APC" + [char]27 + "\\OK" + [char]0x9d + "0;T" + [char]0x9c + "END")'
-        : 'printf "NO_COLOR=%s FORCE=%s TERM=%s \\033[32;1mGREEN\\033(B\\033]8;;https://example.com\\007LINK\\033_APC\\033\\\\OK\\xC2\\x9D0;T\\xC2\\x9CEND\\n" "$NO_COLOR" "$FORCE_COLOR" "$TERM"';
+        ? '[Console]::Out.WriteLine("NO_COLOR=" + $env:NO_COLOR + " FORCE=" + $env:FORCE_COLOR + " TERM=" + $env:TERM + " " + [char]27 + "[32;1mGREEN" + [char]27 + "(B" + [char]27 + "]8;;https://example.com" + [char]7 + "LINK" + [char]27 + "_APC" + [char]27 + "\\OK" + [char]0x9d + "KEPT END")'
+        : 'printf "NO_COLOR=%s FORCE=%s TERM=%s \\033[32;1mGREEN\\033(B\\033]8;;https://example.com\\007LINK\\033_APC\\033\\\\OK\\xC2\\x9DKEPT END\\n" "$NO_COLOR" "$FORCE_COLOR" "$TERM"';
     const prevForce = process.env.FORCE_COLOR;
     process.env.FORCE_COLOR = "1";
     try {
@@ -910,10 +910,11 @@ test("read_file suggests outline: true on partial reads of large supported files
         { ...ctx, onOutput: (_s, chunk) => streamed.push(chunk) },
       );
       assert.equal(shellRes.isError, false);
-      assert.match(shellRes.output, /NO_COLOR=1 FORCE= TERM=dumb GREENLINKOKEND/);
-      assert.doesNotMatch(shellRes.output, /[\x1b\x90\x98\x9b\x9d\x9e\x9f]/);
-      assert.doesNotMatch(shellRes.rawOutput.stdout, /[\x1b\x90\x98\x9b\x9d\x9e\x9f]/);
-      assert.doesNotMatch(streamed.join(""), /[\x1b\x90\x98\x9b\x9d\x9e\x9f]/);
+      assert.match(shellRes.output, /NO_COLOR=1 FORCE= TERM=dumb GREENLINKOK\u009dKEPT END/);
+      assert.doesNotMatch(shellRes.output, /\x1b/);
+      assert.doesNotMatch(shellRes.rawOutput.stdout, /\x1b/);
+      assert.doesNotMatch(streamed.join(""), /\x1b/);
+      assert.match(streamed.join(""), /KEPT END/);
     } finally {
       if (prevForce === undefined) delete process.env.FORCE_COLOR;
       else process.env.FORCE_COLOR = prevForce;

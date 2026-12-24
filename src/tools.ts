@@ -1836,19 +1836,14 @@ function applyStringReplacements(
   const parts: string[] = [];
   let cursor = 0;
   for (const at of targets) {
-    parts.push(sourceText.slice(cursor, at));
+    // old_string starts inside a CRLF pair: replace the CR too, unless the new text starts with the LF.
+    const splitsCrlf =
+      at > cursor && sourceText.charCodeAt(at - 1) === 13 &&
+      oldString.startsWith("\n") && !effectiveNewString.startsWith("\n");
+    parts.push(sourceText.slice(cursor, splitsCrlf ? at - 1 : at));
     let replacement = effectiveNewString;
     const matchEnd = at + oldString.length;
     if (wasNormalized) {
-      // Avoid doubling CR (\r\r\n) when oldString starts with \n right after an existing \r.
-      if (
-        at > 0 &&
-        sourceText.charCodeAt(at - 1) === 13 &&
-        oldString.startsWith("\n") &&
-        replacement.startsWith("\r\n")
-      ) {
-        replacement = replacement.slice(1);
-      }
       // Avoid doubling LF (\r\n\n) when oldString ends with \r right before an existing \n.
       if (
         matchEnd < sourceText.length &&
@@ -7228,22 +7223,27 @@ async function toolApplyPatch(args: Record<string, unknown>, context: ToolContex
 // clean-exit native stderr, and silenced cmdlet errors (-ErrorAction
 // SilentlyContinue/Ignore) exit 0, while real PowerShell errors and nonzero
 // native exit codes fail accurately.
-const ANSI_FAST_CHECK_RE = /[\x1b\x90\x98\x9b\x9d\x9e\x9f]/u;
-const COMPLETE_STRING_SEQ_RE =
-  /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)/gu;
+// Only sequences that start with ESC count. U+0080 to U+009F appear in ordinary output too: Windows
+// PowerShell 5.1 prints them when it reads a UTF-8 file, and dropping them took the rest of the output along.
+const ANSI_FAST_CHECK_RE = /\x1b/u;
+const COMPLETE_STRING_SEQ_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\/gu;
 const TRAILING_INCOMPLETE_ANSI_RE =
-  /(?:\x1b(?:\[[^\x40-\x7e]*|\][^\x07\x1b\x9c]*\x1b?|[PX^_][^\x1b\x9c]*\x1b?|[\x20-\x2f]+|)|(?:\x9b[^\x40-\x7e]*)|(?:\x9d[^\x07\x1b\x9c]*\x1b?)|(?:[\x90\x98\x9e\x9f][^\x1b\x9c]*\x1b?))$/u;
+  /\x1b(?:\[[^\x40-\x7e]*|\][^\x07\x1b]*\x1b?|[PX^_][^\x1b]*\x1b?|[\x20-\x2f]+|)$/u;
 
 function stripAnsi(text: string): string {
   if (!ANSI_FAST_CHECK_RE.test(text)) return text;
   // Strip trailing incomplete sequences, complete string-terminated sequences
-  // (7-bit/8-bit OSC, DCS, SOS, PM, APC), and ECMA-48 nF / DECSC-DECRC sequences
+  // (OSC, DCS, SOS, PM, APC), and ECMA-48 nF / DECSC-DECRC sequences
   // (ESC 7 / ESC 8 / ESC <0x20-0x2f>+ <0x30-0x7e>) that Node's stripVTControlCharacters
   // otherwise misses or misparses.
   const withoutStrings = text
     .replace(TRAILING_INCOMPLETE_ANSI_RE, "")
     .replace(COMPLETE_STRING_SEQ_RE, "")
     .replace(/\x1b(?:[78]|[\x20-\x2f]+[\x30-\x7e])/gu, "");
+  // Node also recognizes U+009B as a CSI opener. Keep it as text even when ESC is present.
+  if (withoutStrings.includes("\x9b")) {
+    return withoutStrings.split("\x9b").map(stripVTControlCharacters).join("\x9b");
+  }
   return stripVTControlCharacters(withoutStrings);
 }
 
@@ -7304,8 +7304,6 @@ function wrapPowerShellCommand(command: string): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
@@ -7319,15 +7317,17 @@ function wrapPowerShellCommand(command: string): string {
     "$script:__ph_ok = $?",
     "} 2>&1 | ForEach-Object {",
     "if ($_ -is [System.Management.Automation.ErrorRecord]) {",
-    "if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "[Console]::Error.WriteLine($_.ToString())",
+    "if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') {",
+    "  $script:__ph_ps_err = $true",
+    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "} else { [Console]::Error.WriteLine($_.Exception.Message) }",
     "} else {",
     "$_",
     "}",
     "} | Out-Default",
     "} catch {",
     "$script:__ph_ps_err = $true",
-    "[Console]::Error.WriteLine($_.ToString())",
+    "[Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
     "}",
     "if ($script:__ph_ps_err) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }",
     "if (-not $script:__ph_ok -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
@@ -8100,8 +8100,6 @@ function buildPowerShellFileRunner(): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
@@ -8113,14 +8111,16 @@ function buildPowerShellFileRunner(): string {
     "try {",
     "  & $script:__ph_path 2>&1 | ForEach-Object {",
     "    if ($_ -is [System.Management.Automation.ErrorRecord]) {",
-    "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "      [Console]::Error.WriteLine($_.ToString())",
+    "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') {",
+    "        $script:__ph_ps_err = $true",
+    "        [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "      } else { [Console]::Error.WriteLine($_.Exception.Message) }",
     "    } else {",
     "      $_",
     "    }",
     "  } | Out-Default",
     "} catch {",
-    "  [Console]::Error.WriteLine($_.ToString())",
+    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
     "  exit 1",
     "}",
     "if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",
@@ -8136,8 +8136,6 @@ function buildPowerShellScriptRunner(content: string): string {
     "  $OutputEncoding = [Console]::OutputEncoding",
     "  if ($PSVersionTable.PSVersion.Major -lt 6) {",
     "    $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8'",
-    "    $PSDefaultParameterValues['Add-Content:Encoding'] = 'utf8'",
     "  }",
     "  if ($null -ne $PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "} catch {}",
@@ -8151,14 +8149,16 @@ function buildPowerShellScriptRunner(content: string): string {
     "    $script:__ph_ok = $?",
     "  } 2>&1 | ForEach-Object {",
     "    if ($_ -is [System.Management.Automation.ErrorRecord]) {",
-    "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') { $script:__ph_ps_err = $true }",
-    "      [Console]::Error.WriteLine($_.ToString())",
+    "      if ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') {",
+    "        $script:__ph_ps_err = $true",
+    "        [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
+    "      } else { [Console]::Error.WriteLine($_.Exception.Message) }",
     "    } else {",
     "      $_",
     "    }",
     "  } | Out-Default",
     "} catch {",
-    "  [Console]::Error.WriteLine($_.ToString())",
+    "  [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())",
     "  exit 1",
     "}",
     "if (-not $script:__ph_ok -and $global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { exit $global:LASTEXITCODE }",

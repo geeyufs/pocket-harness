@@ -921,6 +921,30 @@ test("edit tools refuse NUL-free binaries, malformed UTF-16/UTF-32, and ambiguou
   }
 });
 
+test("deleting or replacing from a line break in a CRLF file leaves no stray CR", async () => {
+  const root = tempDir("crlf-leading-break");
+  try {
+    const context = contextFor(root);
+    const source = "const a = 1;\r\n  debugger;\r\n  return a;\r\n";
+    for (const [newString, expected] of [
+      ["", "const a = 1;\r\n  return a;\r\n"],
+      [" // done", "const a = 1; // done\r\n  return a;\r\n"],
+      ["\n  log();", "const a = 1;\r\n  log();\r\n  return a;\r\n"],
+      ["\r\n  log();", "const a = 1;\r\n  log();\r\n  return a;\r\n"],
+    ]) {
+      const edit = { path: "f.js", old_string: "\n  debugger;", new_string: newString };
+      for (const [tool, args] of [["edit_file", edit], ["edit_batch", { edits: [edit] }], ["apply_patch", { edits: [edit] }]]) {
+        writeFile(root, "f.js", source);
+        const result = await executeTool(tool, args, context);
+        assert.equal(result.isError, false, `${tool}: ${result.output}`);
+        assert.equal(readFile(root, "f.js"), expected, `${tool} with ${JSON.stringify(newString)}`);
+      }
+    }
+  } finally {
+    removeDir(root);
+  }
+});
+
 test("edit_file and edit_batch preserve CRLF without doubling CR or blocking explicit CRLF-to-LF edits", async () => {
   const root = tempDir("crlf-multiline");
   try {

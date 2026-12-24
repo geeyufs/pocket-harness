@@ -762,6 +762,100 @@ test("background job_kill fallback reports unconfirmed termination instead of fa
   }
 });
 
+test("shell preserves C1 text next to ANSI color codes in streamed and final output", async () => {
+  const root = tempDir("shell-c1-ws");
+  const dataDir = tempDir("shell-c1-data");
+  try {
+    const shell = detectShell();
+    const text = "left\u009b12rright";
+    const command = shellCommand(
+      shell,
+      "[Console]::Write(('left' + [char]155 + '12rright' + [char]27 + '[31mend' + [char]27 + '[0m'))",
+      "printf 'left\\302\\23312rright\\033[31mend\\033[0m'",
+    );
+    let streamed = "";
+    const context = {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir),
+      signal: new AbortController().signal,
+      onOutput: (_stream, chunk) => { streamed += chunk; },
+    };
+    const result = await executeTool("shell", { command }, context);
+    assert.equal(result.isError, false, result.output);
+    assert.equal(result.rawOutput.stdout, `${text}end`);
+    assert.equal(streamed, `${text}end`);
+
+    streamed = "";
+    const readyPath = path.join(root, "continue");
+    const split = await executeTool("run_snippet", {
+      language: "node",
+      content: [
+        "import { existsSync } from 'node:fs';",
+        `process.stdout.write(${JSON.stringify(text + "\x1b[31")});`,
+        "const timer = setInterval(() => {",
+        `  if (!existsSync(${JSON.stringify(readyPath)})) return;`,
+        "  clearInterval(timer);",
+        "  process.stdout.write('mend\\x1b[0m');",
+        "}, 10);",
+      ].join("\n"),
+    }, {
+      ...context,
+      onOutput: (_stream, chunk) => {
+        streamed += chunk;
+        if (streamed === text) fs.writeFileSync(readyPath, "");
+      },
+    });
+    assert.equal(split.isError, false, split.output);
+    assert.equal(split.rawOutput.stdout, `${text}end`);
+    assert.equal(streamed, `${text}end`);
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("PowerShell Set-Content and Add-Content use compatible default encodings", async () => {
+  if (detectShell().kind !== "powershell") return;
+  const root = tempDir("pwsh-content-encoding-ws");
+  const dataDir = tempDir("pwsh-content-encoding-data");
+  try {
+    const context = {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir),
+      signal: new AbortController().signal,
+    };
+    const writeCommand = "Set-Content mixed.txt 'café'; Add-Content mixed.txt 'thé'";
+    fs.writeFileSync(path.join(root, "write.ps1"), `\uFEFF${writeCommand}`, "utf8");
+    const writers = [
+      ["shell", { command: writeCommand }],
+      ["run_snippet", { language: "powershell", content: writeCommand }],
+      ["run_snippet", { language: "powershell", path: "write.ps1" }],
+    ];
+    for (const [tool, args] of writers) {
+      const written = await executeTool(tool, args, context);
+      assert.equal(written.isError, false, written.output);
+      const read = await executeTool("shell", { command: "[Console]::Write((Get-Content mixed.txt) -join '|')" }, context);
+      assert.equal(read.isError, false, read.output);
+      assert.equal(read.rawOutput.stdout, "café|thé", tool);
+      fs.unlinkSync(path.join(root, "mixed.txt"));
+    }
+
+    const ascii = await executeTool("shell", {
+      command: "Set-Content ascii.txt 'hello'; Add-Content ascii.txt 'café'; [Console]::Write((Get-Content ascii.txt) -join '|')",
+    }, context);
+    assert.equal(ascii.isError, false, ascii.output);
+    assert.equal(ascii.rawOutput.stdout, "hello|café");
+
+    fs.writeFileSync(path.join(root, "utf16.txt"), "\uFEFFcafé\r\n", "utf16le");
+    const append = await executeTool("shell", { command: "Get-Item utf16.txt | Add-Content -Value 'thé'" }, context);
+    assert.equal(append.isError, false, append.output);
+    assert.equal(fs.readFileSync(path.join(root, "utf16.txt"), "utf16le"), "\uFEFFcafé\r\nthé\r\n");
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
 test("PowerShell wrapper preserves native exit codes and distinguishes silenced from real PowerShell errors", async () => {
   const shell = detectShell();
   if (shell.kind !== "powershell") return;
@@ -809,20 +903,16 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
     assert.equal(utf8Out.isError, false, utf8Out.output);
     assert.match(utf8Out.output, /café/);
 
-    // PowerShell file cmdlets default to UTF-8 so files round-trip cleanly through read_file/edit_file
+    // > and Out-File write UTF-8, so files round-trip cleanly through read_file/edit_file
     const psWrite = await executeTool(
       "shell",
       {
-        command: [
-          "Set-Content -Path 'ps-set.txt' -Value \"Größe café €`nvalue = 1\"",
-          "\"Größe café €`nvalue = 1\" | Out-File -FilePath 'ps-out.txt'",
-          "Add-Content -Path 'ps-add.txt' -Value \"Größe café €`nvalue = 1\"",
-        ].join("; "),
+        command: "\"Größe café €`nvalue = 1\" | Out-File -FilePath 'ps-out.txt'; \"Größe café €`nvalue = 1\" > ps-redirect.txt",
       },
       context,
     );
     assert.equal(psWrite.isError, false, psWrite.output);
-    for (const file of ["ps-set.txt", "ps-out.txt", "ps-add.txt"]) {
+    for (const file of ["ps-out.txt", "ps-redirect.txt"]) {
       const readPs = await executeTool("read_file", { path: file }, context);
       assert.equal(readPs.isError, false, readPs.output);
       assert.match(readPs.output, /Größe café €/);
@@ -839,7 +929,37 @@ test("PowerShell wrapper preserves native exit codes and distinguishes silenced 
       assert.match(rereadPs.output, /value = 2/);
     }
 
-    // PowerShell Write-Error still surfaces the error message via plain ToString()
+    // Rewriting an existing UTF-8 file changes only what was asked, and adds no byte-order mark
+    fs.writeFileSync(path.join(root, "ps-keep.txt"), "Größe café €\r\nvalue = 1\r\n");
+    const rewrite = await executeTool(
+      "shell",
+      { command: "(Get-Content ps-keep.txt) -replace 'value = 1', 'value = 2' | Set-Content ps-keep.txt" },
+      context,
+    );
+    assert.equal(rewrite.isError, false, rewrite.output);
+    assert.equal(fs.readFileSync(path.join(root, "ps-keep.txt"), "utf8"), "Größe café €\r\nvalue = 2\r\n");
+
+    // Windows PowerShell 5.1 needs an explicit encoding for a BOM-less UTF-8 file.
+    const append = await executeTool("shell", { command: "Add-Content ps-keep.txt 'thé' -Encoding utf8" }, context);
+    assert.equal(append.isError, false, append.output);
+    assert.equal(fs.readFileSync(path.join(root, "ps-keep.txt"), "utf8"), "Größe café €\r\nvalue = 2\r\nthé\r\n");
+
+    // Windows PowerShell 5.1 misreads the quotes and arrow, but must not lose what comes after them
+    fs.writeFileSync(path.join(root, "quotes.md"), "He said “go” ← here\nLAST LINE\n");
+    const quotes = await executeTool("shell", { command: "Get-Content quotes.md" }, context);
+    assert.match(quotes.output, /LAST LINE/);
+
+    // PowerShell errors keep the script line; stderr of a program is passed on as it is
+    fs.writeFileSync(path.join(root, "fail.ps1"), "$a = 1\r\n$b = $null\r\n$b.Trim()\r\n");
+    for (const [tool, args] of [["shell", { command: ".\\fail.ps1" }], ["run_snippet", { language: "powershell", path: "fail.ps1" }]]) {
+      const failed = await executeTool(tool, args, context);
+      assert.equal(failed.isError, true, failed.output);
+      assert.match(failed.output, /fail\.ps1:3/);
+    }
+    fs.writeFileSync(path.join(root, "stderr.mjs"), "console.error('first\\n\\nlast');");
+    const nativeErr = await executeTool("shell", { command: "node stderr.mjs" }, context);
+    assert.match(nativeErr.rawOutput.stderr, /^first\r?\n\r?\nlast\s*$/);
+
     const writeErr = await executeTool("shell", { command: "Write-Error 'plain error text'" }, context);
     assert.equal(writeErr.isError, true);
     assert.match(writeErr.output, /plain error text/);

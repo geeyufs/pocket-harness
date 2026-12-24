@@ -495,6 +495,7 @@ const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
   "apply_patch",
 ]);
 const MAX_PARALLEL_TOOL_CALLS = 8;
+const READ_TOOL_CHECKPOINT_WINDOW_MS = 20;
 const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
 // Checkpoints kept per conversation for rewind, fork, and undo; older cursor files are deleted.
 const MAX_CHECKPOINTS = 50;
@@ -2584,9 +2585,30 @@ export class HarnessCore {
             } else {
               signal.addEventListener("abort", onParentAbort, { once: true });
             }
+            const savedSlots: number[] = [];
+            let readCheckpointTimer: NodeJS.Timeout | undefined;
+            let readCheckpointSave: Promise<void> | undefined;
+            let readCheckpointFailure: { error: unknown } | undefined;
+            let readCheckpointDue: number | undefined;
+            let workersFinished = false;
+            const scheduleReadCheckpoint = () => {
+              if (workersFinished || readCheckpointFailure !== undefined ||
+                  readCheckpointTimer !== undefined || readCheckpointSave !== undefined ||
+                  readCheckpointDue === undefined) return;
+              readCheckpointTimer = setTimeout(() => {
+                readCheckpointTimer = undefined;
+                readCheckpointDue = undefined;
+                readCheckpointSave = this.persistSessionAsync(session, host).catch((error: unknown) => {
+                  readCheckpointFailure = { error };
+                  batchController.abort();
+                }).finally(() => {
+                  readCheckpointSave = undefined;
+                  scheduleReadCheckpoint();
+                });
+              }, Math.max(0, readCheckpointDue - performance.now()));
+            };
             try {
               let nextSlot = 0;
-              const savedSlots: number[] = [];
               const workerCount = Math.min(MAX_PARALLEL_TOOL_CALLS, batch.calls.length);
               const workers = Array.from({ length: workerCount }, async () => {
                 while (true) {
@@ -2618,6 +2640,11 @@ export class HarnessCore {
                     ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
                   ]);
                   if (checkpointImages !== undefined) session.messages.push(checkpointImages);
+                  if (batch.kind === "read") {
+                    readCheckpointDue ??= performance.now() + READ_TOOL_CHECKPOINT_WINDOW_MS;
+                    scheduleReadCheckpoint();
+                    continue;
+                  }
                   try {
                     await this.persistSessionAsync(session, host);
                   } catch (error) {
@@ -2627,6 +2654,11 @@ export class HarnessCore {
                 }
               });
               const settled = await Promise.allSettled(workers);
+              // The batch's normal save covers any reads still inside the window.
+              workersFinished = true;
+              if (readCheckpointTimer !== undefined) clearTimeout(readCheckpointTimer);
+              if (readCheckpointSave !== undefined) await readCheckpointSave;
+              if (readCheckpointFailure !== undefined) throw readCheckpointFailure.error;
               const failure = settled.find((worker) => worker.status === "rejected");
               if (failure !== undefined) throw failure.reason;
             } finally {

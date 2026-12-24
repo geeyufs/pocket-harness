@@ -319,6 +319,74 @@ test("a completed parallel image result is checkpointed while another call block
   }
 });
 
+test("quick reads share a checkpoint while another read is blocked", async () => {
+  const root = tempDir("coalesced-read-checkpoint-ws");
+  const dataDir = tempDir("coalesced-read-checkpoint-data");
+  const blocked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const names = ["blocked_read", "first_read", "second_read", "third_read"];
+  const checkpoints = [];
+  let checkpointsAtNextRequest;
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const { messages } = JSON.parse(raw);
+    if (messages.at(-1).role === "user") {
+      sendSse(response, { tool_calls: names.map((name, index) => ({
+        index, id: name, type: "function", function: { name, arguments: "{}" },
+      })) }, "tool_calls");
+    } else {
+      checkpointsAtNextRequest = [...checkpoints];
+      sendSse(response, { content: "done" });
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const store = new SessionStore(dataDir);
+  const save = store.saveAsync.bind(store);
+  store.saveAsync = (session, options) => {
+    const results = session.messages.filter((message) => message.role === "tool");
+    if (results.length > 0) checkpoints.push(results.map((message) => message.tool_call_id));
+    return save(session, options);
+  };
+  const core = new HarnessCore(makeConfig(dataDir, `http://127.0.0.1:${server.address().port}/v1`), store);
+  let turn;
+  try {
+    const session = await core.newSession(root);
+    session.mcpTools = names.map((name) => ({
+      modelName: name, mcpName: name, serverName: "mock", title: name, kind: "read", readOnly: true,
+      definition: { type: "function", function: { name, description: name, parameters: { type: "object" } } },
+      call: async () => {
+        if (name === names[0]) {
+          blocked.resolve();
+          await release.promise;
+        }
+        return { text: name };
+      },
+    }));
+    turn = core.prompt(session, { text: "go" }, { emit: async () => {} }, new AbortController().signal);
+    await blocked.promise;
+    let savedIds;
+    for (let i = 0; i < 150; i++) {
+      const saved = await store.loadAsync(session.id);
+      savedIds = saved.messages.filter((message) => message.role === "tool").map((message) => message.tool_call_id);
+      if (savedIds.length === names.length - 1) break;
+      await delay(20);
+    }
+    assert.deepEqual(savedIds, names.slice(1));
+    assert.deepEqual(checkpoints, [names.slice(1)]);
+    release.resolve();
+    assert.equal(await turn, "end_turn");
+    assert.deepEqual(checkpointsAtNextRequest, [names.slice(1), names]);
+  } finally {
+    release.resolve();
+    await turn?.catch(() => {});
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
 test("a parallel read checkpoint includes nested instructions", async () => {
   const root = tempDir("instruction-checkpoint-ws");
   const dataDir = tempDir("instruction-checkpoint-data");

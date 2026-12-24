@@ -1436,7 +1436,7 @@ test("single selected model skips /models at startup while keeping model metadat
   }
 });
 
-test("model catalog caches live list on disk, uses grace window when cached, and notifies on background refresh", async () => {
+test("model catalog honors wait limits with or without cache and notifies on background refresh", async () => {
   const dataDir = tempDir("catalog-cache");
   let delayMs = 0;
   let servedModels = [
@@ -1468,17 +1468,20 @@ test("model catalog caches live list on disk, uses grace window when cached, and
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
   try {
-    // 1. Cold start (no disk cache yet): waits for live /models even with maxWaitMs so probes get full list.
+    // A bounded cold read can return configured models while an unbounded read waits for the same fetch.
     delayMs = 120;
     const cold = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
     let coldUpdates = 0;
     cold.setUpdatedListener(() => {
       coldUpdates += 1;
     });
-    const coldModels = await cold.ensureLoaded({ maxWaitMs: 25 });
+    const fallbackModels = await cold.ensureLoaded({ maxWaitMs: 0 });
+    assert.equal(cold.hasLiveModels(), false);
+    assert.deepEqual(fallbackModels.map((m) => m.id), ["model-a"]);
+    const coldModels = await cold.ensureLoaded();
     assert.equal(requests, 1);
     assert.equal(cold.hasLiveModels(), true);
-    assert.equal(coldUpdates, 0);
+    assert.equal(coldUpdates, 1);
     assert.deepEqual(
       coldModels.map((m) => m.id),
       ["model-a", "model-b"],
@@ -1565,7 +1568,8 @@ test("model catalog caches live list on disk, uses grace window when cached, and
     const responsesCatalog = new ModelCatalog(
       makeConfig(baseUrl, dataDir, { model: "model-a", apiStyle: "responses" }),
     );
-    const responsesModels = await responsesCatalog.ensureLoaded({ maxWaitMs: 20 });
+    assert.deepEqual((await responsesCatalog.ensureLoaded({ maxWaitMs: 0 })).map((m) => m.id), ["model-a"]);
+    const responsesModels = await responsesCatalog.ensureLoaded();
     assert.equal(responsesCatalog.hasLiveModels(), true);
     assert.deepEqual(
       responsesModels.map((m) => m.id),
@@ -1587,7 +1591,8 @@ test("model catalog caches live list on disk, uses grace window when cached, and
     fs.writeFileSync(path.join(dataDir, "model-catalog-cache.json"), "{not valid json", "utf8");
     failModels = false;
     const afterCorrupt = new ModelCatalog(makeConfig(baseUrl, dataDir, { model: "model-a" }));
-    const recoveredModels = await afterCorrupt.ensureLoaded({ maxWaitMs: 20 });
+    assert.deepEqual((await afterCorrupt.ensureLoaded({ maxWaitMs: 0 })).map((m) => m.id), ["model-a"]);
+    const recoveredModels = await afterCorrupt.ensureLoaded();
     assert.equal(afterCorrupt.hasLiveModels(), true);
     assert.deepEqual(
       recoveredModels.map((m) => m.id),

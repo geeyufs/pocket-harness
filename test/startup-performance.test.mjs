@@ -177,10 +177,10 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
       debug: false,
     };
 
-    const openClient = (onNotification) => {
+    const openClient = (onNotification, clientDataDir = dataDir) => {
       const toAgent = new TransformStream();
       const toClient = new TransformStream();
-      const { app, close } = createAcpApp(baseConfig);
+      const { app, close } = createAcpApp({ ...baseConfig, dataDir: clientDataDir });
       app.connect({ readable: toAgent.readable, writable: toClient.writable });
       const writer = toAgent.writable.getWriter();
       const reader = toClient.readable.getReader();
@@ -257,7 +257,7 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
       await client.close();
     }
 
-    // A catalog that finishes after session/new returns should refresh the model options.
+    // A cold session can open with configured models while the live catalog is blocked.
     includeLiveModel = true;
     const refreshed = Promise.withResolvers();
     const freshClient = openClient((notification) => {
@@ -265,15 +265,16 @@ test("ACP session/new overlaps model catalog grace wait with MCP connection", as
         const option = notification.params.update.configOptions.find((opt) => opt.id === "model");
         if (option?.options?.some((opt) => opt.value === "live-only-model")) refreshed.resolve(notification.params.sessionId);
       }
-    });
+    }, path.join(root, "cold-data"));
     let refreshTimeout;
     try {
       await freshClient.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-      // Serve a new model in the live catalog that wasn't in the seeded disk cache.
       const liveServerResult = await freshClient.request("session/new", {
         cwd: workspace,
         mcpServers: [{ type: "http", name: "slow-mcp", url: `${baseUrl}/mcp`, headers: [] }],
       });
+      const initialModels = liveServerResult.configOptions.find((option) => option.id === "model")?.options;
+      assert.deepEqual(initialModels?.map((option) => option.value), ["fake-model"]);
       releaseLiveCatalog.resolve();
       const deadline = new Promise((resolve) => { refreshTimeout = setTimeout(resolve, 3000); });
       assert.equal(await Promise.race([refreshed.promise, deadline]), liveServerResult.sessionId);

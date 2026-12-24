@@ -1012,7 +1012,8 @@ test("primitive fingerprint reuse detects in-place mutations and text-only appen
   }
 });
 
-test("ACP host coalesces adjacent delta chunks without mutating persisted transcript entries", async () => {
+test("ACP host coalesces adjacent live and transcript deltas without mutating persisted entries", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const dataDir = tempDir("store-coalesce");
   try {
     const store = new SessionStore(dataDir, { snapshotFsync: false, journalMaxRecords: 100 });
@@ -1048,7 +1049,9 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     );
 
     await host.emit({ type: "thought_delta", messageId: "t1", text: "Think " });
-    await host.emit({ type: "thought_delta", messageId: "t1", text: "hard." });
+    assert.equal(sent[0].update.content.text, "Think ");
+    await host.emit({ type: "thought_delta", messageId: "t1", text: "hard" });
+    await host.emit({ type: "thought_delta", messageId: "t1", text: "." });
     await host.emit({ type: "message_delta", messageId: "m1", text: "Hel" });
     await host.emit({ type: "message_delta", messageId: "m1", text: "lo " });
     await host.emit({ type: "message_delta", messageId: "m1", text: "world" });
@@ -1057,8 +1060,17 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
     await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part1" } });
     await host.emit({ type: "subagent_event", sessionId: "sub1", event: { type: "message_delta", messageId: "sm1", text: "part2" } });
 
-    // Live notifications were still streamed one by one.
-    assert.equal(sent.length, 9);
+    await host.flushLiveDeltas();
+    assert.deepEqual(sent.map(({ sessionId, update }) => [sessionId, update.sessionUpdate, update.content?.text]), [
+      [id, "agent_thought_chunk", "Think "],
+      [id, "agent_thought_chunk", "hard."],
+      [id, "agent_message_chunk", "Hel"],
+      [id, "agent_message_chunk", "lo world"],
+      [id, "tool_call", undefined],
+      [id, "agent_message_chunk", " after tool"],
+      ["sub1", "agent_message_chunk", "part1"],
+      ["sub1", "agent_message_chunk", "part2"],
+    ]);
     // Transcript coalesced adjacent deltas while preserving order across tool_call.
     assert.equal(session.transcript.length, 6);
     assert.equal(session.transcript[1].event.type, "thought_delta");
@@ -1131,6 +1143,70 @@ test("ACP host coalesces adjacent delta chunks without mutating persisted transc
   } finally {
     removeDir(dataDir);
   }
+});
+
+test("ACP live delta buffering bounds batch size and waits for a blocked timer write", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sent = [];
+  const blockedWriteStarted = Promise.withResolvers();
+  const blockedWrite = Promise.withResolvers();
+  const host = makeAcpHost({
+    async notify(_method, { update }) {
+      const { text } = update.content;
+      sent.push(text);
+      if (text === "blocked") {
+        blockedWriteStarted.resolve();
+        await blockedWrite.promise;
+      }
+    },
+  }, "ph_live", { debug: false }, {}, { transcript: [] });
+  const emit = (text) => host.emit({ type: "message_delta", messageId: "m1", text });
+  const largeDelta = "x".repeat(8 * 1024);
+
+  await emit("first");
+  await emit(largeDelta);
+  await emit("blocked");
+  assert.deepEqual(sent, ["first", largeDelta]);
+
+  t.mock.timers.tick(100);
+  await blockedWriteStarted.promise;
+  const next = emit("pending behind the blocked write");
+  const transportError = new Error("client write failed");
+  const failure = assert.rejects(next, transportError);
+  assert.deepEqual(sent, ["first", largeDelta, "blocked"]);
+  blockedWrite.reject(transportError);
+  await failure;
+  await assert.rejects(host.flushLiveDeltas(), transportError);
+  assert.deepEqual(sent, ["first", largeDelta, "blocked"]);
+});
+
+test("ACP side notifications are ordered with live text and can fail independently", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sent = [];
+  const notificationStarted = Promise.withResolvers();
+  const finishNotification = Promise.withResolvers();
+  const host = makeAcpHost({
+    async notify(_method, { update }) { sent.push(update.content.text); },
+  }, "ph_live", { debug: false }, {}, { transcript: [] });
+  const emit = (text) => host.emit({ type: "message_delta", messageId: "m1", text });
+
+  await emit("first");
+  await emit("buffered");
+  const notification = host.sendLiveNotification(async () => {
+    sent.push("notice");
+    notificationStarted.resolve();
+    await finishNotification.promise;
+  });
+  const notificationFailed = assert.rejects(notification, /notice failed/);
+  const nextDelta = emit("after notice");
+  await notificationStarted.promise;
+  assert.deepEqual(sent, ["first", "buffered", "notice"]);
+
+  finishNotification.reject(new Error("notice failed"));
+  await notificationFailed;
+  await nextDelta;
+  await host.flushLiveDeltas();
+  assert.deepEqual(sent, ["first", "buffered", "notice", "after notice"]);
 });
 
 test("session store skips redundant summary writes on load and unchanged saves", async () => {

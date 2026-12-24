@@ -643,36 +643,27 @@ export class ModelCatalog implements CatalogLookup {
     const pending = this.startRefresh();
     const maxWaitMs = options?.maxWaitMs;
     if (maxWaitMs === undefined) return pending;
-    const cached = this.readDiskCache();
-    if (cached === undefined || cached.length === 0) return pending;
-    const waitMs = Math.max(0, Math.floor(maxWaitMs));
-    if (waitMs === 0 || this.servedBeforeLive) {
-      this.servedBeforeLive = true;
-      const models = this.normalizeModels(cached);
-      this.log?.(
-        `Performance: model catalog returned early source=cache models=${models.length} wait_ms=0`,
-      );
-      return models;
-    }
-    const GRACE_EXPIRED = Symbol("grace_expired");
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const winner = await Promise.race([
-        pending,
-        new Promise<typeof GRACE_EXPIRED>((resolve) => {
-          timer = setTimeout(() => resolve(GRACE_EXPIRED), waitMs);
-          timer.unref?.();
-        }),
-      ]);
-      if (winner !== GRACE_EXPIRED) return winner;
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
+    const waitMs = this.servedBeforeLive ? 0 : Math.max(0, Math.floor(maxWaitMs));
+    if (waitMs > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const winner = await Promise.race([
+          pending,
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => resolve(undefined), waitMs);
+            timer.unref();
+          }),
+        ]);
+        if (winner !== undefined) return winner;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
     if (this.models !== undefined) return this.models;
     this.servedBeforeLive = true;
-    const models = this.normalizeModels(cached);
+    const { models, source } = this.immediateModels();
     this.log?.(
-      `Performance: model catalog returned early source=cache models=${models.length} wait_ms=${waitMs}`,
+      `Performance: model catalog returned early source=${source} models=${models.length} wait_ms=${waitMs}`,
     );
     return models;
   }

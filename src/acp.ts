@@ -283,6 +283,8 @@ function toPromptResponseUsage(usage: TokenUsage | undefined): acp.Usage | undef
 }
 
 const MAX_REPLAY_DELTA_CHARS = 256 * 1024;
+const LIVE_DELTA_INTERVAL_MS = 20;
+const MAX_LIVE_DELTA_CHARS = 8 * 1024;
 
 function deltaEventTextLength(event: AgentEvent): number | undefined {
   if (
@@ -337,6 +339,66 @@ function mergeAdjacentDeltaEvents(
   return undefined;
 }
 
+function batchLiveAcpDeltas(send: (event: AgentEvent) => Promise<void>) {
+  let previous: { type: "message_delta" | "thought_delta"; messageId: string; childSessionId?: string } | undefined;
+  let pending: AgentEvent | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let writes = Promise.resolve();
+
+  const sendInOrder = (event: AgentEvent): Promise<void> => {
+    writes = writes.then(() => send(event));
+    return writes;
+  };
+  const flushPending = (): Promise<void> => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (pending === undefined) return writes;
+    const event = pending;
+    pending = undefined;
+    return sendInOrder(event);
+  };
+  const flush = (): Promise<void> => {
+    previous = undefined;
+    return flushPending();
+  };
+
+  return {
+    emit(event: AgentEvent): Promise<void> {
+      const delta = event.type === "subagent_event" ? event.event : event;
+      const childSessionId = event.type === "subagent_event" ? event.sessionId : undefined;
+      if ((delta.type === "message_delta" || delta.type === "thought_delta") && delta.text.length > 0) {
+        const continues = previous?.type === delta.type && previous.messageId === delta.messageId &&
+          previous.childSessionId === childSessionId;
+        previous = { type: delta.type, messageId: delta.messageId, childSessionId };
+        if (continues && delta.text.length <= MAX_LIVE_DELTA_CHARS) {
+          const merged = pending === undefined ? event : mergeAdjacentDeltaEvents(pending, event, MAX_LIVE_DELTA_CHARS);
+          if (merged === undefined) void flushPending();
+          pending = merged ?? event;
+          timer ??= setTimeout(() => {
+            // Keep a failed write on the queue for the next emit or final flush to report.
+            void flushPending().catch(() => {});
+          }, LIVE_DELTA_INTERVAL_MS);
+          // Slow writes still backpressure the producer while at most one batch accumulates.
+          return writes;
+        }
+      } else {
+        previous = undefined;
+      }
+      void flushPending();
+      return sendInOrder(event);
+    },
+    flush,
+    sendNotification(sendNotification: () => Promise<void>): Promise<void> {
+      const precedingWrites = flush();
+      const notification = precedingWrites.then(sendNotification);
+      // A best-effort notification can fail without stopping the prompt's output.
+      writes = precedingWrites.then(() => notification.catch(() => {}));
+      void writes.catch(() => {});
+      return notification;
+    },
+  };
+}
+
 /** Output of a command that is still running. Its final update replaces it, so it is not saved. */
 function isLiveOutput(event: AgentEvent): boolean {
   if (event.type === "subagent_event") return isLiveOutput(event.event);
@@ -360,17 +422,25 @@ function recordTranscriptEvent(transcript: TranscriptEntry[], event: AgentEvent)
   transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
 }
 
+interface AcpHost extends AgentHost {
+  emit(event: AgentEvent): Promise<void>;
+  flushLiveDeltas(): Promise<void>;
+  sendLiveNotification(send: () => Promise<void>): Promise<void>;
+  reportCommunicationTiming(): void;
+}
+
 export function makeAcpHost(
   client: acp.AgentContext,
   sessionId: string,
   config: HarnessConfig,
   options: AcpHostOptions,
   session?: AgentSession,
-): AgentHost & { reportCommunicationTiming: () => void } {
+): AcpHost {
   let notifyCount = 0;
   let notifyTime = 0;
   let notifyMax = 0;
   let notifyFailures = 0;
+  let liveDeltas: ReturnType<typeof batchLiveAcpDeltas> | undefined;
   const subagentHosts = new Map<string, AgentHost>();
   const notifyUpdate = async (update: acp.SessionUpdate): Promise<void> => {
     const started = performance.now();
@@ -389,17 +459,18 @@ export function makeAcpHost(
     }
   };
 
-  const host: AgentHost & { reportCommunicationTiming: () => void } = {
+  const host: AcpHost = {
     reportCommunicationTiming() {
       if (config.debug) debugLog(config, `Performance: ACP notification writes session=${sessionId} count=${notifyCount} failures=${notifyFailures} total_ms=${Math.round(notifyTime)} max_ms=${Math.round(notifyMax)}`);
     },
+    async flushLiveDeltas() {
+      await liveDeltas?.flush();
+    },
+    sendLiveNotification(send) {
+      return liveDeltas?.sendNotification(send) ?? send();
+    },
     ...(options.supportsMcpAttribution ? { mcpSessionId: sessionId } : {}),
     async emit(event: AgentEvent): Promise<void> {
-      const ephemeralUsage = event.type === "token_usage" ||
-        (event.type === "subagent_event" && event.event.type === "token_usage");
-      if (session !== undefined && !options.replay && event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
-        recordTranscriptEvent(session.transcript, event);
-      }
       switch (event.type) {
         case "token_usage":
           if (!options.replay && event.background !== true) {
@@ -564,6 +635,7 @@ export function makeAcpHost(
     },
 
     async requestPermission(request, signal): Promise<PermissionOutcome> {
+      await liveDeltas?.flush();
       const explicitApproval =
         request.explicitApproval === true || request.name === "workspace_extensions";
       if (explicitApproval) {
@@ -637,6 +709,7 @@ export function makeAcpHost(
       signal: AbortSignal,
       toolCallId?: string,
     ): Promise<ElicitationResponse> {
+      await liveDeltas?.flush();
       const mode = request.mode === "url" ? "url" : "form";
       try {
         let params: acp.CreateElicitationRequest;
@@ -697,6 +770,19 @@ export function makeAcpHost(
       if (effectiveConfig.sessionsLog) writeSessionsLog(effectiveConfig.dataDir, message);
     },
   };
+  if (session !== undefined && !options.replay) {
+    const send = host.emit;
+    const batcher = batchLiveAcpDeltas(send);
+    liveDeltas = batcher;
+    host.emit = async (event) => {
+      const ephemeralUsage = event.type === "token_usage" ||
+        (event.type === "subagent_event" && event.event.type === "token_usage");
+      if (event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
+        recordTranscriptEvent(session.transcript, event);
+      }
+      return batcher.emit(event);
+    };
+  }
   if (options.supportsSubagents && !options.replay) {
     host.startSubagent = async (child) => {
       await host.emit({ type: "subagent_update", sessionId: child.sessionId, title: child.title, state: "running" });
@@ -737,6 +823,7 @@ export function makeAcpHost(
   }
   if (options.supportsCursors && !options.replay) {
     host.cursorsInvalidated = async (ids) => {
+      await liveDeltas?.flush();
       for (const cursorId of ids) {
         if (!options.cursorDelivery?.announced.has(cursorId)) continue;
         await client.notify("session/update", { sessionId, update: { sessionUpdate: "cursor_update", cursorId, capabilities: {} } } as never);
@@ -1107,13 +1194,10 @@ export function createAcpApp(
       } else {
         applyModelMetadata(session, sessionCfg, models);
       }
-      void client.notify("session/update", {
-        sessionId: session.id,
-        update: {
-          sessionUpdate: "config_option_update",
-          configOptions: configOptionsForSession(models, session, pendingConfigChanges.get(session.id)),
-        },
-      } as never).catch((error: unknown) => {
+      void notifyDuringPrompt(client, session, {
+        sessionUpdate: "config_option_update",
+        configOptions: configOptionsForSession(models, session, pendingConfigChanges.get(session.id)),
+      }).catch((error: unknown) => {
         debugLog(config, `Could not publish refreshed catalog options: ${errorMessage(error)}`);
       });
     }
@@ -1122,7 +1206,23 @@ export function createAcpApp(
   const mcpActiveSessions = new Set<string>();
   // Keep the session as well as its controller until the prompt has actually
   // settled, even when the client closes it while cancellation is in flight.
-  const activePrompts = new Map<string, { controller: AbortController; session: AgentSession; recordTurnUsage: (usage: TokenUsage) => void }>();
+  interface ActivePrompt {
+    controller: AbortController;
+    session: AgentSession;
+    recordTurnUsage: (usage: TokenUsage) => void;
+    host?: AcpHost;
+  }
+  const activePrompts = new Map<string, ActivePrompt>();
+  const notifyDuringPrompt = (
+    client: acp.AgentContext,
+    session: AgentSession,
+    update: acp.SessionUpdate | { sessionUpdate: "token_usage"; usage: TokenUsage; model?: string },
+    recipientSessionId = session.id,
+  ): Promise<void> => {
+    const send = () => client.notify("session/update", { sessionId: recipientSessionId, update } as never);
+    const active = activePrompts.get(session.id);
+    return (active?.session === session ? active.host?.sendLiveNotification(send) : undefined) ?? send();
+  };
   const startingPrompts = new Map<string, AbortController>();
   const isPromptActive = (sessionId: string): boolean =>
     activePrompts.has(sessionId) || startingPrompts.has(sessionId);
@@ -1231,10 +1331,9 @@ export function createAcpApp(
             }
           }
           if (clientSupportsTokenUsage && usage !== undefined) {
-            await client.notify("session/update", {
-              sessionId: session.id,
-              update: { sessionUpdate: "token_usage", usage, ...(result.model === undefined ? {} : { model: result.model }) },
-            } as never);
+            await notifyDuringPrompt(client, session, {
+              sessionUpdate: "token_usage", usage, ...(result.model === undefined ? {} : { model: result.model }),
+            });
           }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || sessions.get(session.id) !== session) return;
           let parsed: unknown;
@@ -1269,11 +1368,10 @@ export function createAcpApp(
     return delivery;
   };
 
-  const sendSamplingUsage = async (sessionId: string, client: acp.AgentContext, event: { usage: TokenUsage; model?: string }): Promise<void> => {
-    await client.notify("session/update", {
-      sessionId,
-      update: { sessionUpdate: "token_usage", usage: event.usage, ...(event.model === undefined ? {} : { model: event.model }) },
-    } as never);
+  const sendSamplingUsage = (client: acp.AgentContext, session: AgentSession, recipientSessionId: string, event: { usage: TokenUsage; model?: string }): Promise<void> => {
+    return notifyDuringPrompt(client, session, {
+      sessionUpdate: "token_usage", usage: event.usage, ...(event.model === undefined ? {} : { model: event.model }),
+    }, recipientSessionId);
   };
 
   const activateMcpAfterResponse = (session: AgentSession, client: acp.AgentContext): void => {
@@ -1285,7 +1383,7 @@ export function createAcpApp(
       void (async () => {
         for (const event of pending) {
           if (sessions.get(session.id) !== session || !mcpActiveSessions.has(session.id)) break;
-          await sendSamplingUsage(session.id, client, event);
+          await sendSamplingUsage(client, session, session.id, event);
         }
       })().catch((error: unknown) => debugLog(config, `Could not report MCP sampling usage: ${errorMessage(error)}`));
     });
@@ -1328,7 +1426,7 @@ export function createAcpApp(
           if (clientSupportsTokenUsage && usage !== undefined && (!meta.isSubagent || clientSupportsSubagents)) {
             const event = { usage, ...(result.model === undefined ? {} : { model: result.model }) };
             if (sessions.get(session.id) === session && mcpActiveSessions.has(session.id)) {
-              await sendSamplingUsage(meta.sessionId, client, event);
+              await sendSamplingUsage(client, session, meta.sessionId, event);
             } else if (!meta.isSubagent) {
               const pending = pendingSamplingUsage.get(session) ?? [];
               pending.push(event);
@@ -1410,13 +1508,10 @@ export function createAcpApp(
 
   const sendMcpNotice = async (session: AgentSession, client: acp.AgentContext, text: string): Promise<void> => {
     try {
-      await client.notify("session/update", {
-        sessionId: session.id,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          messageId: `mcp_notice_${NodeCrypto.randomUUID()}`,
-          content: { type: "text", text },
-        },
+      await notifyDuringPrompt(client, session, {
+        sessionUpdate: "agent_message_chunk",
+        messageId: `mcp_notice_${NodeCrypto.randomUUID()}`,
+        content: { type: "text", text },
       });
     } catch (error) {
       debugLog(config, `Could not send MCP notice: ${errorMessage(error)}`);
@@ -2168,8 +2263,8 @@ export function createAcpApp(
         if (usage.inputTokens === undefined || usage.outputTokens === undefined) return;
         turnUsage = addTokenUsage(turnUsage, usage);
       };
-      activePrompts.set(sessionId, { controller, session, recordTurnUsage });
-      let timingHost: ReturnType<typeof makeAcpHost> | undefined;
+      const activePrompt: ActivePrompt = { controller, session, recordTurnUsage };
+      activePrompts.set(sessionId, activePrompt);
       try {
         await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
         const host = makeAcpHost(context.client, sessionId, session.config ?? config, {
@@ -2185,7 +2280,7 @@ export function createAcpApp(
             cursorDelivery: cursorDeliveryFor(sessionId),
             onTurnUsage: recordTurnUsage,
           }, session);
-        timingHost = host;
+        activePrompt.host = host;
         session.waitForTurnWork = true;
         if (clientIsLegacyT3) {
           const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");
@@ -2203,6 +2298,7 @@ export function createAcpApp(
           return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
         }
         const stopReason = await core.prompt(session, content, host, controller.signal);
+        await host.flushLiveDeltas();
         promptActive = false;
         if (stopReason === "end_turn" && !controller.signal.aborted) {
           await core.publishEndCursor(session, host);
@@ -2212,6 +2308,7 @@ export function createAcpApp(
         return { stopReason, ...(usage === undefined ? {} : { usage }) };
       } catch (error) {
         promptActive = false;
+        await activePrompt.host?.flushLiveDeltas().catch(() => {});
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
           const usage = toPromptResponseUsage(turnUsage);
           return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
@@ -2219,7 +2316,7 @@ export function createAcpApp(
         throw toInternalError(error);
       } finally {
         promptActive = false;
-        timingHost?.reportCommunicationTiming();
+        activePrompt.host?.reportCommunicationTiming();
         context.signal.removeEventListener("abort", abortFromRequest);
         if (activePrompts.get(sessionId)?.controller === controller) {
           activePrompts.delete(sessionId);
@@ -2373,10 +2470,7 @@ export function createAcpApp(
           }
           throw toInternalError(error);
         }
-        await context.client.notify("session/update", {
-          sessionId,
-          update: { sessionUpdate: "session_info_update", title: normalized },
-        });
+        await notifyDuringPrompt(context.client, active, { sessionUpdate: "session_info_update", title: normalized });
         return { title: normalized };
       }
       if (isPromptActive(sessionId)) {

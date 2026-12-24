@@ -3144,7 +3144,11 @@ test("truncated and refused turns with persisted assistant text do not publish a
     }
     await readRequestBody(request);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    response.write(sse({ choices: [{ index: 0, delta: { content: "Incomplete reply" }, finish_reason: finishReason }] }));
+    response.write(
+      sse({ choices: [{ index: 0, delta: { content: "Incomplete" } }] }) +
+      sse({ choices: [{ index: 0, delta: { content: " re" } }] }) +
+      sse({ choices: [{ index: 0, delta: { content: "ply" }, finish_reason: finishReason }] }),
+    );
     finishStream(response);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -3173,6 +3177,11 @@ test("truncated and refused turns with persisted assistant text do not publish a
     const beforeRefuse = client.notifications.length;
     assert.equal((await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Refuse me" }] })).stopReason, "refusal");
 
+    const liveChunks = (notifications) => notifications
+      .filter((n) => n.params?.update?.sessionUpdate === "agent_message_chunk")
+      .map((n) => n.params.update.content.text);
+    assert.deepEqual(liveChunks(client.notifications.slice(0, beforeRefuse)), ["Incomplete", " reply"]);
+    assert.deepEqual(liveChunks(client.notifications.slice(beforeRefuse)), ["Incomplete", " reply"]);
     const saved = await new SessionStore(dataDir).loadAsync(sessionId);
     assert.equal(saved.transcript.filter((entry) => entry.role === "assistant" && entry.text === "Incomplete reply").length, 2);
     assert.equal((saved.cursors ?? []).some((cursor) => cursor.endAnchorMessageId !== undefined), false);

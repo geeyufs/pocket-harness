@@ -143,6 +143,83 @@ test("audio and files share bounded storage across history and cursor checkpoint
   }
 });
 
+test("replacing the end of the session releases attachment quota", async () => {
+  const dataDir = tempDir("store-tail-attachment");
+  try {
+    const id = "ph_tail_attachment";
+    const options = { snapshotFsync: false, journalMaxRecords: 100, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 4 };
+    const store = new SessionStore(dataDir, options);
+    const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: "AQEBAQ==" };
+    const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: "AgICAg==" };
+    const prefix = { role: "user", content: "Earlier message" };
+    const initial = makeSession(id, {
+      messages: [prefix, { role: "user", content: [fileA] }, { role: "assistant", content: "Draft" }],
+      transcript: [],
+      archivedMessages: [],
+    });
+    await store.saveAsync(initial);
+    await assert.rejects(store.assertAttachmentCapacityAsync(id, initial, [fileB]), SessionAttachmentLimitError);
+
+    const updated = { ...initial, messages: [...initial.messages.slice(0, 2), { role: "assistant", content: "Draft grows" }] };
+    await store.saveAsync(updated);
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).arrays.messages.keepFront, 2);
+
+    const edited = { ...initial, messages: [prefix, { role: "user", content: "Edited message" }] };
+    await store.saveAsync(edited);
+    const reopened = new SessionStore(dataDir, options);
+    assert.deepEqual((await reopened.loadAsync(id)).messages, edited.messages);
+    await reopened.assertAttachmentCapacityAsync(id, edited, [fileB]);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("attachment quota recovers after a committed journal save fails to compact", async () => {
+  const dataDir = tempDir("store-attachment-compaction-retry");
+  const originalRename = fs.promises.rename;
+  try {
+    const id = "ph_attachment_retry";
+    const snapshotPath = path.join(dataDir, "sessions", `${id}.json`);
+    const options = { snapshotFsync: false, journalMaxRecords: 100, maxAttachmentBytes: 4, maxSessionAttachmentBytes: 4 };
+    const store = new SessionStore(dataDir, options);
+    const fileA = { type: "file", mimeType: "application/pdf", filename: "a.pdf", uri: "file:///a.pdf", data: "AQEBAQ==" };
+    const fileB = { ...fileA, filename: "b.pdf", uri: "file:///b.pdf", data: "AgICAg==" };
+    const prefix = { role: "user", content: "Earlier message" };
+    const initial = makeSession(id, {
+      messages: [prefix, { role: "user", content: [fileA] }],
+      transcript: [],
+      archivedMessages: [],
+    });
+    await store.saveAsync(initial);
+    const oldSnapshot = fs.readFileSync(snapshotPath, "utf8");
+    let failed = false;
+    fs.promises.rename = async (source, target) => {
+      if (target === snapshotPath) {
+        failed = true;
+        throw Object.assign(new Error("simulated snapshot replacement failure"), { code: "EACCES" });
+      }
+      await originalRename(source, target);
+    };
+    const edited = { ...initial, messages: [prefix, { role: "user", content: "Edited message" }] };
+    await store.saveAsync(edited);
+    fs.promises.rename = originalRename;
+    assert.equal(failed, true);
+    assert.equal(fs.readFileSync(snapshotPath, "utf8"), oldSnapshot);
+
+    const reopened = new SessionStore(dataDir, options);
+    const loaded = await reopened.loadAsync(id);
+    assert.deepEqual(loaded.messages, edited.messages);
+    await reopened.assertAttachmentCapacityAsync(id, loaded, [fileB]);
+    loaded.messages.push({ role: "user", content: [fileB] });
+    await reopened.saveAsync(loaded);
+    assert.deepEqual((await new SessionStore(dataDir, options).loadAsync(id)).messages, loaded.messages);
+  } finally {
+    fs.promises.rename = originalRename;
+    removeDir(dataDir);
+  }
+});
+
 test("stale journal generations do not keep removed attachments against the quota", async () => {
   const dataDir = tempDir("store-stale-attachment");
   const originalUnlink = fs.promises.unlink;
@@ -260,7 +337,11 @@ test("session store keeps a snapshot and appends small per-session journal delta
     const secondLines = fs.readFileSync(journalPath, "utf8").trim().split(/\r?\n/u);
     assert.equal(secondLines.length, 2);
     const secondRecord = JSON.parse(secondLines[1]);
-    assert.equal(secondRecord.arrays.messages.replace.length, 2);
+    assert.equal(firstRecord.v, 1);
+    assert.equal(secondRecord.v, 2, "older builds must refuse a record they would misread");
+    assert.equal(secondRecord.arrays.messages.keepFront, 1);
+    assert.equal(secondRecord.arrays.messages.append.length, 1);
+    assert.equal(secondRecord.arrays.messages.replace, undefined);
 
     const compacted = {
       ...pruned,
@@ -1380,6 +1461,53 @@ test("saving does not serialize earlier tool output again", async () => {
     const reloaded = await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(session.id);
     assert.deepEqual(reloaded.transcript[0].event.rawOutput, { output: "replaced" });
     assert.equal(reloaded.transcript.length, 5);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("a growing reply and late tool results do not rewrite a long session", async () => {
+  const dataDir = tempDir("store-partial-saves");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "ph_partial_saves";
+    const session = makeSession(id, {
+      messages: Array.from({ length: 20 }, (_, index) => ({ role: index % 2 === 0 ? "user" : "assistant", content: String(index).padEnd(30_000, "x") })),
+      transcript: Array.from({ length: 20 }, (_, index) => ({ id: `t${index}`, role: "user", text: String(index).padEnd(30_000, "x") })),
+    });
+    await store.saveAsync(session);
+    const snapshotPath = path.join(dataDir, "sessions", `${id}.json`);
+    const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+    const snapshot = fs.readFileSync(snapshotPath, "utf8");
+    const reloaded = async () => await new SessionStore(dataDir, { snapshotFsync: false }).loadAsync(id);
+
+    // The reply grows between saves.
+    for (let step = 1; step <= 15; step++) {
+      const text = "word ".repeat(step * 10);
+      session.messages = [...session.messages.slice(0, 20), { role: "assistant", content: text }];
+      session.transcript = [...session.transcript.slice(0, 20), { id: "reply", role: "assistant", text }];
+      await store.saveAsync(session);
+    }
+    // Parallel tools: the second result is saved first, then the first one takes its place before it.
+    const call = (name) => ({ id: name, type: "function", function: { name: "read_file", arguments: "{}" } });
+    session.messages = [...session.messages.slice(0, 20), { role: "assistant", content: null, tool_calls: [call("a"), call("b")] }, { role: "tool", tool_call_id: "b", content: "second" }];
+    await store.saveAsync(session);
+    session.messages = [...session.messages.slice(0, 21), { role: "tool", tool_call_id: "a", content: "first" }, session.messages[21]];
+    await store.saveAsync(session);
+
+    assert.equal(fs.readFileSync(snapshotPath, "utf8"), snapshot, "the session file must not be rewritten");
+    assert.ok(fs.statSync(journalPath).size < 50_000, `journal grew to ${fs.statSync(journalPath).size} bytes`);
+    const saved = await reloaded();
+    assert.deepEqual(saved.messages, session.messages);
+    assert.deepEqual(saved.transcript, session.transcript);
+
+    // Undo shortens the history again.
+    session.messages = session.messages.slice(0, 18);
+    session.transcript = session.transcript.slice(0, 18);
+    await store.saveAsync(session);
+    const undone = await reloaded();
+    assert.deepEqual(undone.messages, session.messages);
+    assert.deepEqual(undone.transcript, session.transcript);
   } finally {
     removeDir(dataDir);
   }

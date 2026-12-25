@@ -138,12 +138,17 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           outline: {
             type: "boolean",
             description:
-              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Supports path or paths. Cannot be combined with offset, limit, cursor, or metadata_only.",
+              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Supports path or paths; single-file outlines also support offset (starting line), limit (max declarations), cursor (continue truncated outlines), and top_level_only. Cannot be combined with metadata_only.",
+          },
+          top_level_only: {
+            type: "boolean",
+            description:
+              "Only valid with outline: true. Set to true to list only top-level declarations (omitting nested methods/helpers) for a compact overview of large files.",
           },
           metadata_only: {
             type: "boolean",
             description:
-              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Supports path or paths. Cannot be combined with offset, limit, cursor, or outline.",
+              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Supports path or paths. Cannot be combined with offset, limit, cursor, outline, or top_level_only.",
           },
         },
         additionalProperties: false,
@@ -1126,7 +1131,11 @@ export function describeToolCall(
         throw new ToolInputError('Provide either "path" or "paths", not both.');
       }
       const outline = booleanArg(args, "outline") === true;
+      const topLevelOnly = booleanArg(args, "top_level_only") === true;
       const metadataOnly = booleanArg(args, "metadata_only") === true;
+      if (topLevelOnly && !outline) {
+        throw new ToolInputError('Argument "top_level_only" can only be used with "outline: true".');
+      }
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
       if (rawPaths !== undefined) {
@@ -1153,7 +1162,7 @@ export function describeToolCall(
           kind: "read",
           rawInput: metadataOnly
             ? { paths: resolvedPaths, metadata_only: true }
-            : { paths: resolvedPaths, outline: true },
+            : { paths: resolvedPaths, outline: true, ...(topLevelOnly ? { top_level_only: true } : {}) },
           locations: resolvedPaths.flatMap((p) => locationsFor(p)),
           requiresPermission: false,
         };
@@ -1171,7 +1180,13 @@ export function describeToolCall(
         rawInput: metadataOnly
           ? { path: filePath, metadata_only: true }
           : outline
-            ? { path: filePath, outline: true }
+            ? {
+                path: filePath,
+                outline: true,
+                ...(topLevelOnly ? { top_level_only: true } : {}),
+                ...(offset === undefined ? {} : { offset }),
+                ...(limit === undefined ? {} : { limit }),
+              }
             : {
                 path: filePath,
                 ...(offset === undefined ? {} : { offset }),
@@ -2140,12 +2155,115 @@ async function readBoundedFileBuffer(
   }
 }
 
+interface OutlineCursorPayload {
+  v: 1;
+  tool: "read_file_outline";
+  file: string;
+  startIndex: number;
+  offset?: number;
+  limit?: number;
+  topLevelOnly?: boolean;
+}
+
+function encodeOutlineCursor(payload: OutlineCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+}
+
+function decodeOutlineCursor(
+  raw: string,
+  fileKey: string,
+  requestedOffset: number | undefined,
+  requestedTopLevelOnly: boolean | undefined,
+): OutlineCursorPayload {
+  const invalid = () =>
+    new ToolInputError(
+      "Invalid read_file outline cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.",
+    );
+  let value: unknown;
+  try {
+    if (!/^[a-zA-Z0-9_-]{1,4096}$/u.test(raw)) throw new Error();
+    value = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+  } catch {
+    throw invalid();
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw invalid();
+  const obj = value as Record<string, unknown>;
+  if (
+    obj.v !== 1 ||
+    obj.tool !== "read_file_outline" ||
+    typeof obj.file !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(obj.file) ||
+    !Number.isSafeInteger(obj.startIndex) ||
+    (obj.startIndex as number) < 1 ||
+    (obj.offset !== undefined && (!Number.isSafeInteger(obj.offset) || (obj.offset as number) < 1)) ||
+    (obj.limit !== undefined &&
+      (!Number.isSafeInteger(obj.limit) || (obj.limit as number) < 1 || (obj.limit as number) > MAX_READ_LINES)) ||
+    (obj.topLevelOnly !== undefined && typeof obj.topLevelOnly !== "boolean")
+  ) {
+    throw invalid();
+  }
+  if (obj.file !== fileKey) {
+    throw new ToolInputError(
+      "The read_file outline cursor does not match this file, or the file changed since the previous outline. Restart without a cursor if the file changed.",
+    );
+  }
+  const cursorTopLevel = obj.topLevelOnly === true;
+  if (requestedTopLevelOnly !== undefined && requestedTopLevelOnly !== cursorTopLevel) {
+    throw new ToolInputError(
+      "The read_file outline cursor does not match top_level_only. Omit top_level_only when continuing with a cursor, or restart without a cursor.",
+    );
+  }
+  if (requestedOffset !== undefined && requestedOffset !== obj.offset) {
+    throw new ToolInputError(
+      "The read_file outline cursor does not match offset. Omit offset when continuing with a cursor, or restart without a cursor.",
+    );
+  }
+  return obj as unknown as OutlineCursorPayload;
+}
+
+function filterTopLevelOutlineEntries(entries: readonly OutlineEntry[]): OutlineEntry[] {
+  const topLevel: OutlineEntry[] = [];
+  let currentStartLine = 0;
+  let currentEndLine = 0;
+  for (const entry of entries) {
+    if (entry.line > currentStartLine && entry.line <= currentEndLine) continue;
+    topLevel.push(entry);
+    if (entry.endLine > currentEndLine) {
+      currentStartLine = entry.line;
+      currentEndLine = entry.endLine;
+    }
+  }
+  return topLevel;
+}
+
 async function buildFileOutlineResult(
   filePath: string,
   display: string,
   fileSize: number,
   signal: AbortSignal,
+  options?: {
+    fileKey?: string;
+    offset?: number;
+    limit?: number;
+    cursor?: string;
+    topLevelOnly?: boolean;
+  },
 ): Promise<ToolResult> {
+  let topLevelOnly = options?.topLevelOnly === true;
+  let startIndex = 0;
+  let effectiveOffset = options?.offset;
+  let effectiveLimit = options?.limit;
+  if (options?.cursor !== undefined) {
+    if (options.fileKey === undefined) {
+      throw new ToolInputError("Outline cursor is not supported in this context.");
+    }
+    const decoded = decodeOutlineCursor(options.cursor, options.fileKey, options.offset, options.topLevelOnly);
+    startIndex = decoded.startIndex;
+    effectiveOffset = decoded.offset;
+    effectiveLimit = options.limit ?? decoded.limit;
+    topLevelOnly = decoded.topLevelOnly === true;
+  }
+
   const boundedDisplay = display.length > 400 ? `${display.slice(0, 397)}...` : display;
   const language = languageForFile(filePath);
   if (language === null) {
@@ -2197,9 +2315,29 @@ async function buildFileOutlineResult(
   const encodingNote = convertedFrom === undefined
     ? ""
     : `; decoded as ${convertedFrom} (not UTF-8; editing will convert to UTF-8)`;
-  const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}${encodingNote}):`;
-  if (outlineResult.entries.length === 0) {
-    const output = `${header}\n(no structural declarations found; use read_file or search_files)`;
+  const modeNotes = [
+    ...(topLevelOnly ? ["top-level only"] : []),
+    ...(effectiveOffset !== undefined ? [`from line ${effectiveOffset}`] : []),
+  ];
+  const modeSuffix = modeNotes.length > 0 ? `; ${modeNotes.join(", ")}` : "";
+  const header = `${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}${encodingNote}${modeSuffix}):`;
+
+  const baseEntries =
+    topLevelOnly && outlineResult.language !== "json"
+      ? filterTopLevelOutlineEntries(outlineResult.entries)
+      : outlineResult.entries;
+  const filteredEntries =
+    effectiveOffset === undefined
+      ? baseEntries
+      : baseEntries.filter((entry) => entry.line >= effectiveOffset);
+  if (filteredEntries.length === 0 || startIndex >= filteredEntries.length) {
+    const emptyMsg =
+      outlineResult.entries.length === 0
+        ? "(no structural declarations found; use read_file or search_files)"
+        : filteredEntries.length === 0
+          ? "(no matching structural declarations in this range)"
+          : "(no more structural declarations)";
+    const output = `${header}\n${emptyMsg}`;
     return {
       output,
       isError: false,
@@ -2209,11 +2347,12 @@ async function buildFileOutlineResult(
         bytes: fileSize,
         outline: true,
         supported: true,
+        ...(topLevelOnly ? { topLevelOnly: true } : {}),
         language: outlineResult.language,
         ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
         totalLines: lines.length,
         symbols: 0,
-        totalSymbols: 0,
+        totalSymbols: filteredEntries.length,
         truncated: false,
         type: "text",
         text: boundRawOutputText(output),
@@ -2221,16 +2360,43 @@ async function buildFileOutlineResult(
     };
   }
 
-  const formattedEntries = outlineResult.entries.map((entry) => {
+  const formattedEntries = filteredEntries.map((entry) => {
     const indentPad = entry.indent > 0 ? "  ".repeat(Math.min(4, Math.floor(entry.indent / 2))) : "";
     return `L${entry.line}: ${indentPad}${entry.signature}`;
   });
-
+  const remainingEntries = formattedEntries.slice(startIndex);
+  const cappedEntries = effectiveLimit !== undefined ? remainingEntries.slice(0, effectiveLimit) : remainingEntries;
   const maxChars = MAX_SEARCH_OUTPUT_CHARS;
-  const fullBody = `${header}\n${formattedEntries.join("\n")}`;
-  if (fullBody.length <= maxChars) {
+
+  const makeNextCursor = (nextIndex: number): string | undefined => {
+    if (options?.fileKey === undefined || nextIndex >= filteredEntries.length) return undefined;
+    return encodeOutlineCursor({
+      v: 1,
+      tool: "read_file_outline",
+      file: options.fileKey,
+      startIndex: nextIndex,
+      ...(effectiveOffset === undefined ? {} : { offset: effectiveOffset }),
+      ...(effectiveLimit === undefined ? {} : { limit: effectiveLimit }),
+      ...(topLevelOnly ? { topLevelOnly: true } : {}),
+    });
+  };
+
+  const buildFooter = (shown: number, outputLimitHit: boolean, nextCursor: string | undefined): string => {
+    const reason = outputLimitHit ? "; output limit reached" : "";
+    const cont =
+      nextCursor !== undefined
+        ? `; pass cursor: ${JSON.stringify(nextCursor)} to continue`
+        : " — use search_files or read_file with offset/limit";
+    return `... (showing ${shown} of ${filteredEntries.length} declarations${reason}${cont})`;
+  };
+
+  const fullSliceBody = `${header}\n${cappedEntries.join("\n")}`;
+  const sliceNextIndex = startIndex + cappedEntries.length;
+  const sliceTruncatedByLimit = sliceNextIndex < filteredEntries.length;
+
+  if (!sliceTruncatedByLimit && fullSliceBody.length <= maxChars) {
     return {
-      output: fullBody,
+      output: fullSliceBody,
       isError: false,
       instructionTargets: [display],
       rawOutput: {
@@ -2238,31 +2404,37 @@ async function buildFileOutlineResult(
         bytes: fileSize,
         outline: true,
         supported: true,
+        ...(topLevelOnly ? { topLevelOnly: true } : {}),
         language: outlineResult.language,
         ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
         totalLines: lines.length,
-        symbols: formattedEntries.length,
-        totalSymbols: formattedEntries.length,
+        symbols: cappedEntries.length,
+        totalSymbols: filteredEntries.length,
         truncated: false,
         type: "text",
-        text: boundRawOutputText(fullBody),
+        text: boundRawOutputText(fullSliceBody),
       },
     };
   }
 
-  const buildFooter = (shown: number): string =>
-    `... (showing ${shown} of ${formattedEntries.length} declarations; output limit reached — use search_files or read_file with offset/limit)`;
-  // Reserve space for the worst-case footer length.
-  const reservedFooterLen = 1 + buildFooter(formattedEntries.length).length;
+  // Reserve space for the worst-case footer (including continuation cursor).
+  const worstCaseCursor = makeNextCursor(filteredEntries.length - 1);
+  const reservedFooterLen = 1 + buildFooter(filteredEntries.length, true, worstCaseCursor).length;
   const budget = Math.max(header.length, maxChars - reservedFooterLen);
   const emitted: string[] = [];
   let used = header.length;
-  for (const line of formattedEntries) {
-    if (used + 1 + line.length > budget) break;
+  let outputLimitHit = false;
+  for (const line of cappedEntries) {
+    if (used + 1 + line.length > budget) {
+      outputLimitHit = true;
+      break;
+    }
     emitted.push(line);
     used += 1 + line.length;
   }
-  const footer = buildFooter(emitted.length);
+  const nextIndex = startIndex + emitted.length;
+  const nextCursor = nextIndex < filteredEntries.length && emitted.length > 0 ? makeNextCursor(nextIndex) : undefined;
+  const footer = buildFooter(emitted.length, outputLimitHit, nextCursor);
   const output = emitted.length > 0 ? `${header}\n${emitted.join("\n")}\n${footer}` : `${header}\n${footer}`;
   return {
     output,
@@ -2273,12 +2445,14 @@ async function buildFileOutlineResult(
       bytes: fileSize,
       outline: true,
       supported: true,
+      ...(topLevelOnly ? { topLevelOnly: true } : {}),
       language: outlineResult.language,
       ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
       totalLines: lines.length,
       symbols: emitted.length,
-      totalSymbols: formattedEntries.length,
+      totalSymbols: filteredEntries.length,
       truncated: true,
+      ...(nextCursor === undefined ? {} : { cursor: nextCursor, nextCursor }),
       type: "text",
       text: boundRawOutputText(output),
     },
@@ -2951,6 +3125,7 @@ async function toolReadFileBatch(
   inputPaths: readonly string[],
   mode: "metadata_only" | "outline",
   context: ToolContext,
+  options?: { topLevelOnly?: boolean },
 ): Promise<ToolResult> {
   const resolvedPaths = inputPaths.map((p) => context.workspace.resolveReadableFile(p));
   throwIfAborted(context.signal);
@@ -3020,7 +3195,9 @@ async function toolReadFileBatch(
         continue;
       }
       try {
-        const res = await buildFileOutlineResult(filePath, display, stat.size, context.signal);
+        const res = await buildFileOutlineResult(filePath, display, stat.size, context.signal, {
+          ...(options?.topLevelOnly ? { topLevelOnly: true } : {}),
+        });
         blocks.push(res.output);
         if (res.instructionTargets !== undefined) instructionTargets.push(...res.instructionTargets);
         items.push(res.rawOutput as Record<string, unknown>);
@@ -3077,7 +3254,12 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     throw new ToolInputError('Provide either "path" or "paths", not both.');
   }
   const outline = booleanArg(args, "outline") === true;
+  const rawTopLevelOnly = booleanArg(args, "top_level_only");
+  const topLevelOnly = rawTopLevelOnly === true;
   const metadataOnly = booleanArg(args, "metadata_only") === true;
+  if (topLevelOnly && !outline) {
+    throw new ToolInputError('Argument "top_level_only" can only be used with "outline: true".');
+  }
   const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
   const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
   const cursorArg = stringArg(args, "cursor", { optional: true });
@@ -3098,17 +3280,16 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     if (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
       throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", or "cursor".');
     }
-    return await toolReadFileBatch(inputPaths, metadataOnly ? "metadata_only" : "outline", context);
+    return await toolReadFileBatch(inputPaths, metadataOnly ? "metadata_only" : "outline", context, {
+      ...(topLevelOnly ? { topLevelOnly: true } : {}),
+    });
   }
   const inputPath = rawPath!;
   if (inputPath.trim().length === 0) {
     throw new ToolInputError('Argument "path" cannot be empty.');
   }
-  if (metadataOnly && (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
-    throw new ToolInputError('Argument "metadata_only" cannot be combined with "offset", "limit", "cursor", or "outline".');
-  }
-  if (outline && (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
-    throw new ToolInputError('Argument "outline" cannot be combined with "offset", "limit", or "cursor".');
+  if (metadataOnly && (outline || topLevelOnly || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
+    throw new ToolInputError('Argument "metadata_only" cannot be combined with "offset", "limit", "cursor", "outline", or "top_level_only".');
   }
   if (requestedOffset !== undefined && !Number.isSafeInteger(requestedOffset)) {
     throw new ToolInputError('Argument "offset" must be a safe integer.');
@@ -3214,7 +3395,16 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     if (!stat.isFile()) {
       throw new Error(`${display} is not a regular file and cannot be outlined.`);
     }
-    return buildFileOutlineResult(filePath, display, stat.size, context.signal);
+    const outlineFileKey = NodeCrypto.createHash("sha256")
+      .update(JSON.stringify([filePath, stat.dev, stat.ino, stat.size, stat.mtimeMs]))
+      .digest("hex");
+    return buildFileOutlineResult(filePath, display, stat.size, context.signal, {
+      fileKey: outlineFileKey,
+      ...(requestedOffset === undefined ? {} : { offset: requestedOffset }),
+      ...(requestedLimit === undefined ? {} : { limit: requestedLimit }),
+      ...(cursorArg === undefined ? {} : { cursor: cursorArg }),
+      ...(rawTopLevelOnly === undefined ? {} : { topLevelOnly: rawTopLevelOnly }),
+    });
   }
   const normalizedInputPathForBom = path.normalize(inputPath);
   let continuationPathForBom = JSON.stringify(inputPath).length <= JSON.stringify(normalizedInputPathForBom).length

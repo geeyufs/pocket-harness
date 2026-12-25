@@ -261,16 +261,13 @@ test("read_file outline mode lists declarations, rejects range params, handles u
     assert.match(res.output, /L1: export interface AppConfig/);
     assert.match(res.output, /L4: export async function startApp/);
 
-    // Combining outline with offset, limit, or cursor is rejected.
-    for (const badArgs of [
-      { path: "src/app.ts", outline: true, offset: 1 },
-      { path: "src/app.ts", outline: true, limit: 10 },
-      { path: "src/app.ts", outline: true, cursor: "abc" },
-    ]) {
-      const bad = await executeTool("read_file", badArgs, ctx);
-      assert.equal(bad.isError, true);
-      assert.match(bad.output, /cannot be combined/);
-    }
+    // Invalid outline cursor or top_level_only without outline is rejected.
+    const badCursor = await executeTool("read_file", { path: "src/app.ts", outline: true, cursor: "abc" }, ctx);
+    assert.equal(badCursor.isError, true);
+    assert.match(badCursor.output, /Invalid read_file outline cursor/);
+    const badTopLevel = await executeTool("read_file", { path: "src/app.ts", top_level_only: true }, ctx);
+    assert.equal(badTopLevel.isError, true);
+    assert.match(badTopLevel.output, /only be used with "outline: true"/);
 
     // Unsupported extension returns a helpful non-error fallback.
     const unsupported = await executeTool("read_file", { path: "notes.xyz", outline: true }, ctx);
@@ -283,13 +280,88 @@ test("read_file outline mode lists declarations, rejects range params, handles u
     assert.equal(bin.isError, true);
     assert.match(bin.output, /binary file/);
 
-    // Huge outline stays within MAX_ACP_TEXT_CHARS with intact truncation footer.
+    // Huge outline stays within MAX_ACP_TEXT_CHARS, returns a continuation cursor, and pages to completion.
     const huge = await executeTool("read_file", { path: "src/huge.ts", outline: true }, ctx);
     assert.equal(huge.isError, false);
     assert.equal(huge.rawOutput.truncated, true);
     assert.ok(huge.rawOutput.symbols < 400);
     assert.ok(huge.output.length <= MAX_ACP_TEXT_CHARS);
     assert.match(huge.output, /showing \d+ of 400 declarations; output limit reached/);
+    assert.ok(typeof huge.rawOutput.cursor === "string" && huge.rawOutput.cursor.length > 0);
+
+    let totalPagedSymbols = huge.rawOutput.symbols;
+    let nextCursor = huge.rawOutput.cursor;
+    for (let page = 0; page < 10 && nextCursor; page++) {
+      const nextPage = await executeTool("read_file", { path: "src/huge.ts", outline: true, cursor: nextCursor }, ctx);
+      assert.equal(nextPage.isError, false);
+      assert.ok(nextPage.output.length <= MAX_ACP_TEXT_CHARS);
+      totalPagedSymbols += nextPage.rawOutput.symbols;
+      nextCursor = nextPage.rawOutput.cursor;
+    }
+    assert.equal(nextCursor, undefined);
+    assert.equal(totalPagedSymbols, 400);
+
+    // Offset and limit filter declarations by starting line and page cleanly.
+    const fromLater = await executeTool("read_file", { path: "src/huge.ts", outline: true, offset: 390, limit: 5 }, ctx);
+    assert.equal(fromLater.isError, false);
+    assert.equal(fromLater.rawOutput.symbols, 5);
+    assert.ok(typeof fromLater.rawOutput.cursor === "string");
+    assert.match(fromLater.output, /L391:/);
+
+    // top_level_only omits nested declarations.
+    writeFile(root, "src/nested.ts", [
+      "export class Service {",
+      "  async run() {",
+      "    function inner() {}",
+      "  }",
+      "}",
+      "export function helper() {}",
+    ].join("\n") + "\n");
+    const fullNested = await executeTool("read_file", { path: "src/nested.ts", outline: true }, ctx);
+    const topOnly = await executeTool("read_file", { path: "src/nested.ts", outline: true, top_level_only: true }, ctx);
+    assert.ok(fullNested.rawOutput.symbols > topOnly.rawOutput.symbols);
+    assert.equal(topOnly.rawOutput.symbols, 2);
+    assert.match(topOnly.output, /Service/);
+    assert.match(topOnly.output, /helper/);
+    assert.doesNotMatch(topOnly.output, /run\(/);
+
+    // top_level_only keeps pretty-printed JSON root keys, same-line JSON root keys, and filters nested Markdown headings.
+    writeFile(root, "src/config.json", '{\n  "name": "demo",\n  "nested": {\n    "k": 1\n  }\n}\n');
+    const jsonTop = await executeTool("read_file", { path: "src/config.json", outline: true, top_level_only: true }, ctx);
+    assert.equal(jsonTop.isError, false);
+    assert.equal(jsonTop.rawOutput.symbols, 2);
+    assert.match(jsonTop.output, /"name"/);
+    assert.match(jsonTop.output, /"nested"/);
+
+    writeFile(root, "src/inline.json", '{"a": {\n  "x": 1\n}, "b": 2}\n');
+    const inlineJsonTop = await executeTool("read_file", { path: "src/inline.json", outline: true, top_level_only: true }, ctx);
+    assert.equal(inlineJsonTop.isError, false);
+    assert.equal(inlineJsonTop.rawOutput.symbols, 2);
+    assert.match(inlineJsonTop.output, /"a"/);
+    assert.match(inlineJsonTop.output, /"b"/);
+
+    writeFile(root, "src/doc.md", "# Chapter 1\n\n## Section 1.1\n\n# Chapter 2\n\n## Section 2.1\n");
+    const mdTop = await executeTool("read_file", { path: "src/doc.md", outline: true, top_level_only: true }, ctx);
+    assert.equal(mdTop.isError, false);
+    assert.equal(mdTop.rawOutput.symbols, 2);
+    assert.match(mdTop.output, /# Chapter 1/);
+    assert.match(mdTop.output, /# Chapter 2/);
+    assert.doesNotMatch(mdTop.output, /Section 1\.1/);
+
+    // Continuing a top_level_only cursor works without repeating top_level_only.
+    const mdPage1 = await executeTool("read_file", { path: "src/doc.md", outline: true, top_level_only: true, limit: 1 }, ctx);
+    assert.equal(mdPage1.rawOutput.symbols, 1);
+    assert.ok(typeof mdPage1.rawOutput.cursor === "string");
+    const mdPage2 = await executeTool("read_file", { path: "src/doc.md", outline: true, cursor: mdPage1.rawOutput.cursor }, ctx);
+    assert.equal(mdPage2.isError, false);
+    assert.equal(mdPage2.rawOutput.symbols, 1);
+    assert.equal(mdPage2.rawOutput.topLevelOnly, true);
+    assert.match(mdPage2.output, /# Chapter 2/);
+
+    // Offset past the last declaration reports "no matching structural declarations in this range".
+    const pastRange = await executeTool("read_file", { path: "src/doc.md", outline: true, offset: 999 }, ctx);
+    assert.equal(pastRange.isError, false);
+    assert.match(pastRange.output, /no matching structural declarations in this range/);
   } finally {
     removeDir(root);
   }

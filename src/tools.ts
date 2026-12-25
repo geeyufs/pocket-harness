@@ -108,11 +108,18 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "read_file",
       description:
-        "Read a text file with 1-based line numbers, or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Paths are absolute or relative to the workspace cwd.",
+        "Read a text file with 1-based line numbers, or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Also supports metadata_only: true (byte size and line count without contents) and outline: true (structural declarations), both of which accept paths to inspect up to 50 files in one call. Paths are absolute or relative to the workspace cwd.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "File path." },
+          path: { type: "string", description: "File path. Provide either path or paths." },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: { type: "string" },
+            description: "Multiple file paths to inspect in one call (up to 50). Only supported with metadata_only: true or outline: true. Cannot be combined with path.",
+          },
           offset: {
             type: "integer",
             minimum: 1,
@@ -131,15 +138,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           outline: {
             type: "boolean",
             description:
-              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Cannot be combined with offset, limit, cursor, or metadata_only.",
+              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Supports path or paths. Cannot be combined with offset, limit, cursor, or metadata_only.",
           },
           metadata_only: {
             type: "boolean",
             description:
-              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Cannot be combined with offset, limit, cursor, or outline.",
+              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Supports path or paths. Cannot be combined with offset, limit, cursor, or outline.",
           },
         },
-        required: ["path"],
         additionalProperties: false,
       },
     },
@@ -200,7 +206,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           multiline: {
             type: "boolean",
-            description: "Search across line breaks. Normalizes CRLF and CR to LF, enables line anchors (^ and $), and defaults to matches mode. Use [\\s\\S] to match across lines with a wildcard. Supports matches and files modes.",
+            description: "Search across line breaks. Normalizes CRLF and CR to LF, enables line anchors (^ and $), and defaults to matches mode. Use [\\s\\S] to match across lines with a wildcard. Supports matches, files, and counts modes.",
           },
           include: {
             type: "string",
@@ -220,8 +226,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           output_mode: {
             type: "string",
-            enum: ["content", "matches", "files"],
-            description: 'Output format: "content" (matching lines with context), "matches" (matched text with 1-based UTF-16 line and column, exclusive end), or "files" (one path per matching file). Defaults to "content", or "matches" with multiline.',
+            enum: ["content", "matches", "files", "counts"],
+            description: 'Output format: "content" (matching lines with context), "matches" (matched text with 1-based UTF-16 line and column, exclusive end), "files" (one path per matching file), or "counts" (per-file match counts sorted highest first with total; cannot be combined with cursor). Defaults to "content", or "matches" with multiline.',
           },
         },
         required: ["pattern"],
@@ -234,7 +240,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "glob",
       description:
-        'Find files or directories by path pattern such as **/*.ts, src/**/*.tsx, **/sessions, or **/*.{json,yaml}. Supports filtering by entry type ("files", "dirs", or "all"), modification time (modified_within or modified_since), sorting by path or newest modified first (sort: "mtime"), and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips noisy/generated files by default, and reports when results are incomplete.',
+        'Find files or directories by path pattern such as **/*.ts, src/**/*.tsx, **/sessions, or **/*.{json,yaml}. Supports filtering by entry type ("files", "dirs", or "all"), modification time (modified_within or modified_since), byte size (min_bytes/max_bytes), text line count (min_lines/max_lines), per-file stats with totals (include_stats: true), sorting by path, newest modified first ("mtime"), largest size first ("size"), or most lines first ("lines"), and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips noisy/generated files by default, and reports when results are incomplete.',
       parameters: {
         type: "object",
         properties: {
@@ -266,10 +272,34 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "string",
             description: 'Only include entries modified at or after this ISO-8601 date or timestamp (e.g. "2026-12-20" or "2026-12-20T12:00:00Z").',
           },
+          min_bytes: {
+            type: "integer",
+            minimum: 0,
+            description: "Only include files with byte size >= min_bytes.",
+          },
+          max_bytes: {
+            type: "integer",
+            minimum: 0,
+            description: "Only include files with byte size <= max_bytes.",
+          },
+          min_lines: {
+            type: "integer",
+            minimum: 0,
+            description: "Only include text files with line count >= min_lines (skips binary files).",
+          },
+          max_lines: {
+            type: "integer",
+            minimum: 0,
+            description: "Only include text files with line count <= max_lines (skips binary files).",
+          },
+          include_stats: {
+            type: "boolean",
+            description: "Include byte size and text line count next to each file plus a summary total. Automatically enabled when sorting or filtering by size or lines.",
+          },
           sort: {
             type: "string",
-            enum: ["path", "mtime"],
-            description: 'Sort order: "path" (default, sorted depth-first order; supports cursor) or "mtime" (newest modified first; cannot be combined with cursor).',
+            enum: ["path", "mtime", "size", "lines"],
+            description: 'Sort order: "path" (default, sorted depth-first order; supports cursor), "mtime" (newest modified first), "size" (largest byte size first), or "lines" (most text lines first). Non-path sorts cannot be combined with cursor.',
           },
           limit: {
             type: "integer",
@@ -287,7 +317,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           cursor: {
             type: "string",
-            description: 'Continue a previous glob call that stopped early due to time, file, result, or output limits. Cannot be combined with sort: "mtime".',
+            description: 'Continue a previous glob call that stopped early due to time, file, result, or output limits. Only supported with sort: "path".',
           },
         },
         required: ["pattern"],
@@ -1090,11 +1120,48 @@ export function describeToolCall(
 ): ToolDescriptor {
   switch (name) {
     case "read_file": {
-      const inputPath = requiredString(args, "path");
+      const rawPath = stringArg(args, "path", { optional: true });
+      const rawPaths = args.paths;
+      if ((rawPath === undefined) === (rawPaths === undefined)) {
+        throw new ToolInputError('Provide either "path" or "paths", not both.');
+      }
       const outline = booleanArg(args, "outline") === true;
       const metadataOnly = booleanArg(args, "metadata_only") === true;
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+      if (rawPaths !== undefined) {
+        if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 50) {
+          throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
+        }
+        const inputPaths: string[] = [];
+        for (const item of rawPaths) {
+          if (typeof item !== "string" || item.trim().length === 0) {
+            throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
+          }
+          inputPaths.push(item);
+        }
+        if (metadataOnly === outline) {
+          throw new ToolInputError('Argument "paths" requires either "metadata_only: true" or "outline: true" (not both).');
+        }
+        if (offset !== undefined || limit !== undefined || args.cursor !== undefined) {
+          throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", or "cursor".');
+        }
+        const resolvedPaths = inputPaths.map((p) => workspace.resolveReadableFile(p));
+        return {
+          name,
+          title: metadataOnly ? `Inspect ${resolvedPaths.length} files` : `Outline ${resolvedPaths.length} files`,
+          kind: "read",
+          rawInput: metadataOnly
+            ? { paths: resolvedPaths, metadata_only: true }
+            : { paths: resolvedPaths, outline: true },
+          locations: resolvedPaths.flatMap((p) => locationsFor(p)),
+          requiresPermission: false,
+        };
+      }
+      const inputPath = rawPath!;
+      if (inputPath.trim().length === 0) {
+        throw new ToolInputError('Argument "path" cannot be empty.');
+      }
       const filePath = workspace.resolveReadableFile(inputPath);
       const display = workspace.display(filePath);
       return {
@@ -1234,6 +1301,11 @@ export function describeToolCall(
           ...(parsed.entryType !== "files" ? { type: parsed.entryType } : {}),
           ...(parsed.modifiedWithin === undefined ? {} : { modified_within: parsed.modifiedWithin }),
           ...(parsed.modifiedSince === undefined ? {} : { modified_since: parsed.modifiedSince }),
+          ...(parsed.minBytes === undefined ? {} : { min_bytes: parsed.minBytes }),
+          ...(parsed.maxBytes === undefined ? {} : { max_bytes: parsed.maxBytes }),
+          ...(parsed.minLines === undefined ? {} : { min_lines: parsed.minLines }),
+          ...(parsed.maxLines === undefined ? {} : { max_lines: parsed.maxLines }),
+          ...(parsed.includeStats ? { include_stats: true } : {}),
           ...(parsed.sort !== "path" ? { sort: parsed.sort } : {}),
           ...(parsed.explicitLimit === undefined ? {} : { limit: parsed.explicitLimit }),
           ...(parsed.includeNoisy ? { include_noisy: true } : {}),
@@ -2428,6 +2500,150 @@ function detectImageMimeType(head: Buffer): string | undefined {
   return undefined;
 }
 
+interface FileLineStats {
+  isBinary: boolean;
+  lines: number | null;
+  lineCountStatus: "exact" | "bounded" | "unavailable";
+  minLines?: number;
+}
+
+async function inspectFileLineStats(
+  filePath: string,
+  bytes: number,
+  signal: AbortSignal,
+): Promise<FileLineStats> {
+  throwIfAborted(signal);
+  if (bytes === 0) {
+    return { isBinary: false, lines: 0, lineCountStatus: "exact" };
+  }
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    if (bytes >= 2) {
+      const head = Buffer.alloc(12);
+      const { bytesRead } = await handle.read(head, 0, Math.min(12, bytes), 0);
+      const headSlice = head.subarray(0, bytesRead);
+      if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" || detectImageMimeType(headSlice) !== undefined) {
+        return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+      }
+      const utf16Encoding = detectUtf16Bom(headSlice.subarray(0, Math.min(4, headSlice.length)));
+      if (utf16Encoding !== undefined) {
+        if (bytes % 2 !== 0) return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+        if (bytes <= MAX_LINE_COUNT_FILE_BYTES) {
+          const fullBuffer = await handle.readFile();
+          try {
+            const decodedText = decodeTextBuffer(fullBuffer, filePath, "read").text;
+            const totalLines = decodedText.length === 0 ? 0 : splitSearchLines(decodedText).length;
+            return { isBinary: false, lines: totalLines, lineCountStatus: "exact" };
+          } catch (error) {
+            if (error instanceof Error && error.message.endsWith("looks like a binary file.")) {
+              return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+            }
+            return { isBinary: false, lines: null, lineCountStatus: "unavailable" };
+          }
+        }
+        const scanLimit = MAX_LINE_COUNT_FILE_BYTES - (MAX_LINE_COUNT_FILE_BYTES % 2);
+        const buf = Buffer.allocUnsafe(scanLimit);
+        let filled = 0;
+        while (filled < scanLimit) {
+          throwIfAborted(signal);
+          const { bytesRead: readCount } = await handle.read(buf, filled, scanLimit - filled, filled);
+          if (readCount <= 0) break;
+          filled += readCount;
+        }
+        const sample = buf.subarray(0, filled - (filled % 2));
+        const payload = sample.subarray(2);
+        const leBytes = utf16Encoding === "utf-16be" ? Buffer.from(payload).swap16() : payload;
+        const text = leBytes.toString("utf16le");
+        if (text.includes("\0") || hasDisallowedTextControlChar(text)) {
+          return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+        }
+        const minLines = text.length === 0 ? 0 : splitSearchLines(text).length;
+        return { isBinary: false, lines: null, lineCountStatus: "bounded", minLines };
+      }
+    }
+
+    let totalLines = 0;
+    let lineHasChars = false;
+    let pendingCR = false;
+    let bytesScanned = 0;
+    let position = 0;
+    let sawInvalidUtf8 = false;
+    let sawBinaryControlByte = false;
+    let utf8Carry: Buffer = Buffer.alloc(0);
+    const buffer = Buffer.alloc(64 * 1024);
+    while (bytesScanned < MAX_LINE_COUNT_FILE_BYTES && position < bytes) {
+      throwIfAborted(signal);
+      const toRead = Math.min(buffer.length, MAX_LINE_COUNT_FILE_BYTES - bytesScanned);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, position);
+      if (bytesRead <= 0) break;
+      const slice = buffer.subarray(0, bytesRead);
+      if (slice.indexOf(0) >= 0) {
+        return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+      }
+      if (!sawBinaryControlByte && hasDisallowedBinaryControlByte(slice)) {
+        sawBinaryControlByte = true;
+      }
+      if (!sawInvalidUtf8) {
+        const combined = utf8Carry.length > 0 ? Buffer.concat([utf8Carry, slice]) : slice;
+        const suffixLen = position + slice.length < bytes ? incompleteUtf8SuffixLength(combined) : 0;
+        const validCheckEnd = combined.length - suffixLen;
+        if (validCheckEnd > 0 && !isChunkValidUtf8(combined.subarray(0, validCheckEnd))) {
+          sawInvalidUtf8 = true;
+          utf8Carry = Buffer.alloc(0);
+        } else {
+          utf8Carry = suffixLen > 0 ? Buffer.from(combined.subarray(validCheckEnd)) : Buffer.alloc(0);
+        }
+      }
+      if (sawInvalidUtf8 && sawBinaryControlByte) {
+        return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+      }
+      bytesScanned += bytesRead;
+      position += bytesRead;
+      let index = 0;
+      let nextLF = slice.indexOf(10);
+      let nextCR = slice.indexOf(13);
+      while (index < slice.length) {
+        if (pendingCR) {
+          pendingCR = false;
+          if (slice[index] === 10) {
+            index++;
+            if (nextLF < index) nextLF = slice.indexOf(10, index);
+            continue;
+          }
+        }
+        const lineEnd = Math.min(nextLF < 0 ? slice.length : nextLF, nextCR < 0 ? slice.length : nextCR);
+        if (lineEnd === index) {
+          totalLines++;
+          lineHasChars = false;
+          const wasCR = slice[index] === 13;
+          index++;
+          if (wasCR) {
+            pendingCR = true;
+            nextCR = slice.indexOf(13, index);
+          } else {
+            nextLF = slice.indexOf(10, index);
+          }
+          continue;
+        }
+        lineHasChars = true;
+        index = lineEnd;
+      }
+    }
+    const scanLimitReached = position < bytes;
+    if (!scanLimitReached && utf8Carry.length > 0) sawInvalidUtf8 = true;
+    if (sawInvalidUtf8 && sawBinaryControlByte) {
+      return { isBinary: true, lines: null, lineCountStatus: "unavailable" };
+    }
+    if (scanLimitReached) {
+      return { isBinary: false, lines: null, lineCountStatus: "bounded", minLines: totalLines + (lineHasChars ? 1 : 0) };
+    }
+    if (lineHasChars) totalLines++;
+    return { isBinary: false, lines: totalLines, lineCountStatus: "exact" };
+  } finally {
+    await handle.close();
+  }
+}
+
 function formatMetadataReadAdvice(totalLines: number, bytes: number, canOutline: boolean): string {
   const outlineSuffix = canOutline ? " or use outline: true" : "";
   if (totalLines <= DEFAULT_READ_LINES && bytes <= MAX_MODEL_OUTPUT_CHARS) {
@@ -2731,13 +2947,163 @@ async function buildFileMetadataResult(
   };
 }
 
+async function toolReadFileBatch(
+  inputPaths: readonly string[],
+  mode: "metadata_only" | "outline",
+  context: ToolContext,
+): Promise<ToolResult> {
+  const resolvedPaths = inputPaths.map((p) => context.workspace.resolveReadableFile(p));
+  throwIfAborted(context.signal);
+
+  const items: Array<Record<string, unknown>> = [];
+  const blocks: string[] = [];
+  const instructionTargets: string[] = [];
+  let totalFiles = 0;
+  let totalBytes = 0;
+  let totalLines = 0;
+  let anyBounded = false;
+
+  for (const filePath of resolvedPaths) {
+    throwIfAborted(context.signal);
+    const display = context.workspace.display(filePath);
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (error) {
+      const message = `${display}: Error: ${errorMessage(error)}`;
+      blocks.push(message);
+      items.push({ path: filePath, isError: true, error: errorMessage(error) });
+      continue;
+    }
+    if (stat.isDirectory()) {
+      const message = `${display}: Error: is a directory. Use list_dir instead.`;
+      blocks.push(message);
+      items.push({ path: filePath, isError: true, error: "is a directory" });
+      continue;
+    }
+    if (mode === "metadata_only") {
+      try {
+        let headSlice: Buffer | undefined;
+        if (stat.isFile() && stat.size >= 2) {
+          const head = Buffer.alloc(12);
+          const peekHandle = await fs.promises.open(filePath, "r");
+          try {
+            const { bytesRead } = await peekHandle.read(head, 0, Math.min(12, stat.size), 0);
+            headSlice = head.subarray(0, bytesRead);
+          } finally {
+            await peekHandle.close();
+          }
+        }
+        const res = await buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
+        blocks.push(res.output);
+        const raw = res.rawOutput as Record<string, unknown>;
+        items.push(raw);
+        totalFiles += 1;
+        totalBytes += typeof raw.bytes === "number" ? raw.bytes : 0;
+        if (raw.lineCountStatus === "exact" && typeof raw.lines === "number") {
+          totalLines += raw.lines;
+        } else if (raw.lineCountStatus === "bounded" && typeof raw.minLines === "number") {
+          totalLines += raw.minLines;
+          anyBounded = true;
+        }
+      } catch (error) {
+        if (context.signal.aborted) throw error;
+        const message = `${display}: Error: ${errorMessage(error)}`;
+        blocks.push(message);
+        items.push({ path: filePath, isError: true, error: errorMessage(error) });
+      }
+    } else {
+      if (!stat.isFile()) {
+        const message = `${display}: Error: is not a regular file and cannot be outlined.`;
+        blocks.push(message);
+        items.push({ path: filePath, isError: true, error: "not a regular file" });
+        continue;
+      }
+      try {
+        const res = await buildFileOutlineResult(filePath, display, stat.size, context.signal);
+        blocks.push(res.output);
+        if (res.instructionTargets !== undefined) instructionTargets.push(...res.instructionTargets);
+        items.push(res.rawOutput as Record<string, unknown>);
+      } catch (error) {
+        if (context.signal.aborted) throw error;
+        const message = `${display}: Error: ${errorMessage(error)}`;
+        blocks.push(message);
+        items.push({ path: filePath, isError: true, error: errorMessage(error) });
+      }
+    }
+  }
+
+  if (mode === "metadata_only") {
+    const totalLine =
+      totalFiles > 0
+        ? `Total: ${totalFiles} ${totalFiles === 1 ? "file" : "files"}, ${totalLines}${anyBounded ? "+" : ""} ${totalLines === 1 && !anyBounded ? "line" : "lines"}, ${totalBytes} bytes`
+        : undefined;
+    const fullOutput = totalLine !== undefined ? `${blocks.join("\n")}\n${totalLine}` : blocks.join("\n");
+    const output = truncateMiddle(fullOutput, MAX_MODEL_OUTPUT_CHARS);
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        metadataOnly: true,
+        items,
+        totals: { files: totalFiles, bytes: totalBytes, lines: totalLines, ...(anyBounded ? { anyBounded: true } : {}) },
+        type: "text",
+        text: boundRawOutputText(output),
+      },
+    };
+  }
+
+  const joined = blocks.join("\n\n");
+  const truncated = joined.length > MAX_MODEL_OUTPUT_CHARS;
+  const output = truncated ? truncateMiddle(joined, MAX_MODEL_OUTPUT_CHARS) : joined;
+  return {
+    output,
+    isError: false,
+    ...(instructionTargets.length > 0 ? { instructionTargets } : {}),
+    rawOutput: {
+      outline: true,
+      items,
+      truncated,
+      type: "text",
+      text: boundRawOutputText(output),
+    },
+  };
+}
+
 async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
-  const inputPath = requiredString(args, "path");
+  const rawPath = stringArg(args, "path", { optional: true });
+  const rawPaths = args.paths;
+  if ((rawPath === undefined) === (rawPaths === undefined)) {
+    throw new ToolInputError('Provide either "path" or "paths", not both.');
+  }
   const outline = booleanArg(args, "outline") === true;
   const metadataOnly = booleanArg(args, "metadata_only") === true;
   const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
   const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
   const cursorArg = stringArg(args, "cursor", { optional: true });
+  if (rawPaths !== undefined) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 50) {
+      throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
+    }
+    const inputPaths: string[] = [];
+    for (const item of rawPaths) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
+      }
+      inputPaths.push(item);
+    }
+    if (metadataOnly === outline) {
+      throw new ToolInputError('Argument "paths" requires either "metadata_only: true" or "outline: true" (not both).');
+    }
+    if (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+      throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", or "cursor".');
+    }
+    return await toolReadFileBatch(inputPaths, metadataOnly ? "metadata_only" : "outline", context);
+  }
+  const inputPath = rawPath!;
+  if (inputPath.trim().length === 0) {
+    throw new ToolInputError('Argument "path" cannot be empty.');
+  }
   if (metadataOnly && (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
     throw new ToolInputError('Argument "metadata_only" cannot be combined with "offset", "limit", "cursor", or "outline".');
   }
@@ -3305,7 +3671,7 @@ function workspaceRootForPath(
   throw new Error("Path is outside the workspace roots.");
 }
 
-type SearchOutputMode = "content" | "matches" | "files";
+type SearchOutputMode = "content" | "matches" | "files" | "counts";
 
 interface ParsedSearchFilesArgs {
   pattern: string;
@@ -3338,11 +3704,11 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     max: MAX_SEARCH_MATCHES,
   }) ?? DEFAULT_SEARCH_MATCHES;
   const rawOutputMode = stringArg(args, "output_mode", { optional: true }) ?? (multiline ? "matches" : "content");
-  if (rawOutputMode !== "content" && rawOutputMode !== "files" && rawOutputMode !== "matches") {
-    throw new ToolInputError('Argument "output_mode" must be "content", "matches", or "files".');
+  if (rawOutputMode !== "content" && rawOutputMode !== "files" && rawOutputMode !== "matches" && rawOutputMode !== "counts") {
+    throw new ToolInputError('Argument "output_mode" must be "content", "matches", "files", or "counts".');
   }
   if (multiline && rawOutputMode === "content") {
-    throw new ToolInputError('Argument "multiline" requires output_mode "matches" or "files".');
+    throw new ToolInputError('Argument "multiline" requires output_mode "matches", "files", or "counts".');
   }
   const rawContextLines = integerArg(args, "context_lines", {
     optional: true,
@@ -3374,6 +3740,9 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
       throw new ToolInputError('Argument "cursor" cannot be empty.');
     }
     cursor = trimmed;
+  }
+  if (cursor !== undefined && rawOutputMode === "counts") {
+    throw new ToolInputError('Argument "cursor" cannot be combined with output_mode: "counts".');
   }
   return {
     pattern,
@@ -4493,7 +4862,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
   }
 
-  const spanMatcher = outputMode === "matches" || multiline
+  const spanMatcher = outputMode === "matches" || outputMode === "counts" || multiline
     ? createSearchSpanMatcher(pattern, literal, caseSensitive, multiline)
     : undefined;
   const matcher = spanMatcher === undefined
@@ -4534,6 +4903,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const blockWalkPaths: string[] = [];
   const searchEntries: SearchResultEntry[] = [];
   const matchedFiles: string[] = [];
+  const countEntries: Array<{ path: string; matches: number }> = [];
+  let totalCountMatches = 0;
   let selectedCount = 0;
   let resultLimitHit = false;
   let perFileLimitHit = false;
@@ -4670,6 +5041,24 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
         );
       };
+
+      if (outputMode === "counts") {
+        let fileMatchCount = 0;
+        let scanOffset = fileStart;
+        while (true) {
+          const batch = runScan(scanOffset, 10_000, false)!;
+          fileMatchCount += batch.length;
+          if (batch.length < 10_000) break;
+          const nextOffset = batch[batch.length - 1]!.next;
+          if (nextOffset <= scanOffset) break;
+          scanOffset = nextOffset;
+        }
+        markWalkProcessed();
+        if (fileMatchCount === 0) return;
+        totalCountMatches += fileMatchCount;
+        countEntries.push({ path: relative, matches: fileMatchCount });
+        return;
+      }
 
       if (selectedCount >= maxResults) {
         const probe = runScan(fileStart, 1, true);
@@ -5150,9 +5539,11 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (resultLimitHit) {
       incompleteReasons.push("result_limit");
       notes.push(
-        outputMode === "files"
-          ? `stopped at ${maxResults} matching files`
-          : `stopped at ${maxResults} matches`,
+        outputMode === "counts"
+          ? `showing top ${maxResults} matching files`
+          : outputMode === "files"
+            ? `stopped at ${maxResults} matching files`
+            : `stopped at ${maxResults} matches`,
       );
     }
     if (perFileLimitHit) {
@@ -5263,9 +5654,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         )
       : undefined;
 
-  const hasMatches = outputMode === "files" ? blocks.length > 0 : searchEntries.length > 0;
+  const hasMatches =
+    outputMode === "counts"
+      ? countEntries.length > 0
+      : outputMode === "files"
+        ? blocks.length > 0
+        : searchEntries.length > 0;
   if (!hasMatches) {
-    const zeroMatchCursor = defaultContinuationCursor;
+    const zeroMatchCursor = outputMode === "counts" ? undefined : defaultContinuationCursor;
     const info = buildSearchIncompleteInfo(false, zeroMatchCursor);
     const boundedPattern = pattern.length > 200 ? `${pattern.slice(0, 197)}...` : pattern;
     const boundedDisplayRoot = displayRoot.length > 400 ? `${displayRoot.slice(0, 397)}...` : displayRoot;
@@ -5319,6 +5715,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         matches: 0,
         ...(outputMode === "files" ? { files: [] } : {}),
         ...(outputMode === "matches" ? { matchDetails: [] } : {}),
+        ...(outputMode === "counts" ? { files: [], counts: [], totalMatches: 0, matchedFiles: 0 } : {}),
         ...(multiline ? { multiline } : {}),
         outputMode,
         truncated: info.truncated,
@@ -5330,6 +5727,70 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         searchedFiles,
         skipped,
         output: boundRawOutputText(output),
+      },
+    };
+  }
+
+  if (outputMode === "counts") {
+    countEntries.sort((a, b) => b.matches - a.matches || a.path.localeCompare(b.path));
+    if (countEntries.length > maxResults) {
+      resultLimitHit = true;
+    }
+    const shownCounts = countEntries.slice(0, maxResults);
+    const countBlocks: BudgetedBlock[] = shownCounts.map((entry) => ({
+      lines: [`${entry.path}: ${entry.matches} ${entry.matches === 1 ? "match" : "matches"}`],
+      matchCount: 1,
+    }));
+    const buildCountFooter = (outputBudgetTruncated: boolean, emittedCount: number): string | undefined => {
+      const info = buildSearchIncompleteInfo(outputBudgetTruncated);
+      const totalLine = `Total: ${totalCountMatches} ${totalCountMatches === 1 ? "match" : "matches"} across ${countEntries.length} ${countEntries.length === 1 ? "file" : "files"}${countEntries.length > emittedCount ? ` (showing top ${emittedCount})` : ""}`;
+      const filteredNotes = info.notes.filter((note) => !(countEntries.length > emittedCount && note.startsWith("showing top ")));
+      const noteLine = filteredNotes.length > 0 ? `... (${filteredNotes.join("; ")})` : undefined;
+      return noteLine !== undefined ? `${totalLine}\n${noteLine}` : totalLine;
+    };
+    let countBudgeted = formatBudgetedBlocks(
+      countBlocks,
+      "\n",
+      MAX_SEARCH_OUTPUT_CHARS,
+      (outputBudgetTruncated) => buildCountFooter(outputBudgetTruncated, shownCounts.length),
+    );
+    if (countBudgeted.outputBudgetTruncated && countBudgeted.emittedBlocks < shownCounts.length) {
+      let maxAllowed = countBudgeted.emittedBlocks;
+      for (let pass = 0; pass < 4; pass++) {
+        const prev = countBudgeted.emittedBlocks;
+        maxAllowed = Math.min(maxAllowed, prev);
+        countBudgeted = formatBudgetedBlocks(
+          countBlocks,
+          "\n",
+          MAX_SEARCH_OUTPUT_CHARS,
+          (outputBudgetTruncated) => buildCountFooter(outputBudgetTruncated, maxAllowed),
+          maxAllowed,
+        );
+        if (countBudgeted.emittedBlocks === prev) break;
+      }
+    }
+    const finalCountInfo = buildSearchIncompleteInfo(countBudgeted.outputBudgetTruncated);
+    const emittedCounts = shownCounts.slice(0, countBudgeted.emittedBlocks);
+    return {
+      output: countBudgeted.text,
+      isError: false,
+      rawOutput: {
+        path: searchPath,
+        matches: totalCountMatches,
+        totalMatches: totalCountMatches,
+        matchedFiles: countEntries.length,
+        files: emittedCounts.map((entry) => entry.path),
+        counts: emittedCounts,
+        ...(multiline ? { multiline } : {}),
+        outputMode,
+        truncated: finalCountInfo.truncated,
+        complete: finalCountInfo.complete,
+        incompleteReasons: finalCountInfo.incompleteReasons,
+        visitedFiles,
+        includedFiles,
+        searchedFiles,
+        skipped,
+        output: boundRawOutputText(countBudgeted.text),
       },
     };
   }
@@ -5683,6 +6144,8 @@ function parseDurationMs(raw: string): number {
   return ms;
 }
 
+type GlobSortMode = "path" | "mtime" | "size" | "lines";
+
 interface ParsedGlobArgs {
   pattern: string;
   inputPaths: string[];
@@ -5692,7 +6155,12 @@ interface ParsedGlobArgs {
   modifiedWithinMs?: number;
   modifiedSince?: string;
   modifiedSinceMs?: number;
-  sort: "path" | "mtime";
+  minBytes?: number;
+  maxBytes?: number;
+  minLines?: number;
+  maxLines?: number;
+  includeStats: boolean;
+  sort: GlobSortMode;
   limit: number;
   explicitLimit?: number;
   includeNoisy: boolean;
@@ -5757,9 +6225,24 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
     modifiedSinceMs = parsed;
   }
 
+  const minBytes = integerArg(args, "min_bytes", { optional: true, min: 0 });
+  const maxBytes = integerArg(args, "max_bytes", { optional: true, min: 0 });
+  if (minBytes !== undefined && maxBytes !== undefined && minBytes > maxBytes) {
+    throw new ToolInputError('Argument "min_bytes" cannot be greater than "max_bytes".');
+  }
+  const minLines = integerArg(args, "min_lines", { optional: true, min: 0 });
+  const maxLines = integerArg(args, "max_lines", { optional: true, min: 0 });
+  if (minLines !== undefined && maxLines !== undefined && minLines > maxLines) {
+    throw new ToolInputError('Argument "min_lines" cannot be greater than "max_lines".');
+  }
+  const includeStats = booleanArg(args, "include_stats") ?? false;
+
   const rawSort = stringArg(args, "sort", { optional: true }) ?? "path";
-  if (rawSort !== "path" && rawSort !== "mtime") {
-    throw new ToolInputError('Argument "sort" must be "path" or "mtime".');
+  if (rawSort !== "path" && rawSort !== "mtime" && rawSort !== "size" && rawSort !== "lines") {
+    throw new ToolInputError('Argument "sort" must be "path", "mtime", "size", or "lines".');
+  }
+  if (rawType === "dirs" && (minBytes !== undefined || maxBytes !== undefined || minLines !== undefined || maxLines !== undefined || rawSort === "size" || rawSort === "lines")) {
+    throw new ToolInputError('Size and line filters or sorting cannot be combined with type: "dirs".');
   }
 
   const explicitLimit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 });
@@ -5773,8 +6256,8 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
     if (trimmed.length === 0) throw new ToolInputError('Argument "cursor" cannot be empty.');
     cursor = trimmed;
   }
-  if (cursor !== undefined && rawSort === "mtime") {
-    throw new ToolInputError('Argument "cursor" cannot be combined with sort: "mtime".');
+  if (cursor !== undefined && rawSort !== "path") {
+    throw new ToolInputError(`Argument "cursor" cannot be combined with sort: "${rawSort}".`);
   }
 
   return {
@@ -5784,6 +6267,11 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
     entryType: rawType,
     ...(modifiedWithin === undefined ? {} : { modifiedWithin, modifiedWithinMs }),
     ...(modifiedSince === undefined ? {} : { modifiedSince, modifiedSinceMs }),
+    ...(minBytes === undefined ? {} : { minBytes }),
+    ...(maxBytes === undefined ? {} : { maxBytes }),
+    ...(minLines === undefined ? {} : { minLines }),
+    ...(maxLines === undefined ? {} : { maxLines }),
+    includeStats,
     sort: rawSort,
     limit,
     ...(explicitLimit === undefined ? {} : { explicitLimit }),
@@ -5795,9 +6283,15 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
 
 interface GlobMatchedItem {
   display: string;
+  kind: "file" | "dir";
   walkPath: string;
   rootIndex: number;
   mtimeMs: number;
+  bytes?: number;
+  lines?: number | null;
+  lineCountStatus?: "exact" | "bounded" | "unavailable";
+  minLines?: number;
+  isBinary?: boolean;
   skippedNoisySnapshot: number;
 }
 
@@ -5811,6 +6305,11 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     modifiedWithinMs,
     modifiedSince,
     modifiedSinceMs,
+    minBytes,
+    maxBytes,
+    minLines,
+    maxLines,
+    includeStats,
     sort,
     limit,
     includeNoisy,
@@ -5838,6 +6337,11 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     entryType,
     modifiedWithin: modifiedWithin ?? null,
     modifiedSince: modifiedSince ?? null,
+    minBytes: minBytes ?? null,
+    maxBytes: maxBytes ?? null,
+    minLines: minLines ?? null,
+    maxLines: maxLines ?? null,
+    includeStats,
     sort,
     includeNoisy,
     includeIgnored,
@@ -5861,7 +6365,11 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   if (modifiedSinceMs !== undefined) {
     minMtimeMs = minMtimeMs === undefined ? modifiedSinceMs : Math.max(minMtimeMs, modifiedSinceMs);
   }
-  const needsStat = minMtimeMs !== undefined || sort === "mtime";
+  const needsSize = minBytes !== undefined || maxBytes !== undefined || sort === "size" || includeStats;
+  const needsLines = minLines !== undefined || maxLines !== undefined || sort === "lines" || includeStats;
+  const showStats = needsSize || needsLines;
+  const needsStat = minMtimeMs !== undefined || sort === "mtime" || needsSize || needsLines;
+  const isSortedGlob = sort !== "path";
 
   const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
   const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
@@ -5874,7 +6382,12 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   }
 
   const matchedItems: GlobMatchedItem[] = [];
-  let totalMtimeMatched = 0;
+  let totalSortedMatched = 0;
+  let totalAllMatchedFiles = 0;
+  let totalAllMatchedBytes = 0;
+  let totalAllMatchedLines = 0;
+  let totalAllAnyBounded = false;
+  let boundedLineIncompleteCount = 0;
   let resultLimitHit = false;
   let skippedNoisy = 0;
   let skippedMissingRoots = 0;
@@ -5899,16 +6412,61 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     return displayed;
   };
 
-  const sortMtimeItems = (items: GlobMatchedItem[]): void => {
-    items.sort((a, b) => b.mtimeMs - a.mtimeMs || a.display.localeCompare(b.display));
+  const formatGlobLine = (item: GlobMatchedItem): string => {
+    if (!showStats || item.kind !== "file") return item.display;
+    const parts: string[] = [];
+    if (needsLines) {
+      if (item.isBinary || item.lineCountStatus === "unavailable") {
+        parts.push("binary");
+      } else if (item.lineCountStatus === "bounded") {
+        parts.push(`>=${item.minLines ?? 0} lines (bounded)`);
+      } else if (item.lines !== null && item.lines !== undefined) {
+        parts.push(`${item.lines} ${item.lines === 1 ? "line" : "lines"}`);
+      }
+    }
+    if (item.bytes !== undefined) {
+      parts.push(`${item.bytes} bytes`);
+    }
+    return parts.length > 0 ? `${item.display} (${parts.join(", ")})` : item.display;
+  };
+
+  const effectiveLineRank = (item: GlobMatchedItem): number => {
+    if (item.kind !== "file" || item.isBinary || item.lineCountStatus === "unavailable") return -1;
+    if (item.lineCountStatus === "bounded") return item.minLines ?? 0;
+    return item.lines ?? -1;
+  };
+
+  const sortMatchedItems = (items: GlobMatchedItem[]): void => {
+    if (sort === "mtime") {
+      items.sort((a, b) => b.mtimeMs - a.mtimeMs || a.display.localeCompare(b.display));
+    } else if (sort === "size") {
+      items.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1) || a.display.localeCompare(b.display));
+    } else if (sort === "lines") {
+      items.sort(
+        (a, b) =>
+          effectiveLineRank(b) - effectiveLineRank(a) ||
+          (b.bytes ?? -1) - (a.bytes ?? -1) ||
+          a.display.localeCompare(b.display),
+      );
+    }
   };
 
   const recordMatchedItem = (item: GlobMatchedItem): boolean => {
-    if (sort === "mtime") {
-      totalMtimeMatched += 1;
+    if (isSortedGlob) {
+      totalSortedMatched += 1;
+      if (item.kind === "file") {
+        totalAllMatchedFiles += 1;
+        totalAllMatchedBytes += item.bytes ?? 0;
+        if (!item.isBinary && item.lineCountStatus === "exact" && typeof item.lines === "number") {
+          totalAllMatchedLines += item.lines;
+        } else if (item.lineCountStatus === "bounded") {
+          totalAllMatchedLines += item.minLines ?? 0;
+          totalAllAnyBounded = true;
+        }
+      }
       matchedItems.push(item);
       if (matchedItems.length >= limit * 4) {
-        sortMtimeItems(matchedItems);
+        sortMatchedItems(matchedItems);
         matchedItems.length = limit;
       }
       return false;
@@ -5993,9 +6551,61 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
           batch.map(async (item) => {
             try {
               const s = await fs.promises.stat(item.entry.absolutePath);
-              return { item, mtimeMs: s.mtimeMs, unreadable: false };
-            } catch {
-              return { item, mtimeMs: 0, unreadable: true };
+              const kind = item.entry.kind === "dir" ? "dir" as const : "file" as const;
+              if (minMtimeMs !== undefined && s.mtimeMs < minMtimeMs) {
+                return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+              }
+              if (kind === "file") {
+                if (minBytes !== undefined && s.size < minBytes) {
+                  return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                }
+                if (maxBytes !== undefined && s.size > maxBytes) {
+                  return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                }
+                if (needsLines) {
+                  const lineStats = await inspectFileLineStats(item.entry.absolutePath, s.size, context.signal);
+                  if (minLines !== undefined || maxLines !== undefined) {
+                    if (lineStats.isBinary || lineStats.lineCountStatus === "unavailable") {
+                      return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                    }
+                    if (lineStats.lineCountStatus === "bounded") {
+                      const lowerBound = lineStats.minLines ?? 0;
+                      const failsMax = maxLines !== undefined && lowerBound > maxLines;
+                      if (failsMax) {
+                        return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                      }
+                      const undecidableMin = minLines !== undefined && lowerBound < minLines;
+                      const undecidableMax = maxLines !== undefined && lowerBound <= maxLines;
+                      if (undecidableMin || undecidableMax) {
+                        return {
+                          item,
+                          kind,
+                          mtimeMs: s.mtimeMs,
+                          bytes: s.size,
+                          filteredOut: true,
+                          boundedUndecidable: true,
+                          unreadable: false,
+                        };
+                      }
+                    } else {
+                      const exactCount = lineStats.lines ?? 0;
+                      if (minLines !== undefined && exactCount < minLines) {
+                        return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                      }
+                      if (maxLines !== undefined && exactCount > maxLines) {
+                        return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+                      }
+                    }
+                  }
+                  return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, lineStats, filteredOut: false, unreadable: false };
+                }
+              } else if (minBytes !== undefined || maxBytes !== undefined || minLines !== undefined || maxLines !== undefined) {
+                return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: true, unreadable: false };
+              }
+              return { item, kind, mtimeMs: s.mtimeMs, bytes: s.size, filteredOut: false, unreadable: false };
+            } catch (error) {
+              if (context.signal.aborted) throw error;
+              return { item, kind: "file" as const, mtimeMs: 0, bytes: 0, filteredOut: false, unreadable: true };
             }
           }),
         );
@@ -6007,17 +6617,32 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
             lastProcessedWalkPath = res.item.entry.relativePath;
             continue;
           }
-          if (minMtimeMs !== undefined && res.mtimeMs < minMtimeMs) {
+          if (res.filteredOut) {
+            if ("boundedUndecidable" in res && res.boundedUndecidable) {
+              boundedLineIncompleteCount += 1;
+            }
             lastProcessedRootIndex = rootIndex;
             lastProcessedWalkPath = res.item.entry.relativePath;
             continue;
           }
-          const kind = res.item.entry.kind === "dir" ? "dir" : "file";
+          if (sort === "lines" && res.lineStats?.lineCountStatus === "bounded") {
+            boundedLineIncompleteCount += 1;
+          }
           const stop = recordMatchedItem({
-            display: formatEntryDisplay(res.item.entry.absolutePath, kind),
+            display: formatEntryDisplay(res.item.entry.absolutePath, res.kind),
+            kind: res.kind,
             walkPath: res.item.entry.relativePath,
             rootIndex,
             mtimeMs: res.mtimeMs,
+            ...(res.kind === "file" ? { bytes: res.bytes } : {}),
+            ...(res.lineStats === undefined
+              ? {}
+              : {
+                  lines: res.lineStats.lines,
+                  lineCountStatus: res.lineStats.lineCountStatus,
+                  ...(res.lineStats.minLines === undefined ? {} : { minLines: res.lineStats.minLines }),
+                  ...(res.lineStats.isBinary ? { isBinary: true } : {}),
+                }),
             skippedNoisySnapshot: res.item.skippedNoisyAtEntry,
           });
           if (stop) return true;
@@ -6042,6 +6667,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
           const kind = entry.kind === "dir" ? "dir" : "file";
           const stop = recordMatchedItem({
             display: formatEntryDisplay(entry.absolutePath, kind),
+            kind,
             walkPath: entry.relativePath,
             rootIndex,
             mtimeMs: 0,
@@ -6125,9 +6751,9 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   }
   throwIfAborted(context.signal);
 
-  if (sort === "mtime") {
-    sortMtimeItems(matchedItems);
-    if (totalMtimeMatched > limit) {
+  if (isSortedGlob) {
+    sortMatchedItems(matchedItems);
+    if (totalSortedMatched > limit) {
       resultLimitHit = true;
       matchedItems.length = Math.min(matchedItems.length, limit);
     }
@@ -6137,9 +6763,9 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
 
   const visitedFiles = totalVisitedFiles;
   const skippedUnreadable = totalSkippedUnreadableDirs + totalSkippedUnreadableEntries;
-  const timedOut = sort === "mtime" ? anyTimedOut : !resultLimitHit && anyTimedOut;
+  const timedOut = isSortedGlob ? anyTimedOut : !resultLimitHit && anyTimedOut;
   const walkFileLimitHit =
-    sort === "mtime"
+    isSortedGlob
       ? anyWalkFileLimitHit && !timedOut
       : !resultLimitHit && anyWalkFileLimitHit && !timedOut;
   const walkTruncated = timedOut || walkFileLimitHit;
@@ -6179,6 +6805,12 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
           ? (skippedUnreadable === 1 ? "entry" : "entries")
           : (skippedUnreadable === 1 ? "directory" : "directories");
       notes.push(`skipped ${skippedUnreadable} unreadable ${unreadableNoun}`);
+    }
+    if (boundedLineIncompleteCount > 0) {
+      incompleteReasons.push("bounded_line_count");
+      notes.push(
+        `${boundedLineIncompleteCount} ${boundedLineIncompleteCount === 1 ? "file" : "files"} exceeded the ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB line-count scan limit so line filtering or sorting may be incomplete`,
+      );
     }
     if (skippedMissingRoots > 0) {
       notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
@@ -6337,15 +6969,74 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     }
   }
 
-  const globBlocks: BudgetedBlock[] = matchedItems.map((item) => ({ lines: [item.display], matchCount: 1 }));
+  const globBlocks: BudgetedBlock[] = matchedItems.map((item) => ({ lines: [formatGlobLine(item)], matchCount: 1 }));
+  const computeStatsFooter = (emittedCount: number): {
+    summaryLine?: string;
+    totals?: { files: number; bytes: number; lines?: number; anyBounded?: boolean; totalMatchedFiles?: number; totalMatchedBytes?: number; totalMatchedLines?: number };
+  } => {
+    if (!showStats) return {};
+    const shown = matchedItems.slice(0, emittedCount);
+    let files = 0;
+    let bytes = 0;
+    let lines = 0;
+    let anyBounded = false;
+    for (const item of shown) {
+      if (item.kind !== "file") continue;
+      files += 1;
+      bytes += item.bytes ?? 0;
+      if (needsLines) {
+        if (!item.isBinary && item.lineCountStatus === "exact" && typeof item.lines === "number") {
+          lines += item.lines;
+        } else if (item.lineCountStatus === "bounded") {
+          lines += item.minLines ?? 0;
+          anyBounded = true;
+        }
+      }
+    }
+    if (files === 0) return {};
+    const useAllTotals = isSortedGlob && totalSortedMatched > shown.length;
+    const displayFiles = useAllTotals ? totalAllMatchedFiles : files;
+    const displayBytes = useAllTotals ? totalAllMatchedBytes : bytes;
+    const displayLines = useAllTotals ? totalAllMatchedLines : lines;
+    const displayBounded = useAllTotals ? totalAllAnyBounded : anyBounded;
+    const parts = [
+      `${displayFiles} ${displayFiles === 1 ? "file" : "files"}`,
+      ...(needsLines ? [`${displayLines}${displayBounded ? "+" : ""} ${displayLines === 1 && !displayBounded ? "line" : "lines"}`] : []),
+      `${displayBytes} bytes`,
+    ];
+    const scope = useAllTotals ? ` (showing top ${shown.length} of ${totalSortedMatched} matched)` : "";
+    return {
+      summaryLine: `Total: ${parts.join(", ")}${scope}`,
+      totals: {
+        files,
+        bytes,
+        ...(needsLines ? { lines, ...(anyBounded ? { anyBounded: true } : {}) } : {}),
+        ...(useAllTotals
+          ? {
+              totalMatchedFiles: totalAllMatchedFiles,
+              totalMatchedBytes: totalAllMatchedBytes,
+              ...(needsLines ? { totalMatchedLines: totalAllMatchedLines } : {}),
+            }
+          : {}),
+      },
+    };
+  };
+  const buildGlobFooter = (
+    outputBudgetTruncated: boolean,
+    continuationCursor: string | undefined,
+    emittedCount: number,
+  ): string | undefined => {
+    const info = buildGlobIncompleteInfo(outputBudgetTruncated, continuationCursor);
+    const stats = computeStatsFooter(emittedCount);
+    const noteLine = info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
+    if (stats.summaryLine !== undefined && noteLine !== undefined) return `${stats.summaryLine}\n${noteLine}`;
+    return stats.summaryLine ?? noteLine;
+  };
   let budgeted = formatBudgetedBlocks(
     globBlocks,
     "\n",
     MAX_SEARCH_OUTPUT_CHARS,
-    (outputBudgetTruncated) => {
-      const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
-      return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
-    },
+    (outputBudgetTruncated) => buildGlobFooter(outputBudgetTruncated, finalCursor, matchedItems.length),
   );
   if (budgeted.outputBudgetTruncated) {
     if (sort === "path") {
@@ -6376,10 +7067,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
           globBlocks,
           "\n",
           MAX_SEARCH_OUTPUT_CHARS,
-          (outputBudgetTruncated) => {
-            const info = buildGlobIncompleteInfo(outputBudgetTruncated, finalCursor);
-            return info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
-          },
+          (outputBudgetTruncated) => buildGlobFooter(outputBudgetTruncated, finalCursor, maxAllowedBlocks),
           maxAllowedBlocks,
         );
         if (budgeted.emittedBlocks === prevEmitted) break;
@@ -6387,9 +7075,25 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       if (budgeted.emittedBlocks > 0) {
         skippedNoisy = matchedItems[budgeted.emittedBlocks - 1]!.skippedNoisySnapshot;
       }
+    } else if (showStats && budgeted.emittedBlocks < matchedItems.length) {
+      let maxAllowed = budgeted.emittedBlocks;
+      for (let pass = 0; pass < 4; pass++) {
+        const prev = budgeted.emittedBlocks;
+        maxAllowed = Math.min(maxAllowed, prev);
+        budgeted = formatBudgetedBlocks(
+          globBlocks,
+          "\n",
+          MAX_SEARCH_OUTPUT_CHARS,
+          (outputBudgetTruncated) => buildGlobFooter(outputBudgetTruncated, undefined, maxAllowed),
+          maxAllowed,
+        );
+        if (budgeted.emittedBlocks === prev) break;
+      }
     }
   }
   const finalInfo = buildGlobIncompleteInfo(budgeted.outputBudgetTruncated, finalCursor);
+  const emittedItems = matchedItems.slice(0, budgeted.emittedBlocks);
+  const finalStats = computeStatsFooter(emittedItems.length);
   return {
     output: budgeted.text,
     isError: false,
@@ -6398,7 +7102,21 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
       ...(multiPath ? { paths: resolvedPaths } : { path: singleStartPath }),
       type: entryType,
       sort,
-      files: matchedItems.slice(0, budgeted.emittedBlocks).map((item) => item.display),
+      files: emittedItems.map((item) => item.display),
+      ...(showStats
+        ? {
+            entries: emittedItems.map((item) => ({
+              path: item.display,
+              kind: item.kind,
+              ...(item.bytes === undefined ? {} : { bytes: item.bytes }),
+              ...(item.lines === undefined ? {} : { lines: item.lines }),
+              ...(item.lineCountStatus === undefined ? {} : { lineCountStatus: item.lineCountStatus }),
+              ...(item.minLines === undefined ? {} : { minLines: item.minLines }),
+              ...(item.isBinary ? { isBinary: true } : {}),
+            })),
+            ...(finalStats.totals === undefined ? {} : { totals: finalStats.totals }),
+          }
+        : {}),
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,
       incompleteReasons: finalInfo.incompleteReasons,

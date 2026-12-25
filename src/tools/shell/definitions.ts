@@ -9,7 +9,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "shell",
       description:
-        "Run a non-interactive command in the workspace cwd. Streams live stdout/stderr, supports per-call cancellation by ID, and returns status (completed, failed, timed_out, or cancelled), exit code, stdout, and stderr. Long commands should pass timeout_ms.",
+        "Run a non-interactive command in the workspace cwd. Reserve for actual command execution (builds, tests, installs, git writes, etc.) — do not use for reading files, listing directories, finding/sorting files, searching text, or read-only git lookups when built-in tools (read_file, list_dir, glob, search_files, inspect_git) fit. Streams live stdout/stderr, supports per-call cancellation by ID, and returns status (completed, failed, timed_out, or cancelled), exit code, stdout, and stderr. Long commands should pass timeout_ms.",
       parameters: {
         type: "object",
         properties: {
@@ -44,7 +44,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "run_snippet",
       description:
-        "Run a one-off multi-line code snippet (via content) or an existing script file (via path) in the workspace cwd using a detected runtime. Avoids shell quoting and Windows runtime pitfalls. For a script you plan to reuse or iterate on, save it to a file and run it via path. Returns exit code, stdout, and stderr.",
+        "Run a one-off multi-line code snippet (via content) or an existing script file (via path) in the workspace cwd using a detected runtime. Avoids shell quoting and Windows runtime pitfalls. Do not use as a workaround for simple file reading, directory listing, file finding, or text searching when built-in tools (read_file, list_dir, glob, search_files) fit. For a script you plan to reuse or iterate on, save it to a file and run it via path. Returns exit code, stdout, and stderr.",
       parameters: {
         type: "object",
         properties: {

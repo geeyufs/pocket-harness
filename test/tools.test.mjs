@@ -1238,3 +1238,31 @@ test("only read_file can cross the workspace boundary into T3 attachments", asyn
     removeDir(root);
   }
 });
+
+test("system prompt and shell tool descriptions direct file inspection to built-in tools", () => {
+  const root = tempDir("builtin-tool-guidance");
+  try {
+    const workspace = new Workspace(root);
+    const defaultPrompt = buildSystemPrompt(workspace);
+    assert.match(defaultPrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
+    assert.match(defaultPrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+
+    const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base prompt." });
+    assert.match(overridePrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
+    assert.match(overridePrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+
+    const withoutDisabled = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet", "inspect_git"] });
+    assert.doesNotMatch(withoutDisabled, /run_snippet/);
+    assert.doesNotMatch(withoutDisabled, /inspect_git/);
+    assert.match(withoutDisabled, /Reserve shell for actual command execution/);
+
+    const shellTool = TOOL_DEFINITIONS.find((tool) => tool.function.name === "shell");
+    const snippetTool = TOOL_DEFINITIONS.find((tool) => tool.function.name === "run_snippet");
+    assert.ok(shellTool);
+    assert.ok(snippetTool);
+    assert.match(shellTool.function.description, /do not use for reading files, listing directories/i);
+    assert.match(snippetTool.function.description, /Do not use as a workaround for simple file reading/i);
+  } finally {
+    removeDir(root);
+  }
+});

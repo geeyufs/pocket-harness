@@ -158,13 +158,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "search_files",
       description:
-        "Search text files under a workspace path with a single-line regular expression or literal text. Returns matching lines with surrounding context by default, or matching file paths when output_mode is \"files\". Honors .gitignore and nested ignore files, skips binary or large files, caps matches per file when searching directories, and reports when results are incomplete.",
+        "Search text files with a regular expression or literal text. Returns matching lines with context, exact match locations, or matching file paths. Honors .gitignore and nested ignore files, skips binary or large files, caps matches per file when searching directories, and reports when results are incomplete.",
       parameters: {
         type: "object",
         properties: {
           pattern: {
             type: "string",
-            description: "Non-empty single-line regular expression or literal text to search each line for.",
+            description: "Non-empty JavaScript regular expression or literal text. Searches each line unless multiline is enabled.",
           },
           path: {
             type: "string",
@@ -178,17 +178,21 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "integer",
             minimum: 1,
             maximum: MAX_SEARCH_MATCHES,
-            description: `Maximum matching lines (or matching files when output_mode is "files"). Defaults to ${DEFAULT_SEARCH_MATCHES}.`,
+            description: `Maximum matching lines, individual matches, or matching files, according to output_mode. Defaults to ${DEFAULT_SEARCH_MATCHES}.`,
           },
           context_lines: {
             type: "integer",
             minimum: 0,
             maximum: MAX_SEARCH_CONTEXT_LINES,
-            description: `Surrounding context lines before and after each match in content mode (0-${MAX_SEARCH_CONTEXT_LINES}). Defaults to ${DEFAULT_SEARCH_CONTEXT_LINES} (automatically reduced to fit output budget when omitted). Set to 0 for compact match-only lines. Must be omitted or 0 when output_mode is "files".`,
+            description: `Surrounding context lines before and after each match in content mode (0-${MAX_SEARCH_CONTEXT_LINES}). Defaults to ${DEFAULT_SEARCH_CONTEXT_LINES} (automatically reduced to fit output budget when omitted). Set to 0 for compact matching lines. Must be omitted or 0 in other modes.`,
           },
           literal: {
             type: "boolean",
             description: "Treat pattern as literal text instead of a regular expression. Defaults to false.",
+          },
+          multiline: {
+            type: "boolean",
+            description: "Search across line breaks. Normalizes CRLF and CR to LF, enables line anchors (^ and $), and defaults to matches mode. Use [\\s\\S] to match across lines with a wildcard. Supports matches and files modes.",
           },
           include: {
             type: "string",
@@ -204,8 +208,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           output_mode: {
             type: "string",
-            enum: ["content", "files"],
-            description: 'Output format: "content" (matching lines with context) or "files" (one path per matching file). Defaults to "content".',
+            enum: ["content", "matches", "files"],
+            description: 'Output format: "content" (matching lines with context), "matches" (matched text with 1-based UTF-16 line and column, exclusive end), or "files" (one path per matching file). Defaults to "content", or "matches" with multiline.',
           },
         },
         required: ["pattern"],
@@ -1092,10 +1096,11 @@ export function describeToolCall(
           path: searchPath,
           ...(parsed.caseSensitive ? { case_sensitive: true } : {}),
           ...(parsed.maxResults !== DEFAULT_SEARCH_MATCHES ? { max_results: parsed.maxResults } : {}),
-          ...(parsed.contextLines !== (parsed.outputMode === "files" ? 0 : DEFAULT_SEARCH_CONTEXT_LINES)
+          ...(parsed.contextLines !== (parsed.outputMode === "content" ? DEFAULT_SEARCH_CONTEXT_LINES : 0)
             ? { context_lines: parsed.contextLines }
             : {}),
           ...(parsed.literal ? { literal: true } : {}),
+          ...(parsed.multiline ? { multiline: true } : {}),
           ...(parsed.include === undefined ? {} : { include: parsed.include }),
           ...(parsed.includeNoisy ? { include_noisy: true } : {}),
           ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
@@ -2889,6 +2894,8 @@ function workspaceRootForPath(
   throw new Error("Path is outside the workspace roots.");
 }
 
+type SearchOutputMode = "content" | "matches" | "files";
+
 interface ParsedSearchFilesArgs {
   pattern: string;
   inputPath: string;
@@ -2897,17 +2904,19 @@ interface ParsedSearchFilesArgs {
   contextLines: number;
   explicitContextLines: boolean;
   literal: boolean;
+  multiline: boolean;
   include?: string;
   includeNoisy: boolean;
   cursor?: string;
-  outputMode: "content" | "files";
+  outputMode: SearchOutputMode;
 }
 
 function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesArgs {
   const pattern = requiredString(args, "pattern");
   if (pattern.length === 0) throw new ToolInputError('Argument "pattern" cannot be empty.');
-  if (/[\r\n]/.test(pattern)) {
-    throw new ToolInputError('Argument "pattern" cannot contain line breaks; search_files matches within individual lines.');
+  const multiline = booleanArg(args, "multiline") ?? false;
+  if (!multiline && /[\r\n]/.test(pattern)) {
+    throw new ToolInputError('Argument "pattern" cannot contain line breaks unless "multiline" is true; search_files matches within individual lines by default.');
   }
   const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
   const caseSensitive = booleanArg(args, "case_sensitive") ?? false;
@@ -2916,19 +2925,22 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     min: 1,
     max: MAX_SEARCH_MATCHES,
   }) ?? DEFAULT_SEARCH_MATCHES;
-  const rawOutputMode = stringArg(args, "output_mode", { optional: true }) ?? "content";
-  if (rawOutputMode !== "content" && rawOutputMode !== "files") {
-    throw new ToolInputError('Argument "output_mode" must be "content" or "files".');
+  const rawOutputMode = stringArg(args, "output_mode", { optional: true }) ?? (multiline ? "matches" : "content");
+  if (rawOutputMode !== "content" && rawOutputMode !== "files" && rawOutputMode !== "matches") {
+    throw new ToolInputError('Argument "output_mode" must be "content", "matches", or "files".');
+  }
+  if (multiline && rawOutputMode === "content") {
+    throw new ToolInputError('Argument "multiline" requires output_mode "matches" or "files".');
   }
   const rawContextLines = integerArg(args, "context_lines", {
     optional: true,
     min: 0,
     max: MAX_SEARCH_CONTEXT_LINES,
   });
-  if (rawOutputMode === "files" && rawContextLines !== undefined && rawContextLines > 0) {
-    throw new ToolInputError('Argument "context_lines" must be omitted or 0 when output_mode is "files".');
+  if (rawOutputMode !== "content" && rawContextLines !== undefined && rawContextLines > 0) {
+    throw new ToolInputError(`Argument "context_lines" must be omitted or 0 when output_mode is "${rawOutputMode}".`);
   }
-  const contextLines = rawOutputMode === "files" ? 0 : (rawContextLines ?? DEFAULT_SEARCH_CONTEXT_LINES);
+  const contextLines = rawOutputMode === "content" ? (rawContextLines ?? DEFAULT_SEARCH_CONTEXT_LINES) : 0;
   const explicitContextLines = rawContextLines !== undefined;
   const literal = booleanArg(args, "literal") ?? false;
   const rawInclude = stringArg(args, "include", { optional: true });
@@ -2958,6 +2970,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     contextLines,
     explicitContextLines,
     literal,
+    multiline,
     ...(include === undefined ? {} : { include }),
     includeNoisy,
     ...(cursor === undefined ? {} : { cursor }),
@@ -3191,7 +3204,7 @@ function decodeTraversalCursor(
 
 function buildSearchOverflowSummary(
   entries: ReadonlyArray<{ relative: string; matchCount: number; hasMore: boolean }>,
-  outputMode: "content" | "files",
+  outputMode: SearchOutputMode,
   maxChars = 500,
 ): string | undefined {
   if (entries.length === 0) return undefined;
@@ -3246,8 +3259,12 @@ function buildSearchOverflowSummary(
   return `${header.slice(0, Math.max(0, maxChars - 3))}...`;
 }
 
+function normalizeSearchNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
 function splitSearchLines(text: string): string[] {
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normalized = normalizeSearchNewlines(text);
   if (normalized.length === 0) return [];
   return normalized.endsWith("\n") ? normalized.slice(0, -1).split("\n") : normalized.split("\n");
 }
@@ -3884,6 +3901,145 @@ function createSearchLineMatcher(
   };
 }
 
+interface SearchSpan {
+  path: string;
+  line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  text: string;
+  textTruncated?: true;
+}
+
+interface SearchSpanOffset {
+  start: number;
+  end: number;
+  next: number;
+}
+
+function createSearchSpanMatcher(pattern: string, literal: boolean, caseSensitive: boolean, multiline: boolean) {
+  const normalized = normalizeSearchNewlines(pattern);
+  const needle = literal && !caseSensitive ? normalized.toLowerCase() : normalized;
+  const source = literal ? needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : needle;
+  const flags = `g${caseSensitive || literal ? "" : "i"}${multiline ? "m" : ""}`;
+  let regex: RegExp;
+  try {
+    regex = new RegExp(source, flags);
+  } catch (error) {
+    throw new Error(`Invalid regular expression: ${errorMessage(error)}`);
+  }
+  const sandbox = vm.createContext({
+    regex,
+    multiline,
+    text: "",
+    offset: 0,
+    limit: 0,
+  });
+  const scan = new vm.Script(`
+    (() => {
+      const hits = [];
+      function scanSegment(segment, base, start) {
+        regex.lastIndex = start;
+        while (hits.length < limit) {
+          const match = regex.exec(segment);
+          if (match === null) break;
+          const end = regex.lastIndex;
+          if (match[0].length === 0) regex.lastIndex++;
+          hits.push({ start: base + match.index, end: base + end, next: base + regex.lastIndex });
+        }
+      }
+      if (multiline) {
+        scanSegment(text, 0, offset);
+      } else if (offset <= text.length) {
+        let start = offset === 0 ? 0 : text.lastIndexOf("\\n", offset - 1) + 1;
+        while (start < text.length && hits.length < limit) {
+          const newline = text.indexOf("\\n", start);
+          const end = newline < 0 ? text.length : newline;
+          scanSegment(text.slice(start, end), start, Math.max(0, offset - start));
+          start = end + 1;
+        }
+      }
+      return hits;
+    })()
+  `);
+  return (text: string, offset: number, limit: number, timeout: number): SearchSpanOffset[] => {
+    sandbox.text = text;
+    sandbox.offset = offset;
+    sandbox.limit = limit;
+    try {
+      return scan.runInContext(sandbox, { timeout }) as SearchSpanOffset[];
+    } finally {
+      sandbox.text = "";
+    }
+  };
+}
+
+function locateSearchSpans(
+  text: string,
+  scanText: string,
+  relative: string,
+  offsets: readonly SearchSpanOffset[],
+): SearchSpan[] {
+  // Lowercasing can expand a character (for example, İ becomes i plus a combining dot).
+  let starts: Uint32Array | undefined;
+  let ends: Uint32Array | undefined;
+  if (scanText.length !== text.length) {
+    starts = new Uint32Array(scanText.length);
+    ends = new Uint32Array(scanText.length);
+    let original = 0;
+    let folded = 0;
+    for (const char of text) {
+      const width = char.toLowerCase().length;
+      for (let i = 0; i < width; i++) {
+        starts[folded + i] = original + (width === char.length ? i : 0);
+        ends[folded + i] = original + (width === char.length ? i + 1 : char.length);
+      }
+      original += char.length;
+      folded += width;
+    }
+  }
+  let line = 1;
+  let lineStart = 0;
+  let newline = text.indexOf("\n");
+  const locate = (offset: number): [line: number, column: number] => {
+    while (newline >= 0 && newline < offset) {
+      line += 1;
+      lineStart = newline + 1;
+      newline = text.indexOf("\n", lineStart);
+    }
+    return [line, offset - lineStart + 1];
+  };
+  return offsets.map((offset) => {
+    const start = starts?.[offset.start] ?? offset.start;
+    const end = ends?.[offset.end - 1] ?? offset.end;
+    const [line, column] = locate(start);
+    const [endLine, endColumn] = locate(end);
+    const textTruncated = end - start > MAX_SEARCH_LINE_CHARS;
+    return {
+      path: relative,
+      line,
+      column,
+      endLine,
+      endColumn,
+      text: text.slice(start, Math.min(end, start + MAX_SEARCH_LINE_CHARS)),
+      ...(textTruncated ? { textTruncated } : {}),
+    };
+  });
+}
+
+type SearchResultEntry = (SearchFileMatches | {
+  relative: string;
+  spans: SearchSpan[];
+  nextOffsets: number[];
+  omittedInFile: number;
+  omittedInFileInconclusive: boolean;
+}) & {
+  walkRelativePath: string;
+  initialResume?: CappedFileResume;
+  cappedAfterLine?: number;
+  fileVersion: SearchFileVersion;
+};
+
 type PrefetchedSearchFile = (
   | { kind: "ok"; filePath: string; buffer: Buffer; fileVersion: SearchFileVersion }
   | { kind: "skip" }
@@ -3906,6 +4062,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     contextLines,
     explicitContextLines,
     literal,
+    multiline,
     include,
     includeNoisy,
     cursor,
@@ -3921,8 +4078,12 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
   }
 
-  const matcher = createSearchLineMatcher(pattern, literal, caseSensitive, maxResults);
-  const { literalSingleLine, literalNeedleBuffer } = matcher;
+  const spanMatcher = outputMode === "matches" || multiline
+    ? createSearchSpanMatcher(pattern, literal, caseSensitive, multiline)
+    : undefined;
+  const matcher = spanMatcher === undefined
+    ? createSearchLineMatcher(pattern, literal, caseSensitive, maxResults)
+    : undefined;
 
   const searchPath = context.workspace.resolve(inputPath, "read");
   const displayRoot = context.workspace.display(searchPath);
@@ -3938,6 +4099,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     include: include ?? null,
     includeNoisy,
     outputMode,
+    ...(multiline ? { multiline } : {}),
   });
   const decodedCursor =
     cursor !== undefined
@@ -3954,14 +4116,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const blocks: BudgetedBlock[] = [];
   const blockWalkPaths: string[] = [];
-  const contentEntries: Array<
-    SearchFileMatches & {
-      walkRelativePath: string;
-      initialResume?: CappedFileResume;
-      cappedAfterLine?: number;
-      fileVersion: SearchFileVersion;
-    }
-  > = [];
+  const searchEntries: SearchResultEntry[] = [];
   const matchedFiles: string[] = [];
   let selectedCount = 0;
   let resultLimitHit = false;
@@ -4068,6 +4223,98 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
     const { filePath, buffer, fileVersion } = item;
     searchedFiles += 1;
+    const relative = context.workspace.display(filePath);
+    const atWalkBoundary = item.walkRelativePath === startAfter;
+    const resumePosition = cappedResume?.afterLine ?? (atWalkBoundary ? startAfterLine : undefined);
+    const resumeVersion = cappedResume !== undefined
+      ? cappedResume.fileVersion
+      : atWalkBoundary ? startFileVersion : undefined;
+    const fileChanged = resumeVersion !== undefined &&
+      (resumeVersion[0] !== fileVersion[0] || resumeVersion[1] !== fileVersion[1]);
+    const fileStart = fileChanged ? 0 : (resumePosition ?? 0);
+
+    if (spanMatcher !== undefined) {
+      const text = normalizeSearchNewlines(buffer.toString("utf8"));
+      const scanText = literal && !caseSensitive ? text.toLowerCase() : text;
+      let remainingMs = SEARCH_FILE_TIMEOUT_MS;
+      const runScan = (offset: number, limit: number, probing: boolean): SearchSpanOffset[] | undefined => {
+        throwIfAborted(context.signal);
+        const started = performance.now();
+        try {
+          if (remainingMs > 0) {
+            return spanMatcher(scanText, offset, limit, Math.max(1, Math.ceil(remainingMs)));
+          }
+        } catch (error) {
+          if ((error as { code?: unknown } | undefined)?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+        } finally {
+          remainingMs -= performance.now() - started;
+        }
+        if (probing) return undefined;
+        throw new Error(
+          `Search pattern /${pattern}/ timed out while scanning ${relative}. Simplify the regular expression and try again.`,
+        );
+      };
+
+      if (selectedCount >= maxResults) {
+        const probe = runScan(fileStart, 1, true);
+        probeInconclusive = probe === undefined;
+        resultLimitHit = probe !== undefined && probe.length > 0;
+        if (!probeInconclusive && !resultLimitHit) markWalkProcessed();
+        return;
+      }
+
+      const perFileCap = stat.isDirectory() ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
+      const limit = outputMode === "files" ? 1 : Math.min(maxResults - selectedCount, perFileCap);
+      const hits = runScan(fileStart, limit, false)!;
+      markWalkProcessed();
+      if (hits.length === 0) return;
+      matchedFiles.push(relative);
+      selectedCount += hits.length;
+      if (outputMode === "files") {
+        blocks.push({ lines: [relative], matchCount: 1 });
+        blockWalkPaths.push(item.walkRelativePath);
+        return;
+      }
+
+      let omittedInFile = 0;
+      let omittedInFileInconclusive = false;
+      let cappedAfterLine: number | undefined;
+      if (hits.length === limit) {
+        const next = hits[hits.length - 1]!.next;
+        const probe = runScan(next, 1, true);
+        omittedInFile = probe?.length ?? 0;
+        omittedInFileInconclusive = probe === undefined;
+        if (omittedInFile > 0 || omittedInFileInconclusive) {
+          // In matches mode the cursor's legacy afterLine field holds an offset in the scanned text.
+          const resume = { path: item.walkRelativePath, afterLine: next, fileVersion };
+          if (selectedCount >= maxResults) {
+            resultLimitHit = omittedInFile > 0;
+            probeInconclusive = omittedInFileInconclusive;
+            if (fromCappedResume) cappedBoundaryResume = resume;
+            else partialBoundaryResume = resume;
+          } else {
+            perFileLimitHit ||= omittedInFile > 0;
+            perFileProbeInconclusive ||= omittedInFileInconclusive;
+            cappedAfterLine = next;
+            cappedFileResumes.push(resume);
+          }
+        }
+      }
+      searchEntries.push({
+        relative,
+        spans: locateSearchSpans(text, scanText, relative, hits),
+        nextOffsets: hits.map((hit) => hit.next),
+        omittedInFile,
+        omittedInFileInconclusive,
+        walkRelativePath: item.walkRelativePath,
+        fileVersion,
+        ...(cappedResume === undefined ? {} : { initialResume: cappedResume }),
+        ...(cappedAfterLine === undefined ? {} : { cappedAfterLine }),
+      });
+      return;
+    }
+
+    const { literalSingleLine, literalNeedleBuffer } = matcher!;
     if (literalNeedleBuffer !== undefined && buffer.indexOf(literalNeedleBuffer) < 0) {
       markWalkProcessed();
       return;
@@ -4078,14 +4325,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
     let remainingBudgetMs = SEARCH_FILE_TIMEOUT_MS;
-    const precheck = matcher.wholeFileMayMatch(text, deadlineMs - performance.now(), context.signal);
+    const precheck = matcher!.wholeFileMayMatch(text, deadlineMs - performance.now(), context.signal);
     if (!precheck.matched) {
       markWalkProcessed();
       return;
     }
     const lowerText = precheck.lowerText;
 
-    const relative = context.workspace.display(filePath);
     if (literalSingleLine) {
       if (selectedCount >= maxResults) {
         resultLimitHit = true;
@@ -4115,7 +4361,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       isProbing: boolean,
       outHits: number[],
     ): Promise<void> => {
-      const outcome = await matcher.matchChunk(
+      const outcome = await matcher!.matchChunk(
         lines,
         lowerLines,
         start,
@@ -4167,14 +4413,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
 
-    const atWalkBoundary = item.walkRelativePath === startAfter;
-    const resumeLineOffset = cappedResume?.afterLine ?? (atWalkBoundary ? startAfterLine : undefined);
-    const resumeVersion = cappedResume !== undefined
-      ? cappedResume.fileVersion
-      : atWalkBoundary ? startFileVersion : undefined;
-    const fileChanged = resumeVersion !== undefined &&
-      (resumeVersion[0] !== fileVersion[0] || resumeVersion[1] !== fileVersion[1]);
-    const fileStartLine = fileChanged ? 0 : (resumeLineOffset ?? 0);
+    const fileStartLine = fileStart;
     if (fileStartLine >= lines.length) {
       markWalkProcessed();
       return;
@@ -4256,7 +4495,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           }
         }
       }
-      contentEntries.push({
+      searchEntries.push({
         ...captureFileMatches(
           relative,
           lines,
@@ -4604,7 +4843,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         )
       : undefined;
 
-  const hasMatches = outputMode === "files" ? blocks.length > 0 : contentEntries.length > 0;
+  const hasMatches = outputMode === "files" ? blocks.length > 0 : searchEntries.length > 0;
   if (!hasMatches) {
     const zeroMatchCursor = defaultContinuationCursor;
     const info = buildSearchIncompleteInfo(false, zeroMatchCursor);
@@ -4659,6 +4898,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         path: searchPath,
         matches: 0,
         ...(outputMode === "files" ? { files: [] } : {}),
+        ...(outputMode === "matches" ? { matchDetails: [] } : {}),
+        ...(multiline ? { multiline } : {}),
         outputMode,
         truncated: info.truncated,
         complete: info.complete,
@@ -4674,10 +4915,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   }
 
   const summaryEntries =
-    outputMode === "content"
-      ? contentEntries.map((entry) => ({
+    outputMode !== "files"
+      ? searchEntries.map((entry) => ({
           relative: entry.relative,
-          matchCount: entry.selectedIndices.length,
+          matchCount: "spans" in entry ? entry.spans.length : entry.selectedIndices.length,
           hasMore: entry.omittedInFile > 0 || entry.omittedInFileInconclusive,
         }))
       : matchedFiles.map((relative) => ({
@@ -4717,8 +4958,9 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const renderedBlocks: BudgetedBlock[] = [];
     const renderedWalkPaths: string[] = [];
     const renderedEntryIndices: number[] = [];
-    for (let entryIndex = 0; entryIndex < contentEntries.length; entryIndex++) {
-      const entry = contentEntries[entryIndex]!;
+    for (let entryIndex = 0; entryIndex < searchEntries.length; entryIndex++) {
+      const entry = searchEntries[entryIndex]!;
+      if (!("selectedIndices" in entry)) continue;
       const fileBlocks = buildContextBlocksFromMatches(entry, ctx, entryIndex === 0);
       renderedBlocks.push(...fileBlocks);
       for (let i = 0; i < fileBlocks.length; i++) {
@@ -4737,6 +4979,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let finalBlocks: BudgetedBlock[];
   let finalBlockWalkPaths: string[];
   let finalBlockEntryIndices: number[];
+  const spanBlocks: Array<{ span: SearchSpan; nextOffset: number; entryIndex: number }> = [];
   let budgeted: ReturnType<typeof formatBudgetedBlocks>;
 
   if (outputMode === "content" && !explicitContextLines) {
@@ -4782,9 +5025,24 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       buildFooter(outputBudgetTruncated, contextLines, defaultContinuationCursor),
     );
   } else {
+    if (outputMode === "matches") {
+      for (const [entryIndex, entry] of searchEntries.entries()) {
+        if (!("spans" in entry)) continue;
+        for (const [index, span] of entry.spans.entries()) {
+          const location = `${span.path}:${span.line}:${span.column}-${span.endLine}:${span.endColumn}`;
+          const preview = JSON.stringify(span.text);
+          blocks.push({
+            lines: [`${location}: ${preview}${span.textTruncated ? " ... [match clipped; use read_file]" : ""}`],
+            matchCount: 1,
+          });
+          blockWalkPaths.push(entry.walkRelativePath);
+          spanBlocks.push({ span, nextOffset: entry.nextOffsets[index]!, entryIndex });
+        }
+      }
+    }
     finalBlocks = blocks;
     finalBlockWalkPaths = blockWalkPaths;
-    finalBlockEntryIndices = blocks.map((_, i) => i);
+    finalBlockEntryIndices = spanBlocks.map((block) => block.entryIndex);
     budgeted = formatBudgetedBlocks(blocks, "\n", MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
       buildFooter(outputBudgetTruncated, 0, defaultContinuationCursor),
     );
@@ -4804,13 +5062,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       const lastIdx = current.emittedBlocks - 1;
       const lastWalkPath = finalBlockWalkPaths[lastIdx];
       if (lastWalkPath === undefined) return undefined;
-      const lastEntryIdx = outputMode === "content" ? finalBlockEntryIndices[lastIdx] : undefined;
-      const lastEntry = lastEntryIdx === undefined ? undefined : contentEntries[lastEntryIdx];
+      const lastEntryIdx = finalBlockEntryIndices[lastIdx];
+      const lastEntry = lastEntryIdx === undefined ? undefined : searchEntries[lastEntryIdx];
 
       const carriedCapped: CappedFileResume[] = [];
-      if (outputMode === "content" && lastEntryIdx !== undefined) {
+      if (lastEntryIdx !== undefined) {
         for (let ei = 0; ei < lastEntryIdx; ei++) {
-          const e = contentEntries[ei]!;
+          const e = searchEntries[ei]!;
           if (e.cappedAfterLine !== undefined) {
             carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine, fileVersion: e.fileVersion });
           }
@@ -4824,6 +5082,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       } else if (nextWalkPath === lastWalkPath) {
         const lastMatchLine = finalBlocks[lastIdx]?.lastMatchLineIndex;
         if (lastMatchLine !== undefined) boundaryAfterLine = lastMatchLine + 1;
+        else boundaryAfterLine = spanBlocks[lastIdx]?.nextOffset;
       } else if (lastEntry?.cappedAfterLine !== undefined) {
         boundaryAfterLine = lastEntry.cappedAfterLine;
       } else if (partialBoundaryResume !== undefined && partialBoundaryResume.path === lastWalkPath) {
@@ -4836,8 +5095,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine, fileVersion: lastEntry.fileVersion });
         }
         if (lastEntryIdx !== undefined) {
-          for (let ei = lastEntryIdx + 1; ei < contentEntries.length; ei++) {
-            const e = contentEntries[ei]!;
+          for (let ei = lastEntryIdx + 1; ei < searchEntries.length; ei++) {
+            const e = searchEntries[ei]!;
             if (e.initialResume !== undefined) {
               nextCapped.push(e.initialResume);
             }
@@ -4912,7 +5171,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       : undefined;
   const rawSearchOutput =
     outputMode === "content"
-      ? formatSearchRawOutputText(contentEntries, finalInfo.notes)
+      ? formatSearchRawOutputText(searchEntries.filter((entry) => "selectedIndices" in entry), finalInfo.notes)
       : boundRawOutputText(budgeted.text);
   return {
     output: budgeted.text,
@@ -4920,7 +5179,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     rawOutput: {
       path: searchPath,
       matches: budgeted.emittedMatches,
-      ...(outputMode === "files" ? { files: matchedFiles.slice(0, budgeted.emittedBlocks) } : { contextLines: effectiveContextLines }),
+      ...(outputMode === "files" ? { files: matchedFiles.slice(0, budgeted.emittedBlocks) } : {}),
+      ...(outputMode === "content" ? { contextLines: effectiveContextLines } : {}),
+      ...(outputMode === "matches" ? { matchDetails: spanBlocks.slice(0, budgeted.emittedBlocks).map((block) => block.span) } : {}),
+      ...(multiline ? { multiline } : {}),
       outputMode,
       truncated: finalInfo.truncated,
       complete: finalInfo.complete,

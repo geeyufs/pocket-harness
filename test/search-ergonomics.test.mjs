@@ -37,6 +37,149 @@ function makeContext(root) {
   };
 }
 
+test("search_files matches mode returns substrings and resumes within the same line", async (t) => {
+  const root = tempDir("search-spans");
+  t.after(() => removeDir(root));
+  writeFile(root, "tokens.txt", "😀 key=12 key=34\r\nkey=56");
+  const ctx = makeContext(root);
+  const query = { path: "tokens.txt", pattern: "(?<=key=)\\d+", output_mode: "matches", max_results: 1 };
+  const expected = [
+    { path: "tokens.txt", line: 1, column: 8, endLine: 1, endColumn: 10, text: "12" },
+    { path: "tokens.txt", line: 1, column: 15, endLine: 1, endColumn: 17, text: "34" },
+    { path: "tokens.txt", line: 2, column: 5, endLine: 2, endColumn: 7, text: "56" },
+  ];
+  let cursor;
+  for (const [index, match] of expected.entries()) {
+    const result = await executeTool("search_files", { ...query, cursor }, ctx);
+    assert.equal(result.isError, false, result.output);
+    assert.equal(result.rawOutput.matches, 1);
+    assert.deepEqual(result.rawOutput.matchDetails, [match]);
+    assert.match(result.output, new RegExp(`^tokens[.]txt:${match.line}:${match.column}-${match.endLine}:${match.endColumn}: "${match.text}"`));
+    assert.equal(result.rawOutput.complete, index === expected.length - 1);
+    cursor = result.rawOutput.cursor;
+    assert.equal(typeof cursor, index === expected.length - 1 ? "undefined" : "string");
+  }
+});
+
+test("search_files multiline spans preserve ranges across CRLF, CR, and LF", async (t) => {
+  const root = tempDir("search-multiline");
+  t.after(() => removeDir(root));
+  writeFile(root, "src/visible.txt", "before\r\nBEGIN[.]\rbody\nEND\r\nafter");
+  writeFile(root, "src/ignored.txt", "BEGIN[.]\nbody\nEND");
+  writeFile(root, ".gitignore", "src/ignored.txt\n");
+  const ctx = makeContext(root);
+  const query = { pattern: "^BEGIN\\[\\.\\]\\n[\\s\\S]*?^END$", multiline: true, include: "**/*.txt" };
+  const result = await executeTool("search_files", query, ctx);
+  assert.equal(result.isError, false, result.output);
+  assert.equal(result.rawOutput.complete, true);
+  assert.equal(result.rawOutput.outputMode, "matches");
+  assert.equal(result.rawOutput.multiline, true);
+  assert.equal(result.rawOutput.matches, 1);
+  const [span] = result.rawOutput.matchDetails;
+  assert.equal(span.path.replaceAll("\\", "/"), "src/visible.txt");
+  assert.deepEqual({ ...span, path: undefined }, {
+    path: undefined, line: 2, column: 1, endLine: 4, endColumn: 4, text: "BEGIN[.]\nbody\nEND",
+  });
+
+  const literal = await executeTool("search_files", {
+    pattern: "begin[.]\r\nBODY\rEND", literal: true, multiline: true, output_mode: "files",
+  }, ctx);
+  assert.equal(literal.isError, false, literal.output);
+  assert.deepEqual(literal.rawOutput.files.map((file) => file.replaceAll("\\", "/")), ["src/visible.txt"]);
+  const description = describeToolCall("search_files", query, ctx.workspace);
+  assert.equal(description.rawInput.multiline, true);
+  assert.equal(description.rawInput.output_mode, "matches");
+
+  for (const [args, error] of [
+    [{ pattern: "one\ntwo" }, /line breaks/],
+    [{ ...query, output_mode: "content" }, /requires output_mode/],
+    [{ ...query, context_lines: 1 }, /context_lines/],
+    [{ ...query, pattern: "[" }, /Invalid regular expression/],
+  ]) {
+    const invalid = await executeTool("search_files", args, ctx);
+    assert.equal(invalid.isError, true, invalid.output);
+    assert.match(invalid.output, error);
+  }
+});
+
+test("search_files paginates empty matches and respects literal casing after Unicode expansion", async (t) => {
+  const root = tempDir("search-span-boundaries");
+  t.after(() => removeDir(root));
+  writeFile(root, "boundary.txt", "a\n\nb");
+  writeFile(root, "unicode.txt", "İK");
+  const ctx = makeContext(root);
+  const query = { pattern: "a|$", path: "boundary.txt", output_mode: "matches", max_results: 1 };
+  let cursor;
+  for (const [line, column, text] of [[1, 1, "a"], [1, 2, ""], [2, 1, ""], [3, 2, ""]]) {
+    const result = await executeTool("search_files", { ...query, cursor }, ctx);
+    assert.equal(result.isError, false, result.output);
+    const [match] = result.rawOutput.matchDetails;
+    assert.deepEqual([match.line, match.column, match.text], [line, column, text]);
+    cursor = result.rawOutput.cursor;
+    assert.equal(typeof cursor, line === 3 ? "undefined" : "string");
+  }
+  const literal = await executeTool("search_files", {
+    pattern: "ik", path: "unicode.txt", literal: true, output_mode: "matches",
+  }, ctx);
+  assert.deepEqual(literal.rawOutput.matchDetails, []);
+  const expanded = await executeTool("search_files", {
+    pattern: "i\u0307k", path: "unicode.txt", literal: true, output_mode: "matches",
+  }, ctx);
+  assert.deepEqual(expanded.rawOutput.matchDetails, [
+    { path: "unicode.txt", line: 1, column: 1, endLine: 1, endColumn: 3, text: "İK" },
+  ]);
+});
+
+test("search_files preserves multiline cursors through per-file and output limits", async (t) => {
+  const root = tempDir("search-span-limits");
+  t.after(() => removeDir(root));
+  const text = "item\n" + "x".repeat(700) + "\nend";
+  for (let i = 0; i < 8; i++) writeFile(root, `file-${i}.txt`, Array(18).fill(text).join("\n"));
+  const query = { pattern: "^item\\n[\\s\\S]*?^end$", multiline: true, max_results: 300 };
+  const ctx = makeContext(root);
+  const found = new Set();
+  const reasons = new Set();
+  let cursor;
+  for (let page = 0; page < 30; page++) {
+    const result = await executeTool("search_files", { ...query, cursor }, ctx);
+    assert.equal(result.isError, false, result.output);
+    assert.ok(result.rawOutput.matches > 0, result.output);
+    for (const reason of result.rawOutput.incompleteReasons) reasons.add(reason);
+    for (const span of result.rawOutput.matchDetails) {
+      const key = `${span.path}:${span.line}`;
+      assert.equal(found.has(key), false, key);
+      found.add(key);
+      assert.equal(span.endLine, span.line + 2);
+      assert.equal(span.endColumn, 4);
+      assert.equal(span.textTruncated, true);
+    }
+    cursor = result.rawOutput.cursor;
+    if (cursor === undefined) break;
+  }
+  assert.equal(cursor, undefined);
+  assert.ok(reasons.has("per_file_limit"));
+  assert.ok(reasons.has("output_budget"));
+  assert.deepEqual(found, new Set(Array.from({ length: 8 }, (_, i) =>
+    Array.from({ length: 18 }, (_, j) => `file-${i}.txt:${3 * j + 1}`),
+  ).flat()));
+});
+
+test("search_files bounds failing multiline regexes and keeps matches found before a probe timeout", async (t) => {
+  const root = tempDir("search-span-timeout");
+  t.after(() => removeDir(root));
+  writeFile(root, "hard.txt", `ok\n${"a".repeat(42)}!`);
+  const ctx = makeContext(root);
+  const query = { pattern: "^ok$|^(a+)+$", path: "hard.txt", multiline: true };
+  const first = await executeTool("search_files", { ...query, max_results: 1 }, ctx);
+  assert.equal(first.isError, false, first.output);
+  assert.equal(first.rawOutput.matches, 1);
+  assert.deepEqual(first.rawOutput.incompleteReasons, ["probe_inconclusive"]);
+  assert.equal(typeof first.rawOutput.cursor, "string");
+  const resumed = await executeTool("search_files", { ...query, cursor: first.rawOutput.cursor }, ctx);
+  assert.equal(resumed.isError, true, resumed.output);
+  assert.match(resumed.output, /timed out while scanning hard\.txt/);
+});
+
 test("search_files returns 5 context lines by default, merges blocks, clips cleanly, and supports context_lines: 0", async () => {
   const root = tempDir("search-context");
   try {

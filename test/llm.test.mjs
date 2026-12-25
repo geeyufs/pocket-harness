@@ -358,3 +358,124 @@ test("aborts on caller cancellation and request timeouts", async () => {
     },
   );
 });
+
+test("streams large single-line SSE events split across many chunks without quadratic stalls or boundary corruption", async () => {
+  // ~2 MB single-line SSE payload sent in 4 KB chunks with no newline until the end.
+  const largeText = "A".repeat(2 * 1024 * 1024);
+  const singleLineEvent = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: largeText } }] })}\r\n\r\n`;
+  const payloadBytes = Buffer.from(singleLineEvent, "utf8");
+
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunkSize = 4096;
+      for (let offset = 0; offset < payloadBytes.length; offset += chunkSize) {
+        response.write(payloadBytes.subarray(offset, offset + chunkSize));
+      }
+      response.end("data: [DONE]\n\n");
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(result.content.length, largeText.length);
+      assert.equal(result.content, largeText);
+    },
+  );
+});
+
+test("handles split UTF-8, split CRLF, multi-event chunks with [DONE], EOF without newline, and oversized line rejection", async () => {
+  // 1. Split UTF-8 multi-byte character + split CRLF + [DONE] followed by ignored trailing event in same chunk.
+  const emoji = "\u{1F680}"; // 4-byte UTF-8 sequence
+  const firstEvent = Buffer.from(
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `ok-${emoji}` } }] })}\r`,
+    "utf8",
+  );
+  const emojiOffset = firstEvent.indexOf(Buffer.from(emoji, "utf8"));
+  assert.ok(emojiOffset > 0);
+
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      // Split right inside the 4-byte UTF-8 sequence, and end the chunk on bare \r before \n.
+      response.write(firstEvent.subarray(0, emojiOffset + 2));
+      response.write(firstEvent.subarray(emojiOffset + 2));
+      // Next chunk starts with \n to complete the CRLF, then packs a second event, [DONE], and a trailing event after [DONE].
+      response.write(
+        "\n\n" +
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "-tail" } }] })}\n\n` +
+          "data: [DONE]\n\n" +
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "-MUST-NOT-APPEAR" } }] })}\n\n`,
+      );
+      response.end();
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(result.content, `ok-${emoji}-tail`);
+    },
+  );
+
+  // 2. Final SSE data line arriving at EOF with no trailing newline.
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "eof-no-nl" }, finish_reason: "stop" }] })}`,
+      );
+    },
+    async (baseUrl) => {
+      const result = await streamChatCompletion(
+        makeConfig(`${baseUrl}/v1`),
+        [{ role: "user", content: "hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+      assert.equal(result.content, "eof-no-nl");
+    },
+  );
+
+  // 3. Single chunked line exceeding the 4 MB buffer limit without a newline still rejects promptly.
+  await withServer(
+    async (request, response) => {
+      await readRequestBody(request);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      const block = Buffer.alloc(64 * 1024, "x");
+      response.write("data: ");
+      for (let i = 0; i < 66; i++) {
+        if (response.destroyed || response.writableEnded) break;
+        response.write(block);
+      }
+      response.end("\n\n");
+    },
+    async (baseUrl) => {
+      await assert.rejects(
+        streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        ),
+        (error) => {
+          assert.ok(error instanceof LlmError);
+          assert.match(error.message, /maximum line buffer size/);
+          return true;
+        },
+      );
+    },
+  );
+});

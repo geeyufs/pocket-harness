@@ -1,6 +1,10 @@
+import * as crypto from "node:crypto";
 import * as path from "node:path";
+import * as zlib from "node:zlib";
 
 export const MAX_OUTLINE_SIGNATURE_CHARS = 160;
+const MAX_OUTLINE_CACHE_FILES = 256;
+const MAX_OUTLINE_CACHE_TOTAL_ENTRIES = 50_000;
 
 export type OutlineLanguage =
   | "ts"
@@ -161,20 +165,67 @@ interface CommentStripState {
   verbatimInterpDepth: number;
   parenIsStatementStack: boolean[];
   lastClosedParenWasStatement: boolean;
+  codeParts: string[];
+  structParts: string[];
 }
 
-interface StrippedLine {
+interface StrippedLineOutput {
   /** Code text with comments removed (string contents preserved for signature extraction). */
   code: string;
   /** Code text with comments, string contents, and JS regex literal contents removed (for brace/paren tracking). */
   structural: string;
-  inBlockComment: boolean;
-  inTemplate: boolean;
-  inVerbatimString: boolean;
-  verbatimInterpolated: boolean;
-  verbatimInterpDepth: number;
-  parenIsStatementStack: boolean[];
-  lastClosedParenWasStatement: boolean;
+}
+
+interface CStripOptions {
+  readonly allowTemplate: boolean;
+  readonly templateAllowsEscape: boolean;
+  readonly allowJsRegex: boolean;
+  readonly isRust: boolean;
+  readonly isCSharp: boolean;
+}
+
+const JSON_STRIP_OPTIONS: CStripOptions = {
+  allowTemplate: false,
+  templateAllowsEscape: false,
+  allowJsRegex: false,
+  isRust: false,
+  isCSharp: false,
+};
+
+function createCommentStripState(): CommentStripState {
+  return {
+    inBlockComment: false,
+    inTemplate: false,
+    inVerbatimString: false,
+    verbatimInterpolated: false,
+    verbatimInterpDepth: 0,
+    parenIsStatementStack: [],
+    lastClosedParenWasStatement: false,
+    codeParts: [],
+    structParts: [],
+  };
+}
+
+function flushSegment(parts: string[], line: string, segStart: number, end: number): void {
+  if (segStart >= 0 && end > segStart) {
+    parts.push(line.slice(segStart, end));
+  }
+}
+
+function joinAndReset(parts: string[]): string {
+  const result = parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+  parts.length = 0;
+  return result;
+}
+
+function startsWithOpenBrace(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    const ch = line.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 13 || ch === 12 || ch === 11 || ch === 160) continue;
+    if (ch > 127) return line.trimStart().startsWith("{");
+    return ch === 123;
+  }
+  return false;
 }
 
 const STATEMENT_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
@@ -211,14 +262,9 @@ function canStartJsRegex(
 function stripCCommentsAndStrings(
   line: string,
   state: CommentStripState,
-  options: {
-    allowTemplate: boolean;
-    templateAllowsEscape: boolean;
-    allowJsRegex: boolean;
-    isRust: boolean;
-    isCSharp: boolean;
-  },
-): StrippedLine {
+  options: CStripOptions,
+  out: StrippedLineOutput,
+): void {
   const len = line.length;
   let i = 0;
   let inBlock = state.inBlockComment;
@@ -227,8 +273,8 @@ function stripCCommentsAndStrings(
   let verbatimInterpolated = state.verbatimInterpolated;
   let verbatimInterpDepth = state.verbatimInterpDepth;
 
-  const codeParts: string[] = [];
-  const structParts: string[] = [];
+  const codeParts = state.codeParts;
+  const structParts = state.structParts;
   let codeSegStart = inBlock ? -1 : 0;
   let structSegStart = inBlock || inTemplate || inVerbatim ? -1 : 0;
   let modifiedCode = inBlock;
@@ -239,19 +285,6 @@ function stripCCommentsAndStrings(
   let noClosingBracket = false;
   const parenIsStatementStack = state.parenIsStatementStack;
   let lastClosedParenWasStatement = state.lastClosedParenWasStatement;
-
-  const flushCode = (end: number): void => {
-    if (codeSegStart >= 0 && end > codeSegStart) {
-      codeParts.push(line.slice(codeSegStart, end));
-    }
-    codeSegStart = -1;
-  };
-  const flushStruct = (end: number): void => {
-    if (structSegStart >= 0 && end > structSegStart) {
-      structParts.push(line.slice(structSegStart, end));
-    }
-    structSegStart = -1;
-  };
 
   while (i < len) {
     const ch = line[i]!;
@@ -361,16 +394,20 @@ function stripCCommentsAndStrings(
 
     // Outside block comments, multiline templates, and verbatim strings
     if (ch === "/" && next === "/") {
-      flushCode(i);
-      flushStruct(i);
+      flushSegment(codeParts, line, codeSegStart, i);
+      codeSegStart = -1;
+      flushSegment(structParts, line, structSegStart, i);
+      structSegStart = -1;
       modifiedCode = true;
       modifiedStruct = true;
       i = len;
       break;
     }
     if (ch === "/" && next === "*") {
-      flushCode(i);
-      flushStruct(i);
+      flushSegment(codeParts, line, codeSegStart, i);
+      codeSegStart = -1;
+      flushSegment(structParts, line, structSegStart, i);
+      structSegStart = -1;
       modifiedCode = true;
       modifiedStruct = true;
       inBlock = true;
@@ -416,7 +453,7 @@ function stripCCommentsAndStrings(
         r += 1;
       }
       if (closed) {
-        flushStruct(i);
+        flushSegment(structParts, line, structSegStart, i);
         modifiedStruct = true;
         structParts.push("//");
         i = r;
@@ -438,7 +475,8 @@ function stripCCommentsAndStrings(
         (((ch === "@" && next === "$") || (ch === "$" && next === "@")) && line[i + 2] === '"'))
     ) {
       const prefixLen = next === '"' ? 2 : 3;
-      flushStruct(i);
+      flushSegment(structParts, line, structSegStart, i);
+      structSegStart = -1;
       modifiedStruct = true;
       structParts.push('@"');
       inVerbatim = true;
@@ -448,7 +486,7 @@ function stripCCommentsAndStrings(
       continue;
     }
     if (ch === '"') {
-      flushStruct(i);
+      flushSegment(structParts, line, structSegStart, i);
       modifiedStruct = true;
       let s = i + 1;
       while (s < len) {
@@ -472,7 +510,7 @@ function stripCCommentsAndStrings(
         ? next === "\\" || (next !== undefined && line[i + 2] === "'")
         : true;
       if (isCharOrString) {
-        flushStruct(i);
+        flushSegment(structParts, line, structSegStart, i);
         modifiedStruct = true;
         let s = i + 1;
         while (s < len) {
@@ -493,7 +531,8 @@ function stripCCommentsAndStrings(
       }
     }
     if (ch === "`" && options.allowTemplate) {
-      flushStruct(i);
+      flushSegment(structParts, line, structSegStart, i);
+      structSegStart = -1;
       modifiedStruct = true;
       structParts.push("`");
       inTemplate = true;
@@ -507,51 +546,46 @@ function stripCCommentsAndStrings(
     i += 1;
   }
 
-  flushCode(len);
-  flushStruct(len);
+  if (modifiedCode) {
+    flushSegment(codeParts, line, codeSegStart, len);
+    out.code = joinAndReset(codeParts);
+  } else {
+    out.code = line;
+  }
+  if (modifiedStruct) {
+    flushSegment(structParts, line, structSegStart, len);
+    out.structural = joinAndReset(structParts);
+  } else {
+    out.structural = line;
+  }
 
-  return {
-    code: modifiedCode ? codeParts.join("") : line,
-    structural: modifiedStruct ? structParts.join("") : line,
-    inBlockComment: inBlock,
-    inTemplate,
-    inVerbatimString: inVerbatim,
-    verbatimInterpolated,
-    verbatimInterpDepth,
-    parenIsStatementStack,
-    lastClosedParenWasStatement,
-  };
+  state.inBlockComment = inBlock;
+  state.inTemplate = inTemplate;
+  state.inVerbatimString = inVerbatim;
+  state.verbatimInterpolated = verbatimInterpolated;
+  state.verbatimInterpDepth = verbatimInterpDepth;
+  state.lastClosedParenWasStatement = lastClosedParenWasStatement;
 }
 
-function stripShellCommentAndStrings(line: string): {
-  code: string;
-  structural: string;
-  heredocs: Array<{ delimiter: string; stripTabs: boolean }>;
-} {
+function stripShellCommentAndStrings(
+  line: string,
+  codeParts: string[],
+  structParts: string[],
+  heredocQueue: Array<{ delimiter: string; stripTabs: boolean }>,
+  out: StrippedLineOutput,
+): void {
   const len = line.length;
-  const codeParts: string[] = [];
-  const structParts: string[] = [];
   let codeSegStart = 0;
   let structSegStart = 0;
   let modifiedCode = false;
   let modifiedStruct = false;
-  const heredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
-
-  const flushCode = (end: number): void => {
-    if (codeSegStart >= 0 && end > codeSegStart) codeParts.push(line.slice(codeSegStart, end));
-    codeSegStart = -1;
-  };
-  const flushStruct = (end: number): void => {
-    if (structSegStart >= 0 && end > structSegStart) structParts.push(line.slice(structSegStart, end));
-    structSegStart = -1;
-  };
 
   let i = 0;
   while (i < len) {
     const ch = line[i]!;
     if (ch === "'" || ch === '"') {
       const quote = ch;
-      flushStruct(i);
+      flushSegment(structParts, line, structSegStart, i);
       modifiedStruct = true;
       let s = i + 1;
       while (s < len) {
@@ -572,8 +606,10 @@ function stripShellCommentAndStrings(line: string): {
     }
     // In shell, '#' only starts a comment at start-of-line or after whitespace/separator (not in ${#name} or foo#bar).
     if (ch === "#" && (i === 0 || /[\s;&|(]/.test(line[i - 1]!))) {
-      flushCode(i);
-      flushStruct(i);
+      flushSegment(codeParts, line, codeSegStart, i);
+      codeSegStart = -1;
+      flushSegment(structParts, line, structSegStart, i);
+      structSegStart = -1;
       modifiedCode = true;
       modifiedStruct = true;
       break;
@@ -611,7 +647,7 @@ function stripShellCommentAndStrings(line: string): {
         }
       }
       if (delim.length > 0) {
-        heredocs.push({ delimiter: delim, stripTabs });
+        heredocQueue.push({ delimiter: delim, stripTabs });
         i = p;
         continue;
       }
@@ -619,13 +655,18 @@ function stripShellCommentAndStrings(line: string): {
     i += 1;
   }
 
-  flushCode(len);
-  flushStruct(len);
-  return {
-    code: modifiedCode ? codeParts.join("") : line,
-    structural: modifiedStruct ? structParts.join("") : line,
-    heredocs,
-  };
+  if (modifiedCode) {
+    flushSegment(codeParts, line, codeSegStart, len);
+    out.code = joinAndReset(codeParts);
+  } else {
+    out.code = line;
+  }
+  if (modifiedStruct) {
+    flushSegment(structParts, line, structSegStart, len);
+    out.structural = joinAndReset(structParts);
+  } else {
+    out.structural = line;
+  }
 }
 
 const TS_JS_DECL_RE =
@@ -740,35 +781,13 @@ function matchShell(trimmed: string): { kind: string; signature: string } | unde
 function detectJsonOutline(lines: readonly string[]): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
   let depth = 0;
-  let state: CommentStripState = {
-    inBlockComment: false,
-    inTemplate: false,
-    inVerbatimString: false,
-    verbatimInterpolated: false,
-    verbatimInterpDepth: 0,
-    parenIsStatementStack: [],
-    lastClosedParenWasStatement: false,
-  };
+  const state = createCommentStripState();
+  const stripped: StrippedLineOutput = { code: "", structural: "" };
   let activeKey: { entry: OutlineEntry; openDepth: number; openedValue: boolean } | undefined;
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
-    const stripped = stripCCommentsAndStrings(raw, state, {
-      allowTemplate: false,
-      templateAllowsEscape: false,
-      allowJsRegex: false,
-      isRust: false,
-      isCSharp: false,
-    });
-    state = {
-      inBlockComment: stripped.inBlockComment,
-      inTemplate: false,
-      inVerbatimString: false,
-      verbatimInterpolated: false,
-      verbatimInterpDepth: 0,
-      parenIsStatementStack: state.parenIsStatementStack,
-      lastClosedParenWasStatement: false,
-    };
+    stripCCommentsAndStrings(raw, state, JSON_STRIP_OPTIONS, stripped);
     const code = stripped.code;
     const lineNum = i + 1;
     let cachedIndent: number | undefined;
@@ -893,32 +912,29 @@ function detectMarkdownOutline(lines: readonly string[]): OutlineEntry[] {
   return entries;
 }
 
-function advancePythonLineState(
-  line: string,
-  inTripleQuote: '"""' | "'''" | null,
-  parenDepth: number,
-): {
-  startedInTriple: boolean;
-  endInTriple: '"""' | "'''" | null;
-  endParenDepth: number;
+interface PythonLineState {
+  inTripleQuote: '"""' | "'''" | null;
+  parenDepth: number;
   endedWithBackslash: boolean;
-} {
-  const startedInTriple = inTripleQuote !== null;
-  let state = inTripleQuote;
-  let depth = parenDepth;
+}
+
+function advancePythonLineState(line: string, state: PythonLineState): boolean {
+  const startedInTriple = state.inTripleQuote !== null;
+  let tripleState = state.inTripleQuote;
+  let depth = state.parenDepth;
   let inSingle = false;
   let inDouble = false;
   let codeEnd = line.length;
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
-    if (state !== null) {
+    if (tripleState !== null) {
       if (ch === "\\") {
         i += 1;
         continue;
       }
-      if (line.startsWith(state, i)) {
-        state = null;
+      if (line.startsWith(tripleState, i)) {
+        tripleState = null;
         i += 2;
       }
       continue;
@@ -947,12 +963,12 @@ function advancePythonLineState(
       break;
     }
     if (line.startsWith('"""', i)) {
-      state = '"""';
+      tripleState = '"""';
       i += 2;
       continue;
     }
     if (line.startsWith("'''", i)) {
-      state = "'''";
+      tripleState = "'''";
       i += 2;
       continue;
     }
@@ -967,31 +983,28 @@ function advancePythonLineState(
     }
   }
 
-  const endedWithBackslash =
-    state === null && line.slice(0, codeEnd).trimEnd().endsWith("\\");
+  state.inTripleQuote = tripleState;
+  state.parenDepth = depth;
+  state.endedWithBackslash =
+    tripleState === null && line.slice(0, codeEnd).trimEnd().endsWith("\\");
 
-  return { startedInTriple, endInTriple: state, endParenDepth: depth, endedWithBackslash };
+  return startedInTriple;
 }
 
 function detectPythonOutline(lines: readonly string[]): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
   const openStack: OutlineEntry[] = [];
-  let inTripleQuote: '"""' | "'''" | null = null;
-  let parenDepth = 0;
-  let prevEndedWithBackslash = false;
+  const pyState: PythonLineState = {
+    inTripleQuote: null,
+    parenDepth: 0,
+    endedWithBackslash: false,
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
     const trimmed = raw.trim();
-    const startedInContinuation = parenDepth > 0 || prevEndedWithBackslash;
-    const { startedInTriple, endInTriple, endParenDepth, endedWithBackslash } = advancePythonLineState(
-      raw,
-      inTripleQuote,
-      parenDepth,
-    );
-    inTripleQuote = endInTriple;
-    parenDepth = endParenDepth;
-    prevEndedWithBackslash = endedWithBackslash;
+    const startedInContinuation = pyState.parenDepth > 0 || pyState.endedWithBackslash;
+    const startedInTriple = advancePythonLineState(raw, pyState);
 
     if (startedInTriple || startedInContinuation || trimmed.length === 0 || trimmed.startsWith("#")) continue;
 
@@ -1046,15 +1059,8 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
   }
 
   const entries: OutlineEntry[] = [];
-  let commentState: CommentStripState = {
-    inBlockComment: false,
-    inTemplate: false,
-    inVerbatimString: false,
-    verbatimInterpolated: false,
-    verbatimInterpDepth: 0,
-    parenIsStatementStack: [],
-    lastClosedParenWasStatement: false,
-  };
+  const commentState = createCommentStripState();
+  const stripped: StrippedLineOutput = { code: "", structural: "" };
   const usesCComments =
     language === "ts" ||
     language === "js" ||
@@ -1064,11 +1070,13 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
     language === "java" ||
     language === "csharp";
   const isBraceLang = BRACE_LANGUAGES.has(language);
-  const allowTemplate = language === "ts" || language === "js" || language === "go";
-  const templateAllowsEscape = language === "ts" || language === "js";
-  const allowJsRegex = language === "ts" || language === "js";
-  const isRust = language === "rust";
-  const isCSharp = language === "csharp";
+  const stripOptions: CStripOptions = {
+    allowTemplate: language === "ts" || language === "js" || language === "go",
+    templateAllowsEscape: language === "ts" || language === "js",
+    allowJsRegex: language === "ts" || language === "js",
+    isRust: language === "rust",
+    isCSharp: language === "csharp",
+  };
 
   let braceDepth = 0;
   let parenDepth = 0;
@@ -1100,31 +1108,19 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
     let structural = raw;
 
     if (usesCComments) {
-      const stripped = stripCCommentsAndStrings(raw, commentState, {
-        allowTemplate,
-        templateAllowsEscape,
-        allowJsRegex,
-        isRust,
-        isCSharp,
-      });
-      commentState = {
-        inBlockComment: stripped.inBlockComment,
-        inTemplate: stripped.inTemplate,
-        inVerbatimString: stripped.inVerbatimString,
-        verbatimInterpolated: stripped.verbatimInterpolated,
-        verbatimInterpDepth: stripped.verbatimInterpDepth,
-        parenIsStatementStack: stripped.parenIsStatementStack,
-        lastClosedParenWasStatement: stripped.lastClosedParenWasStatement,
-      };
+      stripCCommentsAndStrings(raw, commentState, stripOptions, stripped);
       code = stripped.code;
       structural = stripped.structural;
     } else if (language === "shell") {
-      const stripped = stripShellCommentAndStrings(raw);
+      stripShellCommentAndStrings(
+        raw,
+        commentState.codeParts,
+        commentState.structParts,
+        heredocQueue,
+        stripped,
+      );
       code = stripped.code;
       structural = stripped.structural;
-      for (const hd of stripped.heredocs) {
-        heredocQueue.push(hd);
-      }
     }
 
     const trimmed = code.trim();
@@ -1199,8 +1195,7 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
     }
 
     let matched: { kind: string; signature: string } | undefined;
-    const nextLineStartsWithBrace =
-      i + 1 < lines.length && lines[i + 1]!.trim().startsWith("{");
+    let nextLineStartsWithBrace: boolean | undefined;
 
     if (language === "ts" || language === "js") {
       matched = matchTsJs(trimmed, indent);
@@ -1209,8 +1204,10 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
     } else if (language === "rust") {
       matched = matchRust(trimmed);
     } else if (language === "c") {
+      nextLineStartsWithBrace = i + 1 < lines.length && startsWithOpenBrace(lines[i + 1]!);
       matched = matchC(trimmed, nextLineStartsWithBrace);
     } else if (language === "java" || language === "csharp") {
+      nextLineStartsWithBrace = i + 1 < lines.length && startsWithOpenBrace(lines[i + 1]!);
       matched = matchJavaCs(trimmed, nextLineStartsWithBrace);
     } else if (language === "shell") {
       matched = matchShell(trimmed);
@@ -1249,7 +1246,12 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
           openBraceStack.push({ entry, openDepth: depthBefore });
         } else if (isClosedInline) {
           entry.endLine = lineNum;
-        } else if (nextLineStartsWithBrace || parenDepth > parenBefore || trimmed.endsWith("(") || trimmed.endsWith(",")) {
+        } else if (
+          (nextLineStartsWithBrace ?? (i + 1 < lines.length && startsWithOpenBrace(lines[i + 1]!))) ||
+          parenDepth > parenBefore ||
+          trimmed.endsWith("(") ||
+          trimmed.endsWith(",")
+        ) {
           // Multiline signature (including destructured params inside parens) or Allman-style opening brace.
           entry.endLine = lines.length;
           pendingBraceStack.push({ entry, openDepth: depthBefore, parenDepthAtDecl: parenBefore });
@@ -1283,6 +1285,147 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
   }
 
   return { supported: true, language, entries };
+}
+
+export interface OutlineCacheKey {
+  readonly filePath: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly content: Buffer | string;
+  readonly encoding?: string;
+}
+
+interface CachedOutlineEntry {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly lineCount: number;
+  readonly digest: string;
+  readonly entryCount: number;
+  readonly result: OutlineResult;
+}
+
+const outlineCache = new Map<string, CachedOutlineEntry>();
+let totalCachedOutlineEntries = 0;
+let outlineCacheHits = 0;
+let outlineCacheMisses = 0;
+
+function computeContentDigest(content: Buffer | string): string {
+  if (typeof zlib.crc32 === "function") {
+    return String(zlib.crc32(content));
+  }
+  return crypto.createHash("sha256").update(content).digest("base64");
+}
+
+function removeCachedOutline(key: string): void {
+  const existing = outlineCache.get(key);
+  if (existing === undefined) return;
+  outlineCache.delete(key);
+  totalCachedOutlineEntries -= existing.entryCount;
+}
+
+export function clearOutlineCache(): void {
+  outlineCache.clear();
+  totalCachedOutlineEntries = 0;
+  outlineCacheHits = 0;
+  outlineCacheMisses = 0;
+}
+
+export function getOutlineCacheStats(): {
+  files: number;
+  entries: number;
+  hits: number;
+  misses: number;
+} {
+  return {
+    files: outlineCache.size,
+    entries: totalCachedOutlineEntries,
+    hits: outlineCacheHits,
+    misses: outlineCacheMisses,
+  };
+}
+
+function detachString(value: string): string {
+  if (value.length === 0) return "";
+  return Buffer.from(value, "utf8").toString("utf8");
+}
+
+function detachOutlineEntries(entries: readonly OutlineEntry[]): OutlineEntry[] {
+  return entries.map((entry) =>
+    Object.freeze({
+      line: entry.line,
+      endLine: entry.endLine,
+      kind: detachString(entry.kind),
+      signature: detachString(entry.signature),
+      indent: entry.indent,
+    }),
+  );
+}
+
+/**
+ * Bounded LRU-cached wrapper around `detectOutline` keyed by file path, language, encoding,
+ * stat version, line count, and content digest so unchanged files avoid full re-scans while
+ * same-size/same-mtime edits never return stale outlines.
+ */
+export function detectOutlineCached(
+  fileName: string,
+  lines: readonly string[],
+  cacheKey: OutlineCacheKey,
+): OutlineResult {
+  const language = languageForFile(fileName);
+  if (language === null) {
+    return { supported: false, language: null, entries: [] };
+  }
+
+  const key = `${path.resolve(cacheKey.filePath)}\0${language}\0${cacheKey.encoding ?? "utf8"}`;
+  const digest = computeContentDigest(cacheKey.content);
+  const existing = outlineCache.get(key);
+  if (
+    existing !== undefined &&
+    existing.size === cacheKey.size &&
+    existing.mtimeMs === cacheKey.mtimeMs &&
+    existing.lineCount === lines.length &&
+    existing.digest === digest
+  ) {
+    outlineCache.delete(key);
+    outlineCache.set(key, existing);
+    outlineCacheHits += 1;
+    return existing.result;
+  }
+
+  outlineCacheMisses += 1;
+  const result = detectOutline(fileName, lines);
+  const entryCount = result.entries.length;
+  removeCachedOutline(key);
+
+  if (entryCount <= MAX_OUTLINE_CACHE_TOTAL_ENTRIES) {
+    // Detach signature/kind strings from V8 SlicedStrings so cached entries never retain full file text.
+    const detachedEntries = Object.freeze(detachOutlineEntries(result.entries)) as OutlineEntry[];
+    const cachedResult: OutlineResult = Object.freeze({
+      supported: result.supported,
+      language: result.language,
+      entries: detachedEntries,
+    });
+    while (
+      outlineCache.size >= MAX_OUTLINE_CACHE_FILES ||
+      totalCachedOutlineEntries + entryCount > MAX_OUTLINE_CACHE_TOTAL_ENTRIES
+    ) {
+      const oldestKey = outlineCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeCachedOutline(oldestKey);
+    }
+    outlineCache.set(key, {
+      size: cacheKey.size,
+      mtimeMs: cacheKey.mtimeMs,
+      lineCount: lines.length,
+      digest,
+      entryCount,
+      result: cachedResult,
+    });
+    totalCachedOutlineEntries += entryCount;
+    return cachedResult;
+  }
+
+  return result;
 }
 
 /**

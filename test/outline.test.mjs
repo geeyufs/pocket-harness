@@ -4,7 +4,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { detectOutline, findEnclosingSymbol } from "../dist/outline.js";
+import {
+  clearOutlineCache,
+  detectOutline,
+  detectOutlineCached,
+  findEnclosingSymbol,
+  getOutlineCacheStats,
+} from "../dist/outline.js";
 import { MAX_ACP_TEXT_CHARS, describeToolCall, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
@@ -920,6 +926,158 @@ test("read_file suggests outline: true on partial reads of large supported files
       else process.env.FORCE_COLOR = prevForce;
     }
   } finally {
+    removeDir(root);
+  }
+});
+
+test("outline cache is shared across search_files and read_file, catches same-size same-mtime edits, and stays bounded", async () => {
+  const root = tempDir("outline-cache");
+  clearOutlineCache();
+  try {
+    const fileA = "src/service.ts";
+    const filler = Array.from({ length: 8 }, (_, i) => `  const step${i} = ${i};`);
+    const original = [
+      "export function alphaOne(): string {",
+      ...filler,
+      '  return "NEEDLE_TOKEN";',
+      "}",
+      "",
+    ].join("\n");
+    const sameSizeReplacement = [
+      "export function bravoTwo(): string {",
+      ...filler,
+      '  return "NEEDLE_TOKEN";',
+      "}",
+      "",
+    ].join("\n");
+    assert.equal(Buffer.byteLength(original, "utf8"), Buffer.byteLength(sameSizeReplacement, "utf8"));
+
+    writeFile(root, fileA, original);
+    const fullPathA = path.join(root, fileA);
+    const fixedTime = new Date(1_700_000_000_000);
+    fs.utimesSync(fullPathA, fixedTime, fixedTime);
+    const origStat = fs.statSync(fullPathA);
+    const ctx = makeContext(root);
+
+    // First search populates the outline cache.
+    const firstSearch = await executeTool("search_files", { pattern: "NEEDLE_TOKEN", path: "src", context_lines: 2 }, ctx);
+    assert.equal(firstSearch.isError, false);
+    assert.match(firstSearch.output, /# in export function alphaOne\(\): string \(L1\)/);
+    assert.equal(getOutlineCacheStats().misses, 1);
+    assert.equal(getOutlineCacheStats().hits, 0);
+
+    // Follow-up search and read_file outline mode on the unchanged file both hit the cache.
+    const secondSearch = await executeTool("search_files", { pattern: "NEEDLE_TOKEN", path: "src", context_lines: 2 }, ctx);
+    assert.equal(secondSearch.isError, false);
+    assert.match(secondSearch.output, /# in export function alphaOne\(\): string \(L1\)/);
+    assert.equal(getOutlineCacheStats().hits, 1);
+
+    const outlineRead = await executeTool("read_file", { path: fileA, outline: true }, ctx);
+    assert.equal(outlineRead.isError, false);
+    assert.match(outlineRead.output, /alphaOne/);
+    assert.equal(getOutlineCacheStats().hits, 2);
+    assert.equal(getOutlineCacheStats().misses, 1);
+
+    // Hostile edit: same byte size AND identical mtime restored via utimesSync must still invalidate.
+    fs.writeFileSync(fullPathA, sameSizeReplacement, "utf8");
+    fs.utimesSync(fullPathA, fixedTime, fixedTime);
+    const editedStat = fs.statSync(fullPathA);
+    assert.equal(editedStat.size, origStat.size);
+    assert.equal(editedStat.mtimeMs, origStat.mtimeMs);
+
+    const afterEditSearch = await executeTool("search_files", { pattern: "NEEDLE_TOKEN", path: "src", context_lines: 2 }, ctx);
+    assert.equal(afterEditSearch.isError, false);
+    assert.match(afterEditSearch.output, /# in export function bravoTwo\(\): string \(L1\)/);
+    assert.doesNotMatch(afterEditSearch.output, /alphaOne/);
+    assert.equal(getOutlineCacheStats().misses, 2);
+
+    const afterEditOutline = await executeTool("read_file", { path: fileA, outline: true }, ctx);
+    assert.equal(afterEditOutline.isError, false);
+    assert.match(afterEditOutline.output, /bravoTwo/);
+    assert.doesNotMatch(afterEditOutline.output, /alphaOne/);
+    assert.equal(getOutlineCacheStats().hits, 3);
+
+    // Empty file and unsupported file edge cases.
+    const emptyPath = path.join(root, "src/empty.ts");
+    const emptyOut = detectOutlineCached(emptyPath, [], {
+      filePath: emptyPath,
+      size: 0,
+      mtimeMs: 1,
+      content: Buffer.alloc(0),
+    });
+    assert.equal(emptyOut.supported, true);
+    assert.deepEqual(emptyOut.entries, []);
+
+    const unsupportedBefore = getOutlineCacheStats();
+    const unsupportedOut = detectOutlineCached(path.join(root, "plain.xyz"), ["hello"], {
+      filePath: path.join(root, "plain.xyz"),
+      size: 5,
+      mtimeMs: 1,
+      content: "hello",
+    });
+    assert.equal(unsupportedOut.supported, false);
+    assert.equal(getOutlineCacheStats().files, unsupportedBefore.files);
+
+    // LRU bounding: inserting 300 distinct files never exceeds the 256-file cap.
+    clearOutlineCache();
+    for (let i = 0; i < 300; i++) {
+      const p = path.join(root, `gen/file_${i}.ts`);
+      const text = `export function fn_${i}() { return ${i}; }\n`;
+      const lines = text.split("\n");
+      detectOutlineCached(p, lines, {
+        filePath: p,
+        size: Buffer.byteLength(text),
+        mtimeMs: 1000 + i,
+        content: text,
+      });
+    }
+    const bounded = getOutlineCacheStats();
+    assert.equal(bounded.files, 256);
+    assert.equal(bounded.entries, 256);
+    assert.equal(bounded.misses, 300);
+
+    // Most recent file is still cached; oldest evicted file misses.
+    const latestText = "export function fn_299() { return 299; }\n";
+    detectOutlineCached(path.join(root, "gen/file_299.ts"), latestText.split("\n"), {
+      filePath: path.join(root, "gen/file_299.ts"),
+      size: Buffer.byteLength(latestText),
+      mtimeMs: 1299,
+      content: latestText,
+    });
+    assert.equal(getOutlineCacheStats().hits, 1);
+
+    const oldestText = "export function fn_0() { return 0; }\n";
+    detectOutlineCached(path.join(root, "gen/file_0.ts"), oldestText.split("\n"), {
+      filePath: path.join(root, "gen/file_0.ts"),
+      size: Buffer.byteLength(oldestText),
+      mtimeMs: 1000,
+      content: oldestText,
+    });
+    assert.equal(getOutlineCacheStats().misses, 301);
+    assert.equal(getOutlineCacheStats().files, 256);
+
+    // Different decoded content (e.g., BOM-stripped vs BOM-preserved) for the same path and mtime never cross-contaminates.
+    clearOutlineCache();
+    const bomPath = path.join(root, "docs/bom.md");
+    const withBom = "\uFEFF# Top Heading\nbody\n";
+    const withoutBom = "# Top Heading\nbody\n";
+    const bomRawOut = detectOutlineCached(bomPath, withBom.split("\n"), {
+      filePath: bomPath,
+      size: withBom.length,
+      mtimeMs: 5000,
+      content: withBom,
+    });
+    assert.deepEqual(bomRawOut.entries, []);
+    const bomStrippedOut = detectOutlineCached(bomPath, withoutBom.split("\n"), {
+      filePath: bomPath,
+      size: withoutBom.length,
+      mtimeMs: 5000,
+      content: withoutBom,
+    });
+    assert.equal(bomStrippedOut.entries.length, 1);
+    assert.equal(bomStrippedOut.entries[0].signature, "# Top Heading");
+  } finally {
+    clearOutlineCache();
     removeDir(root);
   }
 });

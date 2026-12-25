@@ -24,7 +24,7 @@ import {
   walkGitIgnoredFiles,
 } from "./gitignore.js";
 import {
-  detectOutline,
+  detectOutlineCached,
   findEnclosingSymbol,
   languageForFile,
   type OutlineEntry,
@@ -1943,12 +1943,13 @@ async function readBoundedFileBuffer(
   filePath: string,
   maxBytes: number,
   signal: AbortSignal,
-): Promise<{ kind: "ok"; buffer: Buffer } | { kind: "too_large"; bytesRead: number }> {
+): Promise<{ kind: "ok"; buffer: Buffer; mtimeMs: number } | { kind: "too_large"; bytesRead: number }> {
   const CHUNK_BYTES = 64 * 1024;
   let handle: fs.promises.FileHandle | undefined;
   try {
     throwIfAborted(signal);
     handle = await fs.promises.open(filePath, "r");
+    const fileStat = await handle.stat();
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     while (true) {
@@ -1965,7 +1966,7 @@ async function readBoundedFileBuffer(
       }
       chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
     }
-    return { kind: "ok", buffer: Buffer.concat(chunks, totalBytes) };
+    return { kind: "ok", buffer: Buffer.concat(chunks, totalBytes), mtimeMs: fileStat.mtimeMs };
   } finally {
     if (handle !== undefined) {
       try {
@@ -2023,7 +2024,13 @@ async function buildFileOutlineResult(
   const buffer = readRes.buffer;
   const { text: decodedText, convertedFrom } = decodeTextBuffer(buffer, display, "read");
   const lines = splitSearchLines(decodedText);
-  const outlineResult = detectOutline(filePath, lines);
+  const outlineResult = detectOutlineCached(filePath, lines, {
+    filePath,
+    size: decodedText.length,
+    mtimeMs: readRes.mtimeMs,
+    content: decodedText,
+    encoding: convertedFrom ?? "utf8",
+  });
   const encodingNote = convertedFrom === undefined
     ? ""
     : `; decoded as ${convertedFrom} (not UTF-8; editing will convert to UTF-8)`;
@@ -4234,7 +4241,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       selectedCount += fileSelectedIndices.length;
       let enclosingByIndex: Map<number, OutlineEntry> | undefined;
       if (contextLines > 0 && languageForFile(filePath) !== null) {
-        const fileOutline = detectOutline(filePath, lines);
+        const fileOutline = detectOutlineCached(filePath, lines, {
+          filePath,
+          size: text.length,
+          mtimeMs: fileVersion[1],
+          content: text,
+          encoding: "utf8",
+        });
         if (fileOutline.entries.length > 0) {
           enclosingByIndex = new Map<number, OutlineEntry>();
           for (const idx of fileSelectedIndices) {

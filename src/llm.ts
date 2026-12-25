@@ -1411,17 +1411,27 @@ async function readSse(
       chunks++;
       bytes += value.byteLength;
       idle?.touch();
-      buffer += decoder.decode(value, { stream: true });
+      const decoded = decoder.decode(value, { stream: true });
+      if (decoded.length === 0) continue;
+      const firstNewlineInDecoded = decoded.indexOf("\n");
+      const prevLength = buffer.length;
+      buffer += decoded;
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
         throw new LlmError("Model stream exceeded the maximum line buffer size.");
       }
-      while (!done) {
-        const newlineAt = buffer.indexOf("\n");
-        if (newlineAt < 0) break;
-        const line = buffer.slice(0, newlineAt);
-        buffer = buffer.slice(newlineAt + 1);
+      // Large SSE lines can arrive across many chunks without a newline; avoid rescanning the buffer until one arrives.
+      if (firstNewlineInDecoded < 0) continue;
+      let lineStart = 0;
+      let newlineAt = prevLength + firstNewlineInDecoded;
+      while (!done && newlineAt >= 0) {
+        const line = buffer.slice(lineStart, newlineAt);
+        lineStart = newlineAt + 1;
         await handleLine(line);
+        if (!done) {
+          newlineAt = buffer.indexOf("\n", lineStart);
+        }
       }
+      buffer = lineStart > 0 ? buffer.slice(lineStart) : buffer;
     }
     buffer += decoder.decode();
     if (!done && buffer.length > 0) {

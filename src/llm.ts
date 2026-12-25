@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as NodeCrypto from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 
 import { abortError } from "./abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "./config.js";
@@ -993,7 +995,7 @@ function modelHeaders(config: HarnessConfig): Record<string, string> {
 
 // Fingerprint the request as sent, without putting prompt or tool contents in the log.
 // Checkpoints let later, longer requests be compared with an earlier shared prefix.
-function logRequestFingerprints(config: HarnessConfig, path: string, body: Record<string, unknown>): void {
+function logRequestFingerprints(config: HarnessConfig, path: string, body: Record<string, unknown>, requestId: string): void {
   const fingerprint = (value: unknown): string =>
     NodeCrypto.createHash("sha256").update(JSON.stringify(value) ?? "null").digest("hex").slice(0, 16);
   const input = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : [];
@@ -1020,7 +1022,85 @@ function logRequestFingerprints(config: HarnessConfig, path: string, body: Recor
         : "none";
   const hasPromptCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.length > 0;
   const hasPreviousResponseId = typeof body.previous_response_id === "string" && body.previous_response_id.length > 0;
-  writeTokenLog(config.dataDir, `Performance: model request fingerprints session=${logSession} model=${sentModel} api=${path} prompt_cache_key=${hasPromptCacheKey ? "set" : "none"} chaining=${hasPreviousResponseId ? "true" : "false"} reasoning_effort=${sentReasoningEffort} options=${fingerprint(options)} instructions=${fingerprint(body.instructions)} tools=${fingerprint(body.tools)} input_items=${input.length} checkpoints=${checkpoints.join(",") || "none"}`);
+  writeTokenLog(config.dataDir, `Performance: model request fingerprints session=${logSession} model=${sentModel} api=${path} prompt_cache_key=${hasPromptCacheKey ? "set" : "none"} chaining=${hasPreviousResponseId ? "true" : "false"} reasoning_effort=${sentReasoningEffort} options=${fingerprint(options)} instructions=${fingerprint(body.instructions)} tools=${fingerprint(body.tools)} input_items=${input.length} checkpoints=${checkpoints.join(",") || "none"} request_id=${requestId}`);
+}
+
+interface RequestUpload {
+  sentAt?: number;
+}
+
+interface ModelRequestTrace {
+  id: string;
+  upload?: RequestUpload | null;
+}
+
+const fetchTrace = new AsyncLocalStorage<ModelRequestTrace>();
+const requestUploads = new WeakMap<object, RequestUpload>();
+const requestCreated = channel("undici:request:create");
+const requestBodySent = channel("undici:request:bodySent");
+let tracedFetchCount = 0;
+
+function recordRequestCreated(event: unknown): void {
+  const trace = fetchTrace.getStore();
+  if (trace === undefined || !isRecord(event) || !isRecord(event.request)) return;
+  // Multiple requests make the single-upload timing ambiguous, even if fetch later fails.
+  if (trace.upload !== undefined) {
+    trace.upload = null;
+    return;
+  }
+  // Use the transport's request identity, since upload callbacks can run outside the fetch context.
+  const upload: RequestUpload = {};
+  trace.upload = upload;
+  requestUploads.set(event.request, upload);
+}
+
+function recordRequestBodySent(event: unknown): void {
+  if (!isRecord(event) || !isRecord(event.request)) return;
+  const upload = requestUploads.get(event.request);
+  if (upload !== undefined) upload.sentAt = performance.now();
+}
+
+async function fetchWithUploadTiming(url: string, init: RequestInit, trace: ModelRequestTrace): Promise<Response> {
+  if (tracedFetchCount++ === 0) {
+    requestCreated.subscribe(recordRequestCreated);
+    requestBodySent.subscribe(recordRequestBodySent);
+  }
+  try {
+    const response = await fetchTrace.run(trace, () => fetch(url, init));
+    if (response.redirected) trace.upload = null;
+    return response;
+  } finally {
+    if (--tracedFetchCount === 0) {
+      requestCreated.unsubscribe(recordRequestCreated);
+      requestBodySent.unsubscribe(recordRequestBodySent);
+    }
+  }
+}
+
+function uploadTimingFields(trace: ModelRequestTrace, started: number, finished: number): string {
+  const sent = trace.upload?.sentAt;
+  if (sent === undefined || sent < started || sent > finished) return "";
+  return ` body_sent_ms=${Math.round(sent - started)} after_send_ms=${Math.round(finished - sent)}`;
+}
+
+function fetchErrorCode(error: unknown): string | undefined {
+  // Fetch wraps transport errors in a TypeError, sometimes with an aggregate cause.
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++) {
+    const code = "code" in error ? error.code : undefined;
+    if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/u.test(code)) return code;
+    error = error.cause ?? (error instanceof AggregateError ? error.errors[0] : undefined);
+  }
+  return undefined;
+}
+
+function serverTotalMs(headers: Headers): number | undefined {
+  // Descriptions can contain commas and semicolons inside quotes.
+  const timing = headers.get("server-timing")?.replace(/"(?:[^"\\]|\\.)*"/gu, (value) =>
+    /^"\d+(?:\.\d+)?"$/u.test(value) ? value.slice(1, -1) : '""',
+  );
+  const total = timing?.split(",").find((metric) => /^\s*total\s*(?:;|$)/iu.test(metric));
+  const duration = Number(total?.match(/;\s*dur\s*=\s*(\d+(?:\.\d+)?)\s*(?=;|$)/iu)?.[1]);
+  return Number.isFinite(duration) ? duration : undefined;
 }
 
 async function openModelResponse(
@@ -1029,22 +1109,30 @@ async function openModelResponse(
   body: Record<string, unknown>,
   signal: AbortSignal,
   idle: IdleTimeout,
+  trace: ModelRequestTrace | undefined,
 ): Promise<Response> {
   const timeoutSignal = idle.signal;
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
   const url = providerUrl(config, path);
   const started = performance.now();
-  if (config.sessionsLog) logRequestFingerprints(config, path, body);
+  if (trace !== undefined) logRequestFingerprints(config, path, body, trace.id);
   let response: Response;
   try {
-    response = await fetch(url, {
+    const init: RequestInit = {
       method: "POST",
       headers: modelHeaders(config),
       body: JSON.stringify(body),
       signal: requestSignal,
-    });
+    };
+    response = trace === undefined ? await fetch(url, init) : await fetchWithUploadTiming(url, init, trace);
   } catch (error) {
-    if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - started)}`);
+    if (trace !== undefined) {
+      const finished = performance.now();
+      const failure = signal.aborted ? "cancelled" : timeoutSignal.aborted ? "timeout" : "transport";
+      const code = failure === "transport" ? fetchErrorCode(error) : undefined;
+      const codeField = code === undefined ? "" : ` error_code=${code}`;
+      writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(finished - started)} failure=${failure}${codeField} request_id=${trace.id}${uploadTimingFields(trace, started, finished)}`);
+    }
     if (signal.aborted) throw abortError();
     if (timeoutSignal.aborted) {
       throw new LlmError(`Model request timed out after ${config.requestTimeoutMs} ms.`, {
@@ -1053,7 +1141,12 @@ async function openModelResponse(
     }
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   }
-  if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${response.status} duration_ms=${Math.round(performance.now() - started)}`);
+  if (trace !== undefined) {
+    const finished = performance.now();
+    const totalMs = serverTotalMs(response.headers);
+    const timingField = totalMs === undefined ? "" : ` server_total_ms=${totalMs}`;
+    writeSessionsLog(config.dataDir, `Performance: model HTTP headers session=${config.logSessionId ?? config.sessionId ?? "none"} status=${response.status} duration_ms=${Math.round(finished - started)}${timingField} request_id=${trace.id}${uploadTimingFields(trace, started, finished)}`);
+  }
   idle.touch();
 
   if (!response.ok) {
@@ -1315,6 +1408,7 @@ async function readSse(
   config: HarnessConfig,
   onData: (data: string) => Promise<boolean | void>,
   idle?: IdleTimeout,
+  requestId?: string,
 ): Promise<boolean> {
   if (response.body === null) throw new LlmError("Model response had an empty body.");
   const reader = response.body.getReader();
@@ -1332,9 +1426,9 @@ async function readSse(
   let eventDataChars = 0;
   let done = false;
   let doneMarker = false;
-  const progressTimer = config.sessionsLog ? setInterval(() => {
-    writeSessionsLog(config.dataDir, `Performance: model stream progress session=${config.logSessionId ?? config.sessionId ?? "none"} elapsed_ms=${Math.round(performance.now() - started)} chunks=${chunks} bytes=${bytes} events=${eventCount} comments=${commentCount}`);
-  }, 15_000) : undefined;
+  const progressTimer = requestId === undefined ? undefined : setInterval(() => {
+    writeSessionsLog(config.dataDir, `Performance: model stream progress session=${config.logSessionId ?? config.sessionId ?? "none"} elapsed_ms=${Math.round(performance.now() - started)} chunks=${chunks} bytes=${bytes} events=${eventCount} comments=${commentCount} request_id=${requestId}`);
+  }, 15_000);
   progressTimer?.unref();
 
   const flush = async (): Promise<void> => {
@@ -1349,11 +1443,11 @@ async function readSse(
       return;
     }
     eventCount++;
-    if (config.sessionsLog) {
+    if (requestId !== undefined) {
       const recordEvent = (kind: string): void => {
         if (observedEvents.has(kind)) return;
         observedEvents.add(kind);
-        writeSessionsLog(config.dataDir, `Performance: model stream first event session=${config.logSessionId ?? config.sessionId ?? "none"} kind=${kind} after_headers_ms=${Math.round(performance.now() - started)}`);
+        writeSessionsLog(config.dataDir, `Performance: model stream first event session=${config.logSessionId ?? config.sessionId ?? "none"} kind=${kind} after_headers_ms=${Math.round(performance.now() - started)} request_id=${requestId}`);
       };
       recordEvent("data");
       try {
@@ -1451,7 +1545,7 @@ async function readSse(
     throw new LlmError(`Model request failed: ${errorMessage(error)}`, { retryable: true });
   } finally {
     if (progressTimer !== undefined) clearInterval(progressTimer);
-    if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model stream session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : outcome} duration_ms=${Math.round(performance.now() - started)} first_byte_after_headers_ms=${firstByteMs ?? "none"} chunks=${chunks} bytes=${bytes}`);
+    if (requestId !== undefined) writeSessionsLog(config.dataDir, `Performance: model stream session=${config.logSessionId ?? config.sessionId ?? "none"} status=${signal.aborted ? "cancelled" : outcome} duration_ms=${Math.round(performance.now() - started)} first_byte_after_headers_ms=${firstByteMs ?? "none"} chunks=${chunks} bytes=${bytes} request_id=${requestId}`);
     if (!streamEnded) {
       try {
         await reader.cancel();
@@ -1651,6 +1745,7 @@ async function runChatOnce(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
   retryGuard?: RetryGuard,
+  trace?: ModelRequestTrace,
 ): Promise<LlmResult> {
   const idle = createIdleTimeout(config.requestTimeoutMs);
   const timeoutSignal = idle.signal;
@@ -1661,6 +1756,7 @@ async function runChatOnce(
       buildChatBody(config, messages, tools),
       signal,
       idle,
+      trace,
     );
     idle.touch();
     const model = sentRequestModel(config);
@@ -1709,6 +1805,7 @@ async function runChatOnce(
         await processChatStreamPayload(payload, accumulator, onDelta, retryGuard, profile);
       },
       idle,
+      trace?.id,
     );
     if (accumulator.finishReason === null && !doneMarker) {
       throw new LlmError("Model stream ended before a completion marker was received.", {
@@ -2250,6 +2347,7 @@ async function runResponsesOnce(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
   retryGuard?: RetryGuard,
+  trace?: ModelRequestTrace,
 ): Promise<LlmResult> {
   const idle = createIdleTimeout(config.requestTimeoutMs);
   const timeoutSignal = idle.signal;
@@ -2260,6 +2358,7 @@ async function runResponsesOnce(
       buildResponsesBody(config, messages, tools),
       signal,
       idle,
+      trace,
     );
     idle.touch();
     const accumulator: StreamAccumulator = { content: "", calls: new Map(), finishReason: null };
@@ -2316,6 +2415,7 @@ async function runResponsesOnce(
         );
       },
       idle,
+      trace?.id,
     );
     if (accumulator.finishReason === null && !doneMarker) {
       throw new LlmError("Model stream ended before a completion marker was received.", {
@@ -2348,7 +2448,9 @@ export async function streamChatCompletion(
   const style = config.apiStyle ?? "chat";
   const retries = config.requestRetries ?? 0;
   const baseDelay = config.requestRetryDelayMs ?? 500;
+  const requestPrefix = config.sessionsLog ? NodeCrypto.randomBytes(6).toString("hex") : undefined;
   for (let attempt = 0; ; attempt++) {
+    const trace: ModelRequestTrace | undefined = requestPrefix === undefined ? undefined : { id: `${requestPrefix}.${attempt + 1}` };
     const retryGuard: RetryGuard = { unsafe: false };
     const wrappedOnDelta = async (delta: LlmDelta): Promise<void> => {
       if (delta.type === "text" && delta.text.length > 0) retryGuard.unsafe = true;
@@ -2356,8 +2458,8 @@ export async function streamChatCompletion(
     };
     try {
       return style === "responses"
-        ? await runResponsesOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard)
-        : await runChatOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard);
+        ? await runResponsesOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard, trace)
+        : await runChatOnce(config, requestMessages, tools, signal, wrappedOnDelta, retryGuard, trace);
     } catch (error) {
       if (signal.aborted) throw abortError();
       if (attempt >= retries || retryGuard.unsafe || !isRetryableError(error)) throw error;
@@ -2365,7 +2467,7 @@ export async function streamChatCompletion(
         error instanceof LlmError && error.retryAfterMs !== undefined
           ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, error.retryAfterMs))
           : Math.min(8000, baseDelay * 2 ** attempt);
-      if (config.sessionsLog) writeSessionsLog(config.dataDir, `Performance: model retry session=${config.logSessionId ?? config.sessionId ?? "none"} attempt=${attempt + 1} wait_ms=${waitMs}`);
+      if (trace !== undefined) writeSessionsLog(config.dataDir, `Performance: model retry session=${config.logSessionId ?? config.sessionId ?? "none"} attempt=${attempt + 1} wait_ms=${waitMs} request_id=${trace.id}`);
       await delay(waitMs, signal);
     }
   }

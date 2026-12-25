@@ -1,0 +1,457 @@
+import * as NodeCrypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { abortError, throwIfAborted } from "../../abort.js";
+import type { ToolContext, ToolContent, ToolResult } from "../../types.js";
+import { decodeTextBuffer, errorMessage, makeConversionAcpNote, makeDiffContent, MAX_EDIT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
+
+const WINDOWS_RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "UNKNOWN"]);
+
+const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
+
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [40, 80, 160, 320, 640] as const;
+
+function isWindowsLockError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const err = error as NodeJS.ErrnoException;
+  return (
+    (typeof err.code === "string" && WINDOWS_RETRYABLE_FS_CODES.has(err.code)) ||
+    err.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO
+  );
+}
+
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function verifyTargetUnchanged(
+  targetPath: string,
+  expectedOriginal: Buffer | string | null,
+): Promise<void> {
+  if (expectedOriginal === null) {
+    const exists = await fs.promises.stat(targetPath).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (exists) {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was created by another process before the edit could be applied.`,
+      );
+    }
+    return;
+  }
+  let current: Buffer;
+  try {
+    current = await fs.promises.readFile(targetPath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "ENOENT") {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
+      );
+    }
+    throw error;
+  }
+  const expectedBytes = Buffer.isBuffer(expectedOriginal)
+    ? expectedOriginal
+    : Buffer.from(expectedOriginal, "utf8");
+  if (!current.equals(expectedBytes)) {
+    throw new Error(
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
+    );
+  }
+}
+
+export async function renameWithWindowsRetry(
+  sourcePath: string,
+  targetPath: string,
+  options: {
+    platform?: NodeJS.Platform;
+    retryDelaysMs?: readonly number[];
+    renameFn?: (from: string, to: string) => Promise<void>;
+    verifyUnchanged?: () => Promise<void>;
+    verifyBeforeFirstAttempt?: boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  const renameFn = options.renameFn ?? ((from, to) => fs.promises.rename(from, to));
+  const retryDelays = platform === "win32" ? (options.retryDelaysMs ?? WINDOWS_RENAME_RETRY_DELAYS_MS) : [];
+  let attempt = 0;
+  while (true) {
+    if (options.signal !== undefined) throwIfAborted(options.signal);
+    try {
+      if ((attempt > 0 || options.verifyBeforeFirstAttempt === true) && options.verifyUnchanged !== undefined) {
+        await options.verifyUnchanged();
+        if (options.signal !== undefined) throwIfAborted(options.signal);
+      }
+      await renameFn(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      if (platform !== "win32" || !isWindowsLockError(error)) {
+        throw error;
+      }
+      if (attempt >= retryDelays.length) {
+        const err = error as NodeJS.ErrnoException;
+        const codeLabel = err.code ?? (err.errno !== undefined ? `errno ${err.errno}` : "unknown error");
+        const wrapped = new Error(
+          `Failed to replace ${targetPath} after ${attempt + 1} attempts (${codeLabel}: ${err.message}). On Windows this usually means another process (such as a test runner, typechecker, or antivirus) has the file open or memory-mapped.`,
+          { cause: error },
+        );
+        throw wrapped;
+      }
+      await sleepMs(retryDelays[attempt]!, options.signal);
+      attempt++;
+    }
+  }
+}
+
+export class PartialRollbackError extends Error {
+  override readonly name = "PartialRollbackError";
+}
+
+async function verifyTargetStatUnchanged(
+  targetPath: string,
+  expected: { size: number; mtimeMs: number },
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal !== undefined) throwIfAborted(signal);
+  let current: fs.Stats;
+  try {
+    current = await fs.promises.stat(targetPath);
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "ENOENT") {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
+      );
+    }
+    throw error;
+  }
+  if (current.size !== expected.size || current.mtimeMs !== expected.mtimeMs) {
+    throw new Error(
+      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
+    );
+  }
+}
+
+export async function writeTextFileAtomic(
+  filePath: string,
+  content: string,
+  existed: boolean,
+  signal?: AbortSignal,
+  expectedOriginal?: Buffer | string | null,
+  expectedStat?: { size: number; mtimeMs: number },
+): Promise<void> {
+  const directory = path.dirname(filePath);
+  await fs.promises.mkdir(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`,
+  );
+  const existingMode =
+    existed && process.platform !== "win32"
+      ? (await fs.promises.stat(filePath)).mode & 0o7777
+      : undefined;
+  let renamed = false;
+  try {
+    await fs.promises.writeFile(tempPath, content, {
+      encoding: "utf8",
+      ...(existingMode === undefined ? {} : { mode: existingMode }),
+    });
+    if (existingMode !== undefined) await fs.promises.chmod(tempPath, existingMode);
+    const verifyUnchanged =
+      expectedOriginal !== undefined
+        ? () => verifyTargetUnchanged(filePath, expectedOriginal)
+        : expectedStat !== undefined
+          ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
+          : undefined;
+    await renameWithWindowsRetry(tempPath, filePath, {
+      verifyBeforeFirstAttempt: true,
+      signal,
+      ...(verifyUnchanged === undefined ? {} : { verifyUnchanged }),
+    });
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        await fs.promises.unlink(tempPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // Best-effort temp cleanup.
+        }
+      }
+    }
+  }
+}
+
+export interface PendingFileWrite {
+  filePath: string;
+  original: string;
+  originalBytes?: Buffer;
+  convertedFrom?: string;
+  existed: boolean;
+  text: string;
+  bytes?: Buffer;
+  mode?: number;
+  deleted: boolean;
+  replacements: number;
+}
+
+export async function readExistingTextFile(
+  filePath: string,
+  displayPath: string,
+): Promise<{ text: string; bytes: Buffer; convertedFrom?: string }> {
+  let stat: fs.Stats;
+  let buffer: Buffer;
+  try {
+    stat = await fs.promises.stat(filePath);
+    if (!stat.isFile()) throw new Error(`${displayPath} is not a regular file.`);
+    if (stat.size > MAX_EDIT_FILE_BYTES) {
+      throw new Error(
+        `${displayPath} is too large to read for editing (${stat.size} bytes, limit ${MAX_EDIT_FILE_BYTES}).`,
+      );
+    }
+    buffer = await fs.promises.readFile(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(`File not found: ${displayPath}.`);
+    }
+    throw error;
+  }
+  const { text, convertedFrom } = decodeTextBuffer(buffer, displayPath);
+  return { text, bytes: buffer, ...(convertedFrom === undefined ? {} : { convertedFrom }) };
+}
+
+export function buildBatchResult(
+  context: ToolContext,
+  pending: readonly PendingFileWrite[],
+  summaryLines: readonly string[],
+  rawOutput: Record<string, unknown>,
+): ToolResult {
+  const diffs: ToolContent[] = [];
+  for (const file of pending) {
+    const diff = makeDiffContent(
+      file.filePath,
+      file.existed ? file.original : null,
+      file.deleted ? "" : file.text,
+    );
+    diffs.push(...diff);
+    if (!file.deleted && file.convertedFrom !== undefined) {
+      diffs.push(makeConversionAcpNote(context.workspace.display(file.filePath), file.convertedFrom));
+    }
+  }
+  const output = truncateMiddle(summaryLines.join("\n"), MAX_MODEL_OUTPUT_CHARS);
+  return {
+    output,
+    isError: false,
+    rawOutput,
+    ...(diffs.length > 0 ? { acpContent: diffs } : {}),
+  };
+}
+
+export async function commitPendingWrites(
+  pending: readonly PendingFileWrite[],
+  signal?: AbortSignal,
+  checkPath?: (filePath: string) => void,
+): Promise<void> {
+  interface StagedWrite {
+    file: PendingFileWrite;
+    tempPath?: string;
+    backupPath?: string;
+  }
+  const staged: StagedWrite[] = [];
+  let committedCount = 0;
+  const removeIfPresent = async (filePath: string | undefined): Promise<void> => {
+    if (filePath === undefined) return;
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  };
+  try {
+    for (const file of pending) {
+      checkPath?.(file.filePath);
+      const entry: StagedWrite = { file };
+      staged.push(entry);
+      const directory = path.dirname(file.filePath);
+      const token = `${process.pid}.${NodeCrypto.randomUUID()}`;
+      if (!file.deleted) {
+        await fs.promises.mkdir(directory, { recursive: true });
+        entry.tempPath = path.join(
+          directory,
+          `.${path.basename(file.filePath)}.${token}.tmp`,
+        );
+        const existingMode = file.mode ?? (file.existed && process.platform !== "win32"
+          ? (await fs.promises.stat(file.filePath)).mode & 0o7777
+          : undefined);
+        await fs.promises.writeFile(entry.tempPath, file.bytes ?? file.text, {
+          encoding: "utf8",
+          ...(existingMode === undefined ? {} : { mode: existingMode }),
+        });
+        if (existingMode !== undefined) await fs.promises.chmod(entry.tempPath, existingMode);
+      }
+      if (file.existed) {
+        entry.backupPath = path.join(
+          directory,
+          `.${path.basename(file.filePath)}.${token}.bak`,
+        );
+        await fs.promises.copyFile(file.filePath, entry.backupPath);
+      }
+    }
+    for (const entry of staged) {
+      if (signal !== undefined) throwIfAborted(signal);
+      checkPath?.(entry.file.filePath);
+      if (entry.file.deleted) {
+        await verifyTargetUnchanged(entry.file.filePath, entry.file.originalBytes ?? entry.file.original);
+        try {
+          await fs.promises.unlink(entry.file.filePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      } else {
+        const expectedOriginal = entry.file.existed
+          ? (entry.file.originalBytes ?? entry.file.original)
+          : null;
+        await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
+          verifyBeforeFirstAttempt: true,
+          signal,
+          verifyUnchanged: () => {
+            checkPath?.(entry.file.filePath);
+            return verifyTargetUnchanged(entry.file.filePath, expectedOriginal);
+          },
+        });
+        entry.tempPath = undefined;
+      }
+      committedCount += 1;
+    }
+    for (const entry of staged) {
+      try {
+        await removeIfPresent(entry.backupPath);
+        await removeIfPresent(entry.tempPath);
+      } catch {
+        // Best-effort cleanup after a successful commit.
+      }
+    }
+    return;
+  } catch (error) {
+    const preservedBackups = new Set<string>();
+    const rollbackFailures: string[] = [];
+    for (let index = committedCount - 1; index >= 0; index--) {
+      const entry = staged[index]!;
+      if (entry.file.existed) {
+        const backupPath = entry.backupPath;
+        if (backupPath !== undefined) {
+          const expectedDuringRollback = entry.file.deleted ? null : (entry.file.bytes ?? entry.file.text);
+          const verifyRollbackTarget = () => {
+            checkPath?.(entry.file.filePath);
+            return verifyTargetUnchanged(entry.file.filePath, expectedDuringRollback);
+          };
+          try {
+            await renameWithWindowsRetry(backupPath, entry.file.filePath, {
+              verifyUnchanged: verifyRollbackTarget,
+              verifyBeforeFirstAttempt: true,
+            });
+            entry.backupPath = undefined;
+          } catch (rollbackError) {
+            const concurrentChange =
+              rollbackError instanceof Error &&
+              rollbackError.message.startsWith("Aborted edit for ");
+            if (concurrentChange) {
+              preservedBackups.add(backupPath);
+              rollbackFailures.push(
+                `${entry.file.filePath} (skipped rollback because file changed concurrently; backup preserved at ${backupPath})`,
+              );
+            } else {
+              try {
+                await verifyRollbackTarget();
+                await fs.promises.copyFile(backupPath, entry.file.filePath);
+              } catch {
+                // Preserve the backup file so the original contents are not lost if rollback fails.
+                preservedBackups.add(backupPath);
+                rollbackFailures.push(
+                  `${entry.file.filePath} (rollback failed; backup preserved at ${backupPath})`,
+                );
+              }
+            }
+          }
+        }
+      } else {
+        try {
+          await renameWithWindowsRetry(entry.file.filePath, entry.file.filePath, {
+            verifyUnchanged: async () => {
+              checkPath?.(entry.file.filePath);
+              let current: Buffer;
+              try {
+                current = await fs.promises.readFile(entry.file.filePath);
+              } catch (readErr) {
+                if ((readErr as NodeJS.ErrnoException).code === "ENOENT") return;
+                throw readErr;
+              }
+              if (!current.equals(entry.file.bytes ?? Buffer.from(entry.file.text, "utf8"))) {
+                throw new Error(
+                  `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
+                );
+              }
+            },
+            verifyBeforeFirstAttempt: true,
+            renameFn: async () => {
+              try {
+                await fs.promises.unlink(entry.file.filePath);
+              } catch (unlinkErr) {
+                if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkErr;
+              }
+            },
+          });
+        } catch (unlinkError) {
+          const concurrentChange =
+            unlinkError instanceof Error &&
+            unlinkError.message.startsWith("Aborted edit for ");
+          if (concurrentChange) {
+            rollbackFailures.push(
+              `${entry.file.filePath} (skipped removing newly created file because it changed concurrently)`,
+            );
+          } else if ((unlinkError as NodeJS.ErrnoException).code !== "ENOENT") {
+            rollbackFailures.push(`${entry.file.filePath} (could not remove newly created file during rollback)`);
+          }
+        }
+      }
+    }
+    for (const entry of staged) {
+      try {
+        await removeIfPresent(entry.tempPath);
+        if (entry.backupPath === undefined || !preservedBackups.has(entry.backupPath)) {
+          await removeIfPresent(entry.backupPath);
+        }
+      } catch {
+        // Best-effort cleanup; keep the original error below.
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      throw new PartialRollbackError(
+        `${errorMessage(error)} Partial rollback warning — could not restore: ${rollbackFailures.join("; ")}.`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}

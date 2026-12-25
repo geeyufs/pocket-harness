@@ -1,5 +1,5 @@
-import type { HarnessConfig } from "./config.js";
-import type { ShellJobManager } from "./tools.js";
+import type { HarnessConfig } from "./config/types.js";
+import type { ShellJobManager } from "./tools/shell/jobs.js";
 import type { Workspace } from "./workspace.js";
 
 export interface WireToolCall {

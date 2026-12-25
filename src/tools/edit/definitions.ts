@@ -1,0 +1,183 @@
+import type { ToolDefinition } from "../../types.js";
+
+export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "diff_turn",
+      description: "Show built-in file changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Use path and offset to page through one file.",
+      parameters: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string" },
+          path: { type: "string" },
+          offset: { type: "integer", minimum: 0, description: "Character offset into both snapshots, in UTF-16 code units. Requires path. Use the next_offset from the previous result." },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "restore_turn",
+      description: "After explicit user confirmation, revert changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Pass path to restore one file. Refuses stale or incomplete checkpoints and preserves the Git index.",
+      parameters: {
+        type: "object",
+        properties: { turn_id: { type: "string" }, path: { type: "string" } },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description:
+        "Create or overwrite a complete text file. Parent directories are created.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File path." },
+          content: { type: "string", description: "Complete UTF-8 file contents." },
+        },
+        required: ["path", "content"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_file",
+      description: "Permanently delete one regular file by literal path, or delete up to 100 regular files matching a workspace-relative glob after the user confirms the exact list, including in Full Access. Glob deletion honors gitignore.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Literal file path. Supply either path or pattern." },
+          pattern: { type: "string", description: "Glob relative to the working directory, such as scratch/**/*.tmp. Supply either path or pattern." },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  ...(["move_file", "copy_file"] as const).map((name): ToolDefinition => ({
+    type: "function",
+    function: {
+      name,
+      description: `${name === "move_file" ? "Move or rename" : "Copy"} a regular file to an exact destination path. Parent directories are created as needed.`,
+      parameters: {
+        type: "object",
+        properties: {
+          source: { type: "string", description: "Literal source file path." },
+          destination: { type: "string", description: "Literal destination file path, including the filename." },
+          overwrite: { type: "boolean", description: "Allow replacing an existing regular destination file. Defaults to false." },
+        },
+        required: ["source", "destination"],
+        additionalProperties: false,
+      },
+    },
+  })),
+  {
+    type: "function",
+    function: {
+      name: "edit_file",
+      description:
+        "Replace exact text in an existing file. old_string must match uniquely unless replace_all is true.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "File path." },
+          old_string: {
+            type: "string",
+            description: "Exact text to replace, including whitespace.",
+          },
+          new_string: {
+            type: "string",
+            description: "Replacement text. Use an empty string to delete.",
+          },
+          replace_all: {
+            type: "boolean",
+            description: "Replace every exact occurrence. Defaults to false.",
+          },
+        },
+        required: ["path", "old_string", "new_string"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "edit_batch",
+      description:
+        "Apply multiple exact text replacements across one or more files as one permission-gated operation. All edits are validated before anything is written.",
+      parameters: {
+        type: "object",
+        properties: {
+          edits: {
+            type: "array",
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "File path." },
+                old_string: {
+                  type: "string",
+                  description: "Exact text to replace, including whitespace.",
+                },
+                new_string: {
+                  type: "string",
+                  description: "Replacement text. Use an empty string to delete.",
+                },
+                replace_all: {
+                  type: "boolean",
+                  description: "Replace every exact occurrence. Defaults to false.",
+                },
+              },
+              required: ["path", "old_string", "new_string"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["edits"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "apply_patch",
+      description:
+        "Apply a unified diff patch to one or more files in one permission-gated operation. Provide either patch text or an edits array. All changes are validated before writing.",
+      parameters: {
+        type: "object",
+        properties: {
+          patch: {
+            type: "string",
+            description: "Unified diff text with ---/+++ file headers and @@ hunks.",
+          },
+          edits: {
+            type: "array",
+            minItems: 1,
+            maxItems: 100,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string" },
+                old_string: { type: "string" },
+                new_string: { type: "string" },
+                replace_all: { type: "boolean" },
+              },
+              required: ["path", "old_string", "new_string"],
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+];

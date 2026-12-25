@@ -1,0 +1,348 @@
+import type { HarnessConfig } from "../config.js";
+import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
+import { loadSkillsByPaths, type SkillInfo } from "../extensibility.js";
+import { addTokenUsage } from "../llm.js";
+import { writeSessionsLog } from "../debugLog.js";
+import { TOOL_DEFINITIONS } from "../tools.js";
+import type { AgentHost, McpToolBinding, TokenUsage, ToolDefinition, WireMessage } from "../types.js";
+import { repairWireMessages } from "./helpers.js";
+import { type AgentSession, isPrunedToolOutput, PLAN_TOOLS } from "./types.js";
+import type { AgentRuntime } from "./runtime.js";
+
+export class ContextUsageManager {
+  constructor(private readonly rt: AgentRuntime) {}
+
+  performanceLogger(cfg: HarnessConfig): ((message: string) => void) | undefined {
+    return cfg.sessionsLog ? (message) => writeSessionsLog(cfg.dataDir, message) : undefined;
+  }
+
+  configForSession(session: AgentSession): HarnessConfig {
+    return session.config ?? this.rt.config;
+  }
+
+  isLiveConfigSession(session: AgentSession): boolean {
+    return (
+      session.configGeneration === undefined ||
+      session.configGeneration === this.rt.configReloadGeneration
+    );
+  }
+
+  effectiveEfficientMode(session: AgentSession): boolean {
+    return session.efficientMode ?? (this.configForSession(session).efficientMode === true);
+  }
+
+  sessionConfig(session: AgentSession): HarnessConfig {
+    return {
+      ...this.configForSession(session),
+      model: session.model,
+      reasoningEffort: session.reasoningEffort === "default" ? undefined : session.reasoningEffort,
+      requestSupportsImages: session.supportsImages,
+      requestSupportedEfforts: session.supportedEfforts,
+      sessionId: session.id,
+    };
+  }
+
+  sessionBindings(session: AgentSession): McpToolBinding[] {
+    if (session.planMode) return [];
+    return [...session.mcpTools, ...(session.pluginTools ?? [])];
+  }
+
+  sessionToolsFromBindings(
+    session: AgentSession,
+    allBindings: readonly McpToolBinding[],
+  ): ToolDefinition[] {
+    const disabled = new Set(session.disabledTools ?? []);
+    const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
+    if (session.planMode) return builtins.filter((tool) => PLAN_TOOLS.has(tool.function.name));
+    const bindings = allBindings.filter(
+      (binding) =>
+        !disabled.has(binding.modelName) &&
+        !disabled.has(binding.mcpName),
+    );
+    return [...builtins, ...bindings.map((binding) => binding.definition)];
+  }
+
+  sessionTools(session: AgentSession): ToolDefinition[] {
+    return this.sessionToolsFromBindings(session, this.sessionBindings(session));
+  }
+
+  contextWindowSize(session: AgentSession): number {
+    return Math.max(1, Math.round(this.effectiveWindow(session)));
+  }
+
+  recordTokenUsage(
+    session: AgentSession,
+    usage: TokenUsage | undefined,
+    options?: { persist?: boolean; host?: AgentHost },
+  ): void {
+    const next = addTokenUsage(session.tokenUsage, usage);
+    if (next === undefined) return;
+    session.tokenUsage = next;
+    if (options?.persist === true && session.deleted !== true) {
+      if ((session.activePrompts ?? 0) === 0) {
+        session.pendingTokenUsagePersist = true;
+        void this.rt.core.persistSessionAsync(session, options.host).catch(() => {
+          // Best-effort persistence for background usage updates.
+        });
+      } else {
+        session.pendingTokenUsagePersist = true;
+      }
+    }
+  }
+
+  effectiveWindow(session: AgentSession): number {
+    return effectiveContextWindow(this.configForSession(session).contextWindow, session.contextWindow);
+  }
+
+  async emitUsage(
+    host: AgentHost,
+    session: AgentSession,
+    usedTokens: number,
+    cacheUsage?: AgentSession["lastCacheUsage"],
+  ): Promise<void> {
+    const used = Math.max(0, Math.round(usedTokens));
+    const size = Math.max(1, Math.round(this.effectiveWindow(session)));
+    session.contextUsedTokens = used;
+    if (cacheUsage !== undefined) {
+      session.lastCacheUsage = cacheUsage;
+    }
+    await host.emit({
+      type: "usage_update",
+      used,
+      size,
+      ...(cacheUsage === undefined ? {} : cacheUsage),
+    });
+  }
+
+  compactionSettings(session: AgentSession): {
+    windowSize: number;
+    reserve: number;
+    threshold: number;
+    keepRecentTokens: number;
+    summaryMaxTokens: number;
+  } {
+    const sessionCfg = this.configForSession(session);
+    const windowSize = this.effectiveWindow(session);
+    const reserve = resolveCompactionReserve(
+      windowSize,
+      sessionCfg.compactBuffer,
+      sessionCfg.maxTokens,
+    );
+    const keepRecentTokens = resolveKeepRecentTokens(
+      windowSize,
+      sessionCfg.keepRecentTokens,
+    );
+    const summaryMaxTokens = resolveSummaryMaxTokens(
+      windowSize,
+      keepRecentTokens,
+      sessionCfg.summaryMaxTokens,
+    );
+    return {
+      windowSize,
+      reserve,
+      threshold: compactionThreshold(windowSize, reserve),
+      keepRecentTokens,
+      summaryMaxTokens,
+    };
+  }
+
+  clearProviderMeasurement(session: AgentSession): void {
+    session.providerPromptTokens = undefined;
+    session.providerPromptMessageCount = undefined;
+    session.providerResponseState = undefined;
+  }
+
+  repairSessionHistory(session: AgentSession): void {
+    const repaired = repairWireMessages(session.messages);
+    if (!repaired.repaired) return;
+    session.messages = repaired.messages;
+    this.clearProviderMeasurement(session);
+    this.rt.compaction.resetPrecompute(session, true);
+  }
+
+  summaryContext(session: AgentSession): ConversationSummaryContext {
+    const hasActiveTurnSummary = session.messages.some((message) => message.activeTurnSummary === true);
+    let skills: CompactionSkillSummary[] | undefined;
+    if (session.loadedSkills !== undefined) {
+      if (
+        session.loadedSkills.length === 0 ||
+        (!session.historySummary?.trim() && !hasActiveTurnSummary)
+      ) {
+        skills = [];
+      } else {
+        const byPath =
+          session.workspace === undefined
+            ? new Map<string, SkillInfo>()
+            : loadSkillsByPaths(
+                session.workspace.roots,
+                session.loadedSkills.map((ref) => ref.path),
+                this.rt.skillFileCache,
+              );
+        const recentSkillOutputs = this.skillsPresentInMessages(session.messages);
+        skills = session.loadedSkills.map((ref) => {
+          const loaded = byPath.get(ref.path);
+          if (loaded === undefined) return { id: ref.id, path: ref.path };
+          const expectedOutput = `Skill ${loaded.id} (${loaded.path}):\n\n${loaded.body.trim()}`;
+          const inRecentMessages = recentSkillOutputs.has(expectedOutput);
+          return {
+            id: loaded.id,
+            ...(loaded.description.trim().length > 0 ? { description: loaded.description } : {}),
+            path: loaded.path,
+            body: loaded.body,
+            ...(inRecentMessages ? { inRecentMessages: true } : {}),
+          };
+        });
+      }
+    }
+    const subagents = this.rt.subagentState.listSubagentSnapshots(session);
+    const jobs = session.shellJobs?.list().map((job) => ({
+      id: job.id,
+      command: job.command,
+      status: job.status,
+      exitCode: job.exitCode,
+      ...(job.finishedAt === undefined ? {} : { finishedAt: job.finishedAt }),
+      ...(job.unread ? { unread: true, stdoutBytes: job.stdoutBytes, stderrBytes: job.stderrBytes } : {}),
+    }));
+    const sessionCfg = this.configForSession(session);
+    return {
+      compaction: session.lastCompaction,
+      hasActiveTurnSummary,
+      todos: session.todos,
+      jobs,
+      contextWindow: this.effectiveWindow(session),
+      ...(sessionCfg.summarySkillsTotalTokens === undefined
+        ? {}
+        : { summarySkillsTotalTokens: sessionCfg.summarySkillsTotalTokens }),
+      ...(sessionCfg.summarySkillMaxTokens === undefined
+        ? {}
+        : { summarySkillMaxTokens: sessionCfg.summarySkillMaxTokens }),
+      ...(subagents.length === 0 ? {} : { subagents }),
+      ...(skills === undefined ? {} : { skills }),
+      ...(session.instructionPaths === undefined || session.instructionPaths.length === 0
+        ? {}
+        : { instructionPaths: session.instructionPaths }),
+    };
+  }
+
+  skillsPresentInMessages(messages: readonly WireMessage[]): Set<string> {
+    const skillCallIds = new Set<string>();
+    for (const message of messages) {
+      if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+      for (const toolCall of message.tool_calls) {
+        if (toolCall.function.name === "skill") skillCallIds.add(toolCall.id);
+      }
+    }
+    const outputs = new Set<string>();
+    if (skillCallIds.size === 0) return outputs;
+    for (const message of messages) {
+      if (
+        message.role !== "tool" ||
+        message.tool_call_id === undefined ||
+        !skillCallIds.has(message.tool_call_id)
+      ) {
+        continue;
+      }
+      const content = wireContentText(message.content);
+      const length = message.skillOutputLength;
+      if (length !== undefined && (!Number.isSafeInteger(length) || length < 0 || length > content.length)) continue;
+      const text = (length === undefined ? content : content.slice(0, length)).trim();
+      if (isPrunedToolOutput(text)) continue;
+      if (text.startsWith("Skill ")) {
+        outputs.add(text);
+      }
+    }
+    return outputs;
+  }
+
+  recordLoadedSkill(session: AgentSession, skillId: string, skillPath: string): void {
+    const id = skillId.trim();
+    const resolvedPath = skillPath.trim();
+    if (id.length === 0 || resolvedPath.length === 0) return;
+    const current = session.loadedSkills ?? (session.loadedSkills = []);
+    const existingIndex = current.findIndex((entry) => entry.path === resolvedPath);
+    if (existingIndex >= 0) current.splice(existingIndex, 1);
+    current.push({ id, path: resolvedPath });
+  }
+
+  recordCompaction(
+    session: AgentSession,
+    trigger: CompactionTrigger,
+    compactedMessageCount: number,
+    keptMessages: readonly WireMessage[],
+  ): void {
+    const prunedToolOutputs = keptMessages.some(
+      (message) =>
+        message.role === "tool" &&
+        typeof message.content === "string" &&
+        isPrunedToolOutput(message.content),
+    );
+    session.lastCompaction = {
+      trigger,
+      compactedAt: new Date().toISOString(),
+      compactedMessageCount,
+      keptMessageCount: keptMessages.length,
+      keptTurnCount: countUserTurns(keptMessages),
+      compactionCount: (session.lastCompaction?.compactionCount ?? 0) + 1,
+      ...(prunedToolOutputs ? { prunedToolOutputs: true } : {}),
+    };
+  }
+
+  localContextTokens(
+    session: AgentSession,
+    tools: readonly ToolDefinition[],
+    summaryCtx?: ConversationSummaryContext,
+  ): number {
+    return estimateRequestTokens(
+      session.systemPrompt,
+      session.historySummary,
+      session.messages,
+      tools,
+      summaryCtx ?? this.summaryContext(session),
+    );
+  }
+
+  currentContextTokens(
+    session: AgentSession,
+    tools: readonly ToolDefinition[],
+  ): number {
+    if (
+      session.providerPromptTokens === undefined ||
+      session.providerPromptMessageCount === undefined ||
+      session.providerPromptMessageCount > session.messages.length
+    ) {
+      return this.estimatedContextTokens(session, tools);
+    }
+    const tokenScale = session.tokenEstimateRatio ?? 1;
+    let extra = 0;
+    for (let index = session.providerPromptMessageCount; index < session.messages.length; index++) {
+      extra += estimateMessageTokens(session.messages[index]!, tokenScale);
+    }
+    return session.providerPromptTokens + extra;
+  }
+
+  estimatedContextTokens(session: AgentSession, tools: readonly ToolDefinition[]): number {
+    return this.localContextTokens(session, tools) * Math.max(1, session.tokenEstimateRatio ?? 1);
+  }
+
+  archivedMessageLimit(session?: AgentSession): number {
+    const cfg = session === undefined ? this.rt.config : this.configForSession(session);
+    return Math.max(
+      1,
+      Math.floor(cfg.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT),
+    );
+  }
+
+  appendArchivedMessages(session: AgentSession, messages: readonly WireMessage[]): void {
+    const limit = this.archivedMessageLimit(session);
+  trimArchivedMessages(session.archivedMessages, limit);
+    const archived = archiveMessagesForStorage(session.archivedMessages, messages);
+    for (const message of archived) {
+      session.archivedMessages.push(message);
+    }
+  trimArchivedMessages(session.archivedMessages, limit);
+  }
+
+  archiveMessages(session: AgentSession, messages: readonly WireMessage[]): void {
+    this.appendArchivedMessages(session, messages);
+  }
+}

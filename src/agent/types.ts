@@ -1,0 +1,321 @@
+import type { HarnessConfig, ReasoningEffort } from "../config.js";
+import type { CompactionMetadata, LoadedSkillRef } from "../context.js";
+import type { HookDefinition, PluginTool, SkillInfo } from "../extensibility.js";
+import { LlmError, isContextOverflowError, isOutputLimitError, type LlmToolCall } from "../llm.js";
+import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
+import type { ShellJobManager } from "../tools.js";
+import { TurnFileRecorder } from "../turnFiles.js";
+import type { ClientSystemPrompt, McpToolBinding, PlanItem, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
+import { Workspace } from "../workspace.js";
+
+export class HarnessError extends Error {
+  override readonly name = "HarnessError";
+}
+
+export class CancelledWithOutputError extends Error {
+  override readonly name = "CancelledWithOutputError";
+  constructor(readonly output: string) {
+  super("Cancelled");
+  }
+}
+
+export class MediaCompactionError extends Error {
+  override readonly name = "MediaCompactionError";
+  constructor(error: unknown) {
+  super(errorMessage(error), { cause: error });
+  }
+}
+
+export const MAX_COMPACTION_OUTPUT_RETRIES = 2;
+
+export const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
+
+export const MAX_ACTIVE_COMPACTION_INPUT_TOKENS = 32_768;
+
+export const MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS = 8_192;
+
+export const ACTIVE_TURN_COMPACTION_INSTRUCTIONS = [
+  "Summarize completed work inside the current turn. The original user request and the most recent work remain in the conversation.",
+  "Carry forward relevant facts from the previous summary. Preserve verified values, units, decision precedence, corrections, failures, and source paths or commands needed to resume.",
+  "Preserve relevant facts from transient tool output that cannot be recovered by rereading a file. Distinguish current decisions from superseded or unverified ones.",
+].join(" ");
+
+export const LIVE_OUTPUT_CHARS = 8_000;
+
+/** Far above what a command normally prints between two updates; bounds one that floods its output. */
+export const LIVE_OUTPUT_DELTA_CHARS = 64_000;
+
+export const LIVE_OUTPUT_INTERVAL_MS = 100;
+
+export const STREAM_CHECKPOINT_INTERVAL_MS = 750;
+
+export const MIN_COMPACTION_OUTPUT_TOKENS = 64;
+
+export function sliceTailChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+  return text.slice(start);
+}
+
+export interface PrecomputedCompaction {
+  messages: WireMessage[];
+  historySummary: string | undefined;
+  summary: string;
+}
+
+export interface PrecomputeInFlight {
+  messages: WireMessage[];
+  historySummary: string | undefined;
+  controller: AbortController;
+  promise: Promise<string | undefined>;
+  waiters: number;
+}
+
+export interface AutomaticCompactionAttempt {
+  messages: readonly WireMessage[];
+  historySummary: string | undefined;
+  model: string;
+  effort: ReasoningEffort | "default";
+  config: HarnessConfig;
+  failures: number;
+  mediaFailure?: MediaCompactionError;
+}
+
+export interface SessionCheckpoint {
+  messages: WireMessage[];
+  archivedMessages: WireMessage[];
+  transcript: TranscriptEntry[];
+  historySummary?: string;
+  lastCompaction?: CompactionMetadata;
+  contextUsedTokens?: number;
+  providerPromptTokens?: number;
+  providerPromptMessageCount?: number;
+  tokenEstimateRatio?: number;
+  title?: string;
+  todos?: PlanItem[];
+  loadedSkills?: LoadedSkillRef[];
+  discoveredSkills?: SkillInfo[];
+}
+
+export interface HookOutcome {
+  denied: boolean;
+  reason?: string;
+  output: string;
+}
+
+export type ToolAttachment = WireImage | Extract<WireContentPart, { type: "file" }>;
+
+export function attachmentPart(item: ToolAttachment): WireContentPart {
+  return "type" in item && item.type === "file" ? item : { type: "image", data: item.data, mimeType: item.mimeType };
+}
+
+export const PLAN_TOOLS = new Set([
+  "read_file", "list_dir", "search_files", "glob", "inspect_git", "diff_turn", "web_search", "web_fetch", "ask_user",
+  "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "skill",
+]);
+
+export interface ToolCallMetadata {
+  success?: boolean;
+  instructionTargets?: string[];
+  loadedInstructionPaths?: string[];
+  skillOutputLength?: number;
+  beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] };
+  turnFiles?: TurnFileRecorder;
+}
+
+export interface ToolCallOutcome {
+  output: string;
+  images: ToolAttachment[];
+  cancelled: boolean;
+  instructionTargets?: string[];
+  loadedInstructionPaths?: string[];
+  skillOutputLength?: number;
+}
+
+export function toolOutcomeMessage(call: LlmToolCall, outcome: ToolCallOutcome): WireMessage {
+  return {
+    role: "tool",
+    tool_call_id: call.id,
+    content: outcome.output,
+    ...(outcome.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: outcome.loadedInstructionPaths }),
+    ...(outcome.skillOutputLength === undefined ? {} : { skillOutputLength: outcome.skillOutputLength }),
+  };
+}
+
+export function isPrunedToolOutput(content: string): boolean {
+  return (
+    content.startsWith("[Earlier tool output omitted") ||
+    content.startsWith("[Tool output omitted")
+  );
+}
+
+export function isCompactionSizeFailure(error: unknown): boolean {
+  return (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+    error.code === "compaction_transcript_unavailable")) ||
+  isContextOverflowError(error) || isOutputLimitError(error);
+}
+
+export interface AgentSession {
+  id: string;
+  cwd: string;
+  additionalDirectories: string[];
+  workspace: Workspace;
+  systemPrompt: string;
+  instructionPaths?: string[];
+  createdAt: string;
+  updatedAt: string;
+  title?: string;
+  archived?: boolean;
+  clientSystemPrompt?: ClientSystemPrompt;
+  model: string;
+  reasoningEffort: ReasoningEffort | "default";
+  fullAccess?: boolean;
+  planMode?: boolean;
+  waitForTurnWork?: boolean;
+  efficientMode?: boolean;
+  efficientModeInjected?: boolean;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  supportsImages?: boolean;
+  supportedEfforts?: readonly ReasoningEffort[];
+  compactionOutputCap?: { model: string; tokens: number };
+  historySummary?: string;
+  lastCompaction?: CompactionMetadata;
+  contextUsedTokens?: number;
+  providerPromptTokens?: number;
+  providerPromptMessageCount?: number;
+  tokenEstimateRatio?: number;
+  precomputedCompaction?: PrecomputedCompaction;
+  precomputeInFlight?: PrecomputeInFlight;
+  automaticCompactionAttempts?: Map<number, AutomaticCompactionAttempt>;
+  messages: WireMessage[];
+  archivedMessages: WireMessage[];
+  transcript: TranscriptEntry[];
+  mcpTools: McpToolBinding[];
+  shellJobs: ShellJobManager;
+  todos?: PlanItem[];
+  loadedSkills?: LoadedSkillRef[];
+  discoveredSkills?: SkillInfo[];
+  parentSessionId?: string;
+  subagentParentSessionId?: string;
+  subagentState?: PersistedSubagentState;
+  childSessionIds?: string[];
+  cursors?: StoredCursor[];
+  activeSubagents?: Set<AgentSession>;
+  subagents?: Map<string, ManagedSubagent>;
+  loadingSubagents?: Map<string, Promise<ManagedSubagent | undefined>>;
+  imageReserveChain?: Promise<void>;
+  storedSubagentsLoaded?: boolean;
+  storedSubagentSummaries?: Map<string, SessionSummary>;
+  undoneSubagentIds?: Set<string>;
+  backgroundWorkCancelled?: boolean;
+  disabledTools?: string[];
+  undoStack?: SessionCheckpoint[];
+  redoStack?: SessionCheckpoint[];
+  hooks?: HookDefinition[];
+  loadedPluginTools?: PluginTool[];
+  pluginTools?: McpToolBinding[];
+  extensionsLoaded?: boolean;
+  sessionStartRan?: boolean;
+  providerResponseState?: {
+    responseId: string;
+    nextInputIndex: number;
+    lastSentLiveState?: string;
+  };
+  trailingSystemDisabled?: boolean;
+  promptCacheKeyDisabled?: boolean;
+  reasoningIncludeDisabled?: boolean;
+  responsesChainingDisabled?: boolean;
+  fullAccessToggledMidSession?: boolean;
+  lastCacheUsage?: CacheUsage;
+  tokenUsage?: TokenUsage;
+  activePrompts?: number;
+  pendingTokenUsagePersist?: boolean;
+  isBackgroundSubagent?: boolean;
+  config?: HarnessConfig;
+  configGeneration?: number;
+  deleted?: boolean;
+}
+
+export const SUBAGENT_TOOL_NAMES = [
+  "subagent",
+  "subagent_status",
+  "subagent_wait",
+  "subagent_send",
+  "subagent_cancel",
+  "subagent_list",
+] as const;
+
+export const SUBAGENT_TOOL_NAME_SET = new Set<string>(SUBAGENT_TOOL_NAMES);
+
+export type SubagentRunStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface ManagedSubagent {
+  id: string;
+  title: string;
+  session: AgentSession;
+  status: SubagentRunStatus;
+  startedAt: string;
+  finishedAt?: string;
+  stopReason?: StopReason | "error";
+  result?: string;
+  error?: string;
+  turnCount: number;
+  background: boolean;
+  cancelRequested: boolean;
+  unread: boolean;
+  stepCount: number;
+  runTranscriptStart: number;
+  activeTool?: string;
+  lastTool?: string;
+  reloadedFromRunning?: boolean;
+  runId: number;
+  controller?: AbortController;
+  runPromise?: Promise<void>;
+  waiters: Set<() => void>;
+}
+
+export const PARALLEL_READ_BUILTIN_TOOLS = new Set([
+  "diff_turn",
+  "read_file",
+  "list_dir",
+  "glob",
+  "search_files",
+  "inspect_git",
+  "web_fetch",
+  "web_search",
+  "job_list",
+  "job_output",
+  "shell_output",
+  "subagent_list",
+  "subagent_status",
+  "skill",
+]);
+
+export const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
+  "write_file",
+  "edit_file",
+  "edit_batch",
+  "apply_patch",
+]);
+
+export const FILE_OPERATION_TOOLS = new Set(["delete_file", "move_file", "copy_file"]);
+
+export const MAX_PARALLEL_TOOL_CALLS = 8;
+
+export const READ_TOOL_CHECKPOINT_WINDOW_MS = 20;
+
+export const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
+
+// Checkpoints kept per conversation for rewind, fork, and undo; older cursor files are deleted.
+export const MAX_CHECKPOINTS = 50;
+
+export const TOOL_IMAGE_QUOTA_OMISSION = "[Some tool images were omitted because the session attachment limit was reached.]";
+
+export type ToolBatchKind = "read" | "edit" | "subagent" | "sequential";
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

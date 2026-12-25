@@ -1,0 +1,657 @@
+import { throwIfAborted } from "../abort.js";
+import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
+import { formatPostCompactionLiveState, withConversationSummary } from "../context.js";
+import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, sentRequestModel, streamChatCompletion, toolCallsToWire, type LlmResult } from "../llm.js";
+import { writeTokenLog } from "../debugLog.js";
+import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
+import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import { type AgentSession, STREAM_CHECKPOINT_INTERVAL_MS } from "./types.js";
+import { preparePromptTurn } from "./promptSetup.js";
+import type { AgentRuntime } from "./runtime.js";
+
+export class PromptRunner {
+  constructor(private readonly rt: AgentRuntime) {}
+
+  async prompt(
+    session: AgentSession,
+    prompt: PromptContent,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<StopReason> {
+    session.activePrompts = (session.activePrompts ?? 0) + 1;
+    const logCfg = this.rt.context.configForSession(session);
+    const started = logCfg.sessionsLog ? performance.now() : 0;
+    let outcome: string = "failed";
+    if (logCfg.sessionsLog) host.debug?.(`Performance: prompt started session=${session.id}`);
+    try {
+      const result = await this.runPrompt(session, prompt, host, signal);
+      outcome = result;
+      return result;
+    } finally {
+      session.activePrompts = Math.max(0, (session.activePrompts ?? 1) - 1);
+      if (
+        session.activePrompts === 0 &&
+        session.pendingTokenUsagePersist === true &&
+        session.deleted !== true
+      ) {
+        try {
+          await this.rt.core.persistSessionAsync(session, host);
+        } catch {
+          // Best-effort flush of deferred background usage.
+        }
+      }
+      if (logCfg.sessionsLog) {
+        host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
+      }
+    }
+  }
+
+  async runPrompt(
+    session: AgentSession,
+    prompt: PromptContent,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<StopReason> {
+    const prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
+    if (prepared.kind === "stop") return prepared.stopReason;
+    const { sessionCfg, turnFiles } = prepared;
+
+    const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
+    const turnSubagents = new Set<string>();
+    this.rt.turnSubagentsBySignal.set(signal, turnSubagents);
+    const cancelledSubagents: string[] = [];
+    const cancellationSaves: Promise<void>[] = [];
+    let cancellationNotice: Promise<void> | undefined;
+    let stopNotice: string | undefined;
+    const emitStopNotice = async () => {
+      const runningJobs = (session.shellJobs?.list() ?? []).filter((job) => job.status === "running");
+      const parts: string[] = [];
+      if (cancelledSubagents.length > 0) {
+        parts.push(`Cancelled subagents started by this turn: ${cancelledSubagents.join(", ")}.`);
+      }
+      if (runningJobs.length > 0) {
+        const jobList = runningJobs.map((job) => {
+          const command = job.command.length > 80 ? `${job.command.slice(0, 77)}...` : job.command;
+          const status = job.terminationUnconfirmed ? ", exit unconfirmed" : "";
+          return `${job.id} (${command}${status})`;
+        }).join(", ");
+        parts.push(`Background shell jobs still running: ${jobList}.`);
+      }
+      if (parts.length > 0) {
+        stopNotice = parts.join("\n");
+        try {
+          await host.emit({ type: "message_delta", messageId: newId("msg"), text: stopNotice });
+        } catch {
+          // The client may already have disconnected.
+        }
+      }
+    };
+    const stopTurnWork = () => {
+      if (session.deleted === true || session.backgroundWorkCancelled === true) return;
+      for (const subagentId of turnSubagents) {
+        const entry = session.subagents?.get(subagentId);
+        if (entry?.status !== "running") continue;
+        entry.cancelRequested = true;
+        entry.status = "cancelled";
+        entry.stopReason = "cancelled";
+        entry.finishedAt = new Date().toISOString();
+        entry.controller?.abort();
+        entry.controller = undefined;
+        session.activeSubagents?.delete(entry.session);
+        this.rt.compaction.cancelBackgroundWork(entry.session);
+        cancelledSubagents.push(`${entry.session.id} (${entry.title})`);
+        this.rt.subagentState.resolveSubagentWaiters(entry);
+        cancellationSaves.push(this.rt.subagentState.persistSubagentState(session, entry));
+      }
+      cancellationNotice ??= emitStopNotice();
+    };
+    signal.addEventListener("abort", stopTurnWork);
+    if (signal.aborted) stopTurnWork();
+    let stopReason: StopReason = "end_turn";
+    let stepNumber = 0;
+
+    try {
+      while (true) {
+        if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+          const notice = `Stopped after reaching the configured max steps (${sessionCfg.maxSteps}). Send another message to continue.`;
+          const noticeId = newId("msg");
+          await host.emit({ type: "message_delta", messageId: noticeId, text: notice });
+          session.transcript.push({ id: noticeId, role: "assistant", text: notice });
+          session.messages.push({ role: "assistant", content: notice });
+          stopReason = "max_turn_requests";
+          break;
+        }
+
+        throwIfAborted(signal);
+        const requestConfig = this.rt.context.sessionConfig(session);
+        const stepBindings = this.rt.context.sessionBindings(session);
+        const tools = this.rt.context.sessionToolsFromBindings(session, stepBindings);
+        const stepId = newId("msg");
+        const thoughtId = newId("thought");
+        let result: LlmResult | undefined;
+        let overflowRecoveries = 0;
+        let localRequestTokens = 0;
+        let chainFallbackUsed = false;
+        let chainFallbackWasGeneric = false;
+        let reasoningIncludeFallbackUsed = false;
+        let reasoningIncludeFallbackWasGeneric = false;
+        let suppressReasoningInclude = false;
+        let includeRetriedAfterOtherFallback = false;
+        let promptCacheKeyFallbackUsed = false;
+        let promptCacheKeyFallbackWasGeneric = false;
+        let trailingSystemFallbackUsed = false;
+        let committedLiveState: string | undefined;
+        let partialReply: { messageIndex: number; transcriptIndex: number } | undefined;
+        while (result === undefined) {
+          this.rt.context.repairSessionHistory(session);
+          const preparationStarted = performance.now();
+          await this.rt.autoCompaction.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
+          if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
+          throwIfAborted(signal);
+          const summaryCtx = this.rt.context.summaryContext(session);
+          localRequestTokens = this.rt.context.localContextTokens(session, tools, summaryCtx);
+          const useResponsesChain =
+            shouldUseResponsesChaining(requestConfig) &&
+            session.responsesChainingDisabled !== true &&
+            session.providerResponseState !== undefined;
+          const messagesForRequest = useResponsesChain
+            ? session.messages.slice(session.providerResponseState!.nextInputIndex)
+            : session.messages;
+          const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
+          const sendAutoReasoningInclude =
+            (requestConfig.apiStyle ?? "chat") === "responses" &&
+            !hasExplicitInclude &&
+            !suppressReasoningInclude &&
+            session.reasoningIncludeDisabled !== true &&
+            requestConfig.replayReasoningItems !== false;
+          const hasExplicitPromptCacheKey = Object.hasOwn(requestConfig.extraBody ?? {}, "prompt_cache_key");
+          const sendAutoPromptCacheKey =
+            !hasExplicitPromptCacheKey &&
+            !promptCacheKeyFallbackUsed &&
+            session.promptCacheKeyDisabled !== true &&
+            typeof requestConfig.sessionId === "string" &&
+            requestConfig.sessionId.trim().length > 0;
+          const baseCallConfig: HarnessConfig = useResponsesChain
+            ? {
+                ...requestConfig,
+                previousResponseId: session.providerResponseState!.responseId,
+              }
+            : session.responsesChainingDisabled === true || chainFallbackUsed
+              ? {
+                  ...requestConfig,
+                  responsesPreviousResponseId: false,
+                }
+              : requestConfig;
+          const includeCallConfig: HarnessConfig =
+            sendAutoReasoningInclude
+              ? { ...baseCallConfig, includeEncryptedReasoning: true }
+              : baseCallConfig;
+          const modelCallConfig: HarnessConfig =
+            sendAutoPromptCacheKey || hasExplicitPromptCacheKey
+              ? includeCallConfig
+              : { ...includeCallConfig, sendPromptCacheKey: false };
+          const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
+          const unreadNotices = [
+            this.rt.subagentState.formatUnreadSubagentNotice(session, summaryCtx.subagents),
+            this.rt.subagentState.formatUnreadJobNotice(summaryCtx.jobs),
+          ].filter((entry): entry is string => entry !== undefined);
+          const baseLiveState =
+            compactionLiveState ?? (unreadNotices.length > 0 ? unreadNotices.join("\n\n") : undefined);
+          const accessModeLiveState = this.rt.subagentState.formatAccessModeLiveState(session);
+          const liveState =
+            baseLiveState !== undefined && accessModeLiveState !== undefined
+              ? `${baseLiveState}\n\n${accessModeLiveState}`
+              : baseLiveState ?? accessModeLiveState;
+          const previousLiveState = useResponsesChain
+            ? session.providerResponseState?.lastSentLiveState
+            : undefined;
+          const needLiveState =
+            liveState !== undefined && (!useResponsesChain || liveState !== previousLiveState);
+          const sendTrailingLiveState =
+            needLiveState && session.trailingSystemDisabled !== true;
+          const attachLiveStateToTail =
+            needLiveState && session.trailingSystemDisabled === true;
+          const openingSystem = withConversationSummary(
+            session.systemPrompt,
+            session.historySummary,
+            summaryCtx.compaction,
+          );
+          const requestMessages = attachLiveStateToTail
+            ? attachTrailingLiveStateFallback(messagesForRequest, liveState)
+            : messagesForRequest;
+          const modelMessages: WireMessage[] = [
+            { role: "system", content: openingSystem },
+            ...requestMessages,
+            ...(sendTrailingLiveState ? [{ role: "system" as const, content: liveState }] : []),
+          ];
+          let emittedOutput = false;
+          let streamedText = "";
+          let checkpointTimer: NodeJS.Timeout | undefined;
+          let checkpointSave: Promise<void> | undefined;
+          let checkpointDirty = false;
+          const scheduleCheckpoint = () => {
+            checkpointDirty = true;
+            if (checkpointTimer !== undefined || checkpointSave !== undefined) return;
+            checkpointTimer = setTimeout(() => {
+              checkpointTimer = undefined;
+              checkpointDirty = false;
+              checkpointSave = this.rt.core.persistSessionAsync(session, host).catch(() => {
+                // The turn's final save still reports any persistent storage error.
+              }).finally(() => {
+                checkpointSave = undefined;
+                if (checkpointDirty) scheduleCheckpoint();
+              });
+            }, STREAM_CHECKPOINT_INTERVAL_MS);
+            checkpointTimer.unref();
+          };
+          const modelStarted = performance.now();
+          let firstDeltaMs: number | undefined;
+          if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
+          try {
+            result = await streamChatCompletion(
+              modelCallConfig,
+              modelMessages,
+              tools,
+              signal,
+              async (delta) => {
+                if (delta.text.length > 0 && firstDeltaMs === undefined) firstDeltaMs = Math.round(performance.now() - modelStarted);
+                if (delta.text.length > 0) emittedOutput = true;
+                if (delta.type === "text") {
+                  await host.emit({ type: "message_delta", messageId: stepId, text: delta.text });
+                  if (delta.text.length > 0) {
+                    streamedText += delta.text;
+                    const firstText = partialReply === undefined;
+                    const reply = partialReply ??= {
+                      messageIndex: session.messages.length,
+                      transcriptIndex: session.transcript.length,
+                    };
+                    if (firstText) session.providerResponseState = undefined;
+                    session.messages[reply.messageIndex] = { role: "assistant", content: streamedText };
+                    session.transcript[reply.transcriptIndex] = { id: stepId, role: "assistant", text: streamedText };
+                    if (firstText) await this.rt.core.persistSessionAsync(session, host);
+                    else scheduleCheckpoint();
+                  }
+                } else {
+                  await host.emit({ type: "thought_delta", messageId: thoughtId, text: delta.text });
+                  if (delta.text.length > 0) scheduleCheckpoint();
+                }
+              },
+            );
+            committedLiveState =
+              sendTrailingLiveState || attachLiveStateToTail ? liveState : previousLiveState;
+            if (chainFallbackWasGeneric) {
+              session.responsesChainingDisabled = true;
+              session.providerResponseState = undefined;
+            }
+            if (reasoningIncludeFallbackWasGeneric) {
+              session.reasoningIncludeDisabled = true;
+            }
+            if (promptCacheKeyFallbackWasGeneric) {
+              session.promptCacheKeyDisabled = true;
+            }
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
+          } catch (error) {
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
+            if (signal.aborted) throw error;
+            if (!useResponsesChain) chainFallbackWasGeneric = false;
+            if (!sendAutoReasoningInclude) {
+              reasoningIncludeFallbackWasGeneric = false;
+              suppressReasoningInclude = false;
+            }
+            if (!sendAutoPromptCacheKey) promptCacheKeyFallbackWasGeneric = false;
+            if (
+              useResponsesChain &&
+              !chainFallbackUsed &&
+              !emittedOutput &&
+              isExplicitPreviousResponseIdError(error)
+            ) {
+              chainFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
+              host.debug?.(
+                `Responses previous_response_id was rejected; retrying with full history: ${errorMessage(error)}`,
+              );
+              session.providerResponseState = undefined;
+              session.responsesChainingDisabled = true;
+              await this.rt.core.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              !reasoningIncludeFallbackUsed &&
+              !emittedOutput &&
+              isExplicitReasoningIncludeRejectionError(error)
+            ) {
+              reasoningIncludeFallbackUsed = true;
+              reasoningIncludeFallbackWasGeneric = false;
+              session.reasoningIncludeDisabled = true;
+              host.debug?.(
+                `Provider rejected reasoning.encrypted_content include; retrying without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendAutoPromptCacheKey &&
+              !promptCacheKeyFallbackUsed &&
+              !emittedOutput &&
+              isExplicitPromptCacheKeyRejectionError(error)
+            ) {
+              promptCacheKeyFallbackUsed = true;
+              promptCacheKeyFallbackWasGeneric = false;
+              includeRetriedAfterOtherFallback = false;
+              session.promptCacheKeyDisabled = true;
+              host.debug?.(
+                `Provider rejected prompt_cache_key; retrying without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendTrailingLiveState &&
+              !trailingSystemFallbackUsed &&
+              !emittedOutput &&
+              isExplicitTrailingSystemRejectionError(error)
+            ) {
+              trailingSystemFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
+              session.trailingSystemDisabled = true;
+              host.debug?.(
+                `Provider rejected trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              useResponsesChain &&
+              !chainFallbackUsed &&
+              !emittedOutput &&
+              isPreviousResponseIdError(error)
+            ) {
+              chainFallbackUsed = true;
+              chainFallbackWasGeneric = true;
+              host.debug?.(
+                `Responses request was rejected generically; retrying with full history: ${errorMessage(error)}`,
+              );
+              session.providerResponseState = undefined;
+              await this.rt.core.persistSessionAsync(session, host);
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              !reasoningIncludeFallbackUsed &&
+              !emittedOutput &&
+              isReasoningIncludeRejectionError(error)
+            ) {
+              reasoningIncludeFallbackUsed = true;
+              reasoningIncludeFallbackWasGeneric = true;
+              suppressReasoningInclude = true;
+              host.debug?.(
+                `Provider rejected request generically while sending reasoning.encrypted_content include; retrying once without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendAutoPromptCacheKey &&
+              !promptCacheKeyFallbackUsed &&
+              !emittedOutput &&
+              isPromptCacheKeyRejectionError(error)
+            ) {
+              promptCacheKeyFallbackUsed = true;
+              promptCacheKeyFallbackWasGeneric = true;
+              includeRetriedAfterOtherFallback = false;
+              host.debug?.(
+                `Provider rejected request generically while sending prompt_cache_key; retrying once without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendAutoReasoningInclude &&
+              reasoningIncludeFallbackUsed &&
+              (promptCacheKeyFallbackUsed || trailingSystemFallbackUsed || chainFallbackUsed) &&
+              !includeRetriedAfterOtherFallback &&
+              !emittedOutput &&
+              isReasoningIncludeRejectionError(error)
+            ) {
+              includeRetriedAfterOtherFallback = true;
+              reasoningIncludeFallbackWasGeneric = true;
+              if (promptCacheKeyFallbackUsed && !trailingSystemFallbackUsed) {
+                promptCacheKeyFallbackWasGeneric = true;
+              }
+              suppressReasoningInclude = true;
+              host.debug?.(
+                `Provider rejected request generically while sending reasoning.encrypted_content include after another fallback; retrying once without it: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              sendTrailingLiveState &&
+              !trailingSystemFallbackUsed &&
+              !emittedOutput &&
+              isTrailingSystemRejectionError(error)
+            ) {
+              trailingSystemFallbackUsed = true;
+              includeRetriedAfterOtherFallback = false;
+              session.trailingSystemDisabled = true;
+              host.debug?.(
+                `Provider rejected request generically while sending trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
+            overflowRecoveries += 1;
+            host.debug?.(
+              `Model reported context overflow; forcing compaction and retrying once: ${errorMessage(error)}`,
+            );
+            this.rt.context.clearProviderMeasurement(session);
+            const policy = this.rt.context.compactionSettings(session);
+            const target = Math.max(256, Math.floor(policy.windowSize * 0.6));
+            const reduced = await this.rt.autoCompaction.forceReduceContext(
+              session,
+              host,
+              signal,
+              requestConfig,
+              tools,
+              target,
+            );
+            if (!reduced) throw error;
+          } finally {
+            checkpointDirty = false;
+            clearTimeout(checkpointTimer);
+            await checkpointSave;
+          }
+        }
+        stepNumber += 1;
+        if (requestConfig.sessionsLog && result.usage !== undefined) {
+          writeTokenLog(
+            requestConfig.dataDir,
+            formatModelUsageLog({
+              sessionId: session.id,
+              scope: session.subagentParentSessionId !== undefined ? "subagent" : "main",
+              model: result.model ?? sentRequestModel(requestConfig),
+              step: stepNumber,
+              usage: result.usage,
+            }),
+          );
+        }
+        await emitModelUsage(host, session, result);
+        throwIfAborted(signal);
+
+        const refusalMissingFromContent =
+          result.refusal !== undefined &&
+          result.refusal.trim().length > 0 &&
+          !result.content.includes(result.refusal);
+        let assistantText = result.content;
+        if (refusalMissingFromContent) {
+          const suffix = result.content.length > 0 ? `\n\n${result.refusal}` : result.refusal!;
+          assistantText = `${result.content}${suffix}`;
+          if (result.refusalEmitted !== true) {
+            await host.emit({ type: "message_delta", messageId: stepId, text: suffix });
+          }
+        }
+        const incompleteToolCalls = result.toolCalls.length > 0 &&
+          (result.finishReason === "length" || result.finishReason === "content_filter");
+        const assistantMessage: WireMessage = {
+          role: "assistant",
+          content: assistantText.length > 0
+            ? assistantText
+            : incompleteToolCalls
+              ? "[The model response stopped before its tool calls could be run.]"
+              : null,
+        };
+        if (result.toolCalls.length > 0 && !incompleteToolCalls) {
+          assistantMessage.tool_calls = toolCallsToWire(result.toolCalls);
+        }
+        if (!incompleteToolCalls && result.chatContinuation !== undefined) {
+          assistantMessage.chatContinuation = result.chatContinuation;
+        }
+        if (!incompleteToolCalls && sessionCfg.replayReasoningItems !== false && Array.isArray(result.outputItems)) {
+          const reasoningItems = result.outputItems.filter(
+            (item) => isPlainRecord(item) && item.type === "reasoning",
+          );
+          if (reasoningItems.length > 0) assistantMessage.reasoning_items = reasoningItems;
+        }
+        if (partialReply === undefined) {
+          session.messages.push(assistantMessage);
+        } else {
+          session.messages[partialReply.messageIndex] = assistantMessage;
+          session.transcript.splice(partialReply.transcriptIndex, 1);
+        }
+        if (assistantText.trim().length > 0) {
+          session.transcript.push({ id: stepId, role: "assistant", text: assistantText });
+        }
+        if ((requestConfig.apiStyle ?? "chat") === "responses") {
+          if (
+            !incompleteToolCalls &&
+            !chainFallbackUsed &&
+            shouldUseResponsesChaining(requestConfig) &&
+            session.responsesChainingDisabled !== true &&
+            typeof result.responseId === "string" &&
+            result.responseId.length > 0
+          ) {
+            session.providerResponseState = {
+              responseId: result.responseId,
+              nextInputIndex: session.messages.length,
+              ...(committedLiveState === undefined ? {} : { lastSentLiveState: committedLiveState }),
+            };
+          } else {
+            session.providerResponseState = undefined;
+          }
+        }
+        const providerPromptTokens = result.usage?.promptTokens;
+        if (providerPromptTokens !== undefined) {
+          if (localRequestTokens > 0) {
+            const rawRatio = providerPromptTokens / localRequestTokens;
+            if (Number.isFinite(rawRatio) && rawRatio > 0) {
+              session.tokenEstimateRatio = Math.min(4, Math.max(0.25, rawRatio));
+            }
+          }
+          session.providerPromptTokens = providerPromptTokens;
+          session.providerPromptMessageCount = session.messages.length - 1;
+        } else {
+          session.providerPromptTokens = undefined;
+          session.providerPromptMessageCount = undefined;
+        }
+        const cacheUsage: AgentSession["lastCacheUsage"] | undefined =
+          result.usage === undefined
+            ? undefined
+            : (() => {
+                const entry: NonNullable<AgentSession["lastCacheUsage"]> = {};
+                if (result.usage!.cachedPromptTokens !== undefined) {
+                  entry.cachedPromptTokens = result.usage!.cachedPromptTokens;
+                }
+                if (result.usage!.cacheCreationTokens !== undefined) {
+                  entry.cacheCreationTokens = result.usage!.cacheCreationTokens;
+                }
+                if (result.usage!.promptCacheHitTokens !== undefined) {
+                  entry.promptCacheHitTokens = result.usage!.promptCacheHitTokens;
+                }
+                if (result.usage!.promptCacheMissTokens !== undefined) {
+                  entry.promptCacheMissTokens = result.usage!.promptCacheMissTokens;
+                }
+                return Object.keys(entry).length > 0 ? entry : undefined;
+              })();
+        if (cacheUsage !== undefined) {
+          session.lastCacheUsage = cacheUsage;
+        }
+        await this.rt.context.emitUsage(
+          host,
+          session,
+          this.rt.context.currentContextTokens(session, tools),
+          cacheUsage,
+        );
+        if (!signal.aborted) {
+          this.rt.autoCompaction.maybeSchedulePrecompute(session, host, requestConfig, tools);
+        }
+
+        if (result.toolCalls.length === 0 || incompleteToolCalls) {
+          stopReason = stopReasonForFinish(result.finishReason);
+          break;
+        }
+
+        await this.rt.core.persistSessionAsync(session, host);
+        const cancelled = await this.rt.promptToolBatch.executePromptToolBatch(
+          session,
+          host,
+          signal,
+          requestConfig,
+          stepBindings,
+          result.toolCalls,
+          turnFiles,
+          turnSubagents,
+        );
+        if (cancelled) {
+          stopReason = "cancelled";
+          break;
+        }
+      }
+      if (stopReason !== "cancelled" && !signal.aborted) {
+        this.rt.autoCompaction.maybeSchedulePrecompute(
+          session,
+          host,
+          this.rt.context.sessionConfig(session),
+          this.rt.context.sessionTools(session),
+        );
+      }
+    } catch (error) {
+      if (signal.aborted || Boolean(session.deleted)) {
+        stopReason = "cancelled";
+      } else {
+        throw error;
+      }
+    } finally {
+      try {
+        // ACP v1 clients may reclaim the process as soon as the turn becomes idle.
+        if (priorJobs !== undefined && stopReason !== "cancelled" && !signal.aborted) {
+          for (const id of turnSubagents) {
+            const entry = session.subagents?.get(id);
+            if (entry !== undefined) await this.rt.subagentState.waitForManagedSubagent(entry, 0, signal);
+          }
+          for (const job of session.shellJobs.list()) {
+            if (!priorJobs.has(job.id) && !job.persistent && job.status === "running") {
+              await session.shellJobs.wait(job.id, 0, signal);
+            }
+          }
+          throwIfAborted(signal);
+        }
+      } catch (error) {
+        if (!signal.aborted && !session.deleted) throw error;
+        stopReason = "cancelled";
+      } finally {
+        signal.removeEventListener("abort", stopTurnWork);
+        this.rt.turnSubagentsBySignal.delete(signal);
+        if (stopReason === "cancelled" || signal.aborted) {
+          stopTurnWork();
+          if (stopNotice !== undefined && !session.deleted) {
+            session.messages.push({ role: "assistant", content: `Status when the user stopped the turn.\n${stopNotice}` });
+          }
+          await Promise.all(cancellationSaves);
+          await cancellationNotice;
+        }
+        if (turnFiles.hasCheckpoint && !session.deleted) {
+          await this.rt.store.pruneTurnFiles(session.id).catch((error) =>
+            host.debug?.(`Could not prune turn checkpoints: ${errorMessage(error)}`));
+        }
+        await this.rt.core.persistSessionAsync(session, host);
+      }
+    }
+    return stopReason;
+  }
+}
+

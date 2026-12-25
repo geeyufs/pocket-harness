@@ -1,0 +1,555 @@
+import { abortError, isAbortError, throwIfAborted } from "../abort.js";
+import type { HarnessConfig } from "../config.js";
+import { PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, estimateMessageTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
+import { beginCompactionTransaction, errorMessage, newId } from "./helpers.js";
+import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_ACTIVE_COMPACTION_INPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, type PrecomputeInFlight } from "./types.js";
+import type { AgentRuntime } from "./runtime.js";
+
+export class AutoCompactionManager {
+  constructor(private readonly rt: AgentRuntime) {}
+
+  precomputeMatches(
+    session: AgentSession,
+    messages: readonly WireMessage[],
+    historySummary: string | undefined,
+    requiredOlder?: readonly WireMessage[],
+  ): boolean {
+    if (session.historySummary !== historySummary) return false;
+    if (messages.length === 0 || session.messages.length < messages.length) return false;
+    if (requiredOlder !== undefined && requiredOlder.length !== messages.length) return false;
+    // Messages are replaced, never edited in place, so comparing the objects is enough.
+    for (let index = 0; index < messages.length; index++) {
+      if (session.messages[index] !== messages[index]) return false;
+      if (requiredOlder !== undefined && requiredOlder[index] !== messages[index]) return false;
+    }
+    return true;
+  }
+
+  automaticCompactionAttempt(session: AgentSession, older: readonly WireMessage[]): AutomaticCompactionAttempt {
+    const attempts = (session.automaticCompactionAttempts ??= new Map());
+    const historySummary = session.historySummary;
+    const config = this.rt.context.configForSession(session);
+    const existing = attempts.get(older.length);
+    if (existing !== undefined && existing.config === config && existing.model === session.model &&
+        existing.effort === session.reasoningEffort &&
+        this.precomputeMatches(session, existing.messages, existing.historySummary, older)) {
+      return existing;
+    }
+    const attempt: AutomaticCompactionAttempt = {
+      messages: older,
+      historySummary,
+      model: session.model,
+      effort: session.reasoningEffort,
+      config,
+      failures: 0,
+    };
+    attempts.set(older.length, attempt);
+    // Overflow recovery can try both the normal prefix and all completed turns.
+    if (attempts.size > 2) attempts.delete(attempts.keys().next().value!);
+    return attempt;
+  }
+
+  awaitPrecompute(
+    session: AgentSession,
+    inflight: PrecomputeInFlight,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (signal.aborted) {
+      if (inflight.waiters === 0 && session.precomputeInFlight === inflight) {
+        session.precomputeInFlight = undefined;
+        inflight.controller.abort();
+      }
+      return Promise.reject(abortError());
+    }
+    inflight.waiters += 1;
+    return new Promise<string | undefined>((resolve, reject) => {
+      let settled = false;
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        signal.removeEventListener("abort", onAbort);
+        inflight.waiters = Math.max(0, inflight.waiters - 1);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (inflight.waiters === 0 && session.precomputeInFlight === inflight) {
+          session.precomputeInFlight = undefined;
+          inflight.controller.abort();
+        }
+        reject(abortError());
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      inflight.promise.then(
+        (summary) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(summary);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(undefined);
+        },
+      );
+    });
+  }
+
+  maybeSchedulePrecompute(
+    session: AgentSession,
+    host: AgentHost,
+    requestConfig: HarnessConfig,
+    tools: readonly ToolDefinition[],
+  ): void {
+    const sessionCfg = this.rt.context.configForSession(session);
+    if (sessionCfg.autoCompact === false) return;
+    if (sessionCfg.precomputeCompaction === false) return;
+    if (session.deleted === true) return;
+    const policy = this.rt.context.compactionSettings(session);
+    const estimate = this.rt.context.currentContextTokens(session, tools);
+    if (estimate > policy.threshold) return;
+    if (estimate < resolvePrecomputeTrigger(policy.windowSize, policy.threshold)) return;
+    const { older } = this.rt.compaction.olderCompletedTurns(session, policy.keepRecentTokens);
+    if (older.length === 0) return;
+    const historySummary = session.historySummary;
+    const cached = session.precomputedCompaction;
+    if (
+      cached !== undefined &&
+      this.precomputeMatches(session, cached.messages, cached.historySummary, older)
+    ) {
+      return;
+    }
+    const inflight = session.precomputeInFlight;
+    if (
+      inflight !== undefined &&
+      this.precomputeMatches(session, inflight.messages, inflight.historySummary, older)
+    ) {
+      return;
+    }
+    const attempt = this.automaticCompactionAttempt(session, older);
+    if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) return;
+    this.rt.compaction.resetPrecompute(session, true);
+    const controller = new AbortController();
+    const snapshot = [...older];
+    const state: PrecomputeInFlight = {
+      messages: snapshot,
+      historySummary,
+      controller,
+      promise: Promise.resolve(undefined),
+      waiters: 0,
+    };
+    session.precomputeInFlight = state;
+    state.promise = (async (): Promise<string | undefined> => {
+      try {
+        const summary = await this.rt.runCompaction(
+          session,
+          snapshot,
+          host,
+          controller.signal,
+          requestConfig,
+          undefined,
+          { silent: true, historySummary, automaticAttempt: attempt },
+        );
+        if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
+          session.precomputedCompaction = {
+            messages: snapshot,
+            historySummary,
+            summary,
+          };
+          host.debug?.("Compaction summary precomputed in the background.");
+        }
+        return summary;
+      } catch (error) {
+        if (!controller.signal.aborted && !isAbortError(error)) {
+          host.debug?.(`Background compaction precompute failed: ${errorMessage(error)}`);
+        }
+        return undefined;
+      } finally {
+        if (session.precomputeInFlight === state) session.precomputeInFlight = undefined;
+      }
+    })();
+  }
+
+  async compactOlderCompletedTurns(
+    session: AgentSession,
+    keepRecentTokens: number,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    trigger: CompactionTrigger = "auto",
+  ): Promise<boolean> {
+    const { older, recent, lastUserIndex } = this.rt.compaction.olderCompletedTurns(session, keepRecentTokens);
+    if (older.length === 0) return false;
+    let summary: string | undefined;
+    const cached = session.precomputedCompaction;
+    if (
+      cached !== undefined &&
+      this.precomputeMatches(session, cached.messages, cached.historySummary, older)
+    ) {
+      summary = cached.summary;
+    } else {
+      const inflight = session.precomputeInFlight;
+      if (
+        inflight !== undefined &&
+        this.precomputeMatches(session, inflight.messages, inflight.historySummary, older)
+      ) {
+        const precomputed = await this.awaitPrecompute(session, inflight, signal);
+        if (precomputed !== undefined) summary = precomputed;
+      }
+    }
+    if (summary === undefined) {
+      const attempt = this.automaticCompactionAttempt(session, older);
+      if (attempt.failures >= MAX_AUTOMATIC_COMPACTION_FAILURES) {
+        // Keep media compaction fail-closed so recovery cannot prune attachment context.
+        if (attempt.mediaFailure !== undefined) throw attempt.mediaFailure;
+        return false;
+      }
+      this.rt.compaction.resetPrecompute(session, true);
+      summary = await this.rt.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt });
+    } else {
+      this.rt.compaction.resetPrecompute(session, true);
+      const compactionId = newId("compact");
+      await host.emit({ type: "compaction_started", compactionId });
+      throwIfAborted(signal);
+      await host.emit({ type: "compaction_completed", compactionId, summary });
+    }
+  throwIfAborted(signal);
+    session.historySummary = summary;
+    this.rt.context.archiveMessages(session, older);
+    const keptMessages = [...recent, ...session.messages.slice(lastUserIndex)];
+    session.messages = keptMessages;
+    this.rt.context.recordCompaction(session, trigger, older.length, keptMessages);
+    this.rt.context.clearProviderMeasurement(session);
+    return true;
+  }
+
+  async compactActiveTurn(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    trigger: "auto" | "overflow",
+  ): Promise<boolean> {
+    const messages = session.messages;
+    const requestIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
+    if (requestIndex < 0) return false;
+    const previousIndex = messages.findLastIndex((message) => message.activeTurnSummary === true);
+    let start = Math.max(requestIndex, previousIndex) + 1;
+    if (messages[start]?.role !== "assistant") return false;
+
+    const policy = this.rt.context.compactionSettings(session);
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+    const keepTokens = Math.max(1_000, policy.keepRecentTokens);
+    const limit = Math.min(MAX_ACTIVE_COMPACTION_INPUT_TOKENS, Math.floor(policy.windowSize / 2));
+    let remainingTokens = messages.slice(start).reduce((tokens, message) => tokens + estimateMessageTokens(message, tokenScale), 0);
+    const batches: Array<{ end: number; tokens: number }> = [];
+    let batchTokens = 0;
+    let exchangeTokens = 0;
+    let exchangeHasAttachment = false;
+    for (let index = start; index < messages.length; index++) {
+      const message = messages[index]!;
+      const tokens = estimateMessageTokens(message, tokenScale);
+      exchangeTokens += tokens;
+      remainingTokens -= tokens;
+      exchangeHasAttachment ||= message.role === "system" ||
+        (Array.isArray(message.content) && message.content.some((part) => part.type !== "text"));
+      if (messages[index + 1]?.role !== "assistant") continue;
+      if (remainingTokens < keepTokens) break;
+
+      // Preserve an exchange that cannot be summarized whole. If it comes before
+      // any viable batch, start looking again on the other side of it.
+      if (exchangeHasAttachment || batchTokens + exchangeTokens > limit) {
+        if (batches.length > 0) break;
+        start = index + 1;
+        batchTokens = 0;
+      } else {
+        batchTokens += exchangeTokens;
+        if (batchTokens >= PRUNE_MIN_SAVING_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
+      }
+      exchangeTokens = 0;
+      exchangeHasAttachment = false;
+    }
+    const batch = batches.at(-1);
+    if (batch === undefined) return false;
+    const smaller = batches.findLast((item) => item.tokens <= batch.tokens / 2) ?? batches[0]!;
+    const previous = start - 1 === previousIndex ? messages[previousIndex] : undefined;
+    const source = {
+      request: messages[requestIndex]!,
+      first: messages[start]!,
+      previous,
+      historySummary: session.historySummary,
+      config: this.rt.context.configForSession(session),
+      model: session.model,
+      effort: session.reasoningEffort,
+    };
+    const failed = this.rt.failedActiveCompactions.get(session);
+    if (failed?.request === source.request && failed.first === source.first && failed.previous === previous && failed.historySummary === source.historySummary &&
+        failed.config === source.config && failed.model === source.model && failed.effort === source.effort) return false;
+
+    this.rt.compaction.resetPrecompute(session, true);
+    for (const attempt of smaller === batch ? [batch] : [batch, smaller]) {
+      const older = messages.slice(start, attempt.end);
+      let summary: string;
+      try {
+        summary = await this.rt.runCompaction(session, older, host, signal, requestConfig,
+          ACTIVE_TURN_COMPACTION_INSTRUCTIONS, {
+            activeRequest: source.request,
+            historySummary: previous === undefined ? undefined : wireContentText(previous.content),
+          });
+      } catch (error) {
+        throwIfAborted(signal);
+        host.debug?.(`Current-turn compaction failed: ${errorMessage(error)}`);
+        if (!isCompactionSizeFailure(error)) return false;
+        continue;
+      }
+      throwIfAborted(signal);
+      this.recordActiveTurnCompaction(session, previous === undefined ? start : start - 1, start, attempt.end, summary, trigger);
+      return true;
+    }
+    this.rt.failedActiveCompactions.set(session, source);
+    return false;
+  }
+
+  recordActiveTurnCompaction(
+    session: AgentSession,
+    summaryIndex: number,
+    start: number,
+    end: number,
+    summary: string,
+    trigger: "auto" | "overflow",
+  ): void {
+    const older = session.messages.slice(start, end);
+    const kept: WireMessage[] = [
+      ...session.messages.slice(0, summaryIndex),
+      { role: "assistant", activeTurnSummary: true, content: `Working summary of earlier steps in this turn:\n\n${summary}` },
+      ...session.messages.slice(end),
+    ];
+    this.rt.context.archiveMessages(session, older);
+    session.messages = kept;
+    this.rt.context.recordCompaction(session, trigger, older.length, kept);
+    this.rt.context.clearProviderMeasurement(session);
+  }
+
+  async autoCompactIfNeeded(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    tools: readonly ToolDefinition[],
+  ): Promise<void> {
+    if (this.rt.context.configForSession(session).autoCompact === false) return;
+    const policy = this.rt.context.compactionSettings(session);
+    const initialEstimate = this.rt.context.currentContextTokens(session, tools);
+    if (initialEstimate <= policy.threshold) {
+      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+      return;
+    }
+
+    const transaction = beginCompactionTransaction(session, host);
+    const compactionHost = transaction.host;
+    let compacted = false;
+    try {
+      compacted = await this.compactOlderCompletedTurns(
+        session,
+        policy.keepRecentTokens,
+        compactionHost,
+        signal,
+        requestConfig,
+      );
+      throwIfAborted(signal);
+    } catch (error) {
+      if (signal.aborted || error instanceof MediaCompactionError) {
+        const reason = signal.aborted ? abortError() : error;
+        await transaction.rollback(reason);
+        throw reason;
+      }
+      host.debug?.(`Automatic compaction failed: ${errorMessage(error)}`);
+    }
+
+    try {
+      if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
+        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto") || compacted;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+    let pruned = false;
+    if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
+      const protectTokens = Math.min(
+        PRUNE_PROTECT_TOKENS,
+        Math.max(1_000, Math.floor(policy.windowSize * 0.05)),
+      );
+      pruned = this.rt.compaction.pruneOldToolOutputs(session, policy.threshold, tools, {
+        protectTokens,
+        minSavingsTokens: PRUNE_MIN_SAVING_TOKENS,
+      });
+      if (pruned && session.lastCompaction !== undefined) {
+        session.lastCompaction = { ...session.lastCompaction, prunedToolOutputs: true };
+      }
+    }
+    let usedAfterAutoCompact: number | undefined;
+    if (compacted || pruned) {
+      this.rt.context.clearProviderMeasurement(session);
+      usedAfterAutoCompact = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
+      session.contextUsedTokens = usedAfterAutoCompact;
+      try {
+        await this.rt.core.persistSessionAsync(session, host);
+      } catch (error) {
+        await transaction.rollback(error);
+        throw error;
+      }
+    }
+    await transaction.publish();
+    if (compacted || pruned) {
+      await this.rt.context.emitUsage(host, session, usedAfterAutoCompact!);
+      if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+    }
+  }
+
+  async forceReduceContext(
+    session: AgentSession,
+    host: AgentHost,
+    signal: AbortSignal,
+    requestConfig: HarnessConfig,
+    tools: readonly ToolDefinition[],
+    targetTokens: number,
+  ): Promise<boolean> {
+    const policy = this.rt.context.compactionSettings(session);
+    const transaction = beginCompactionTransaction(session, host);
+    const recoveryHost = transaction.host;
+    const abortRecovery = async (error: unknown): Promise<void> => {
+      if (!signal.aborted && !(error instanceof MediaCompactionError)) return;
+      const reason = signal.aborted ? abortError() : error;
+      await transaction.rollback(reason);
+      if (signal.aborted) throw reason;
+      throw error;
+    };
+    let changed = false;
+    try {
+      const compacted = await this.compactOlderCompletedTurns(
+        session,
+        policy.keepRecentTokens,
+        recoveryHost,
+        signal,
+        requestConfig,
+        "overflow",
+      );
+      throwIfAborted(signal);
+      if (compacted) changed = true;
+    } catch (error) {
+      await abortRecovery(error);
+      host.debug?.(`Overflow compaction pass failed: ${errorMessage(error)}`);
+    }
+
+    try {
+      if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
+        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow") || changed;
+      }
+      throwIfAborted(signal);
+    } catch (error) {
+      await transaction.rollback(error);
+      throw error;
+    }
+    if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
+      const protectTokens = Math.min(
+        PRUNE_PROTECT_TOKENS,
+        Math.max(1_000, Math.floor(policy.windowSize * 0.03)),
+      );
+      if (
+        this.rt.compaction.pruneOldToolOutputs(session, targetTokens, tools, {
+          protectTokens,
+          minSavingsTokens: 50,
+        })
+      ) {
+        changed = true;
+        if (session.lastCompaction !== undefined) {
+          session.lastCompaction = { ...session.lastCompaction, prunedToolOutputs: true };
+        }
+      }
+    }
+
+    if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
+      try {
+        const compacted = await this.compactOlderCompletedTurns(
+          session,
+          0,
+          recoveryHost,
+          signal,
+          requestConfig,
+          "overflow",
+        );
+        throwIfAborted(signal);
+        if (compacted) changed = true;
+      } catch (error) {
+        await abortRecovery(error);
+        host.debug?.(`Overflow full-tail compaction failed: ${errorMessage(error)}`);
+      }
+    }
+
+    if (signal.aborted) await abortRecovery(abortError());
+    if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
+      const lastUserIndex = session.messages.findLastIndex(
+        (message) => message.role === "user" && message.origin !== "tool",
+      );
+      if (lastUserIndex >= 0 && lastUserIndex < session.messages.length - 1) {
+        const previous = session.messages[lastUserIndex + 1];
+        const hasActiveSummary = previous?.activeTurnSummary === true;
+        const start = lastUserIndex + (hasActiveSummary ? 2 : 1);
+        const tail = session.messages.slice(start);
+        const keepSummaryInTurn = hasActiveSummary || tail.some((message) => message.activeTurnSummary === true);
+        try {
+          this.rt.compaction.resetPrecompute(session, true);
+          const summary = await this.rt.runCompaction(session, tail, recoveryHost, signal, requestConfig, undefined,
+            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined } : undefined);
+          throwIfAborted(signal);
+          if (keepSummaryInTurn) {
+            this.recordActiveTurnCompaction(session, lastUserIndex + 1, start, session.messages.length, summary, "overflow");
+          } else {
+            session.historySummary = summary;
+            this.rt.context.archiveMessages(session, tail);
+            const keptMessages = session.messages.slice(0, lastUserIndex + 1);
+            session.messages = keptMessages;
+            this.rt.context.recordCompaction(session, "overflow", tail.length, keptMessages);
+            this.rt.context.clearProviderMeasurement(session);
+          }
+          changed = true;
+        } catch (error) {
+          await abortRecovery(error);
+          host.debug?.(`Overflow current-turn compaction failed: ${errorMessage(error)}`);
+        }
+      }
+    }
+
+    try {
+      throwIfAborted(signal);
+    } catch (error) {
+      await abortRecovery(error);
+      throw error;
+    }
+    let usedAfterRecovery: number | undefined;
+    if (changed) {
+      this.rt.context.clearProviderMeasurement(session);
+      usedAfterRecovery = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
+      session.contextUsedTokens = usedAfterRecovery;
+      try {
+        await this.rt.core.persistSessionAsync(session, host);
+      } catch (error) {
+        await transaction.rollback(error);
+        throw error;
+      }
+    }
+    await transaction.publish();
+    if (changed) {
+      await this.rt.context.emitUsage(host, session, usedAfterRecovery!);
+      if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+    }
+    return changed && this.rt.context.estimatedContextTokens(session, tools) < policy.windowSize;
+  }
+}

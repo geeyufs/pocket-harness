@@ -140,7 +140,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "list_dir",
-      description: "List entries in a workspace directory. Directories end with /.",
+      description: "List directory entries. Directories end with /.",
       parameters: {
         type: "object",
         properties: {
@@ -222,7 +222,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "glob",
       description:
-        'Find workspace files or directories by path pattern such as **/*.ts, src/**/*.tsx, **/sessions, or **/*.{json,yaml}. Supports filtering by entry type ("files", "dirs", or "all"), modification time (modified_within or modified_since), sorting by path or newest modified first (sort: "mtime"), and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips noisy/generated files by default, and reports when results are incomplete.',
+        'Find files or directories by path pattern such as **/*.ts, src/**/*.tsx, **/sessions, or **/*.{json,yaml}. Supports filtering by entry type ("files", "dirs", or "all"), modification time (modified_within or modified_since), sorting by path or newest modified first (sort: "mtime"), and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips noisy/generated files by default, and reports when results are incomplete.',
       parameters: {
         type: "object",
         properties: {
@@ -473,7 +473,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "apply_patch",
       description:
-        "Apply a unified diff patch to one or more workspace files in one permission-gated operation. Provide either patch text or an edits array. All changes are validated before writing.",
+        "Apply a unified diff patch to one or more files in one permission-gated operation. Provide either patch text or an edits array. All changes are validated before writing.",
       parameters: {
         type: "object",
         properties: {
@@ -542,7 +542,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "run_snippet",
       description:
-        "Run a one-off multi-line code snippet (via content) or an existing script file (via path) in the workspace cwd using a detected runtime. Avoids shell quoting and Windows runtime pitfalls. For scripts you plan to reuse or iterate on, write a file in the workspace and run it via path. Returns exit code, stdout, and stderr.",
+        "Run a one-off multi-line code snippet (via content) or an existing script file (via path) in the workspace cwd using a detected runtime. Avoids shell quoting and Windows runtime pitfalls. For a script you plan to reuse or iterate on, save it to a file and run it via path. Returns exit code, stdout, and stderr.",
       parameters: {
         type: "object",
         properties: {

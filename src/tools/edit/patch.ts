@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ToolContext } from "../../types.js";
-import { ToolInputError } from "../common.js";
+import { booleanArg, stringArg, textContent, ToolInputError } from "../common.js";
+import { createGitRevisionRepoResolver, lookupGitTreeEntry, parseGitRevisionArg, readGitRevisionTextFile, toGitRepoRelativePathLexical } from "../git/exec.js";
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile } from "./atomic.js";
 import { preparedEdit, type PreparedEdit, toolEditBatch } from "./ops.js";
 
@@ -398,33 +400,172 @@ function applyPatchHunksToText(
   }).join("");
 }
 
+export function parseApplyPatchOptions(args: Record<string, unknown>): {
+  dryRun: boolean;
+  rev?: string;
+} {
+  const dryRun = booleanArg(args, "dry_run") ?? false;
+  const rawRev = stringArg(args, "rev", { optional: true });
+  if (rawRev !== undefined && !dryRun) {
+    throw new ToolInputError('Argument "rev" can only be used with "dry_run: true".');
+  }
+  const rev = parseGitRevisionArg(rawRev, "rev", false);
+  return {
+    dryRun,
+    ...(rev === undefined ? {} : { rev }),
+  };
+}
+
+function normalizePathKey(filePath: string): string {
+  return process.platform === "win32" ? filePath.toLowerCase() : filePath;
+}
+
+async function assertWorkingTreeAncestorsAllowCreate(
+  filePath: string,
+  displayPath: string,
+  context: ToolContext,
+): Promise<void> {
+  let current = path.dirname(filePath);
+  while (true) {
+    try {
+      const stat = await fs.promises.stat(current);
+      if (!stat.isDirectory()) {
+        throw new Error(
+          `Patch cannot create ${displayPath}: ancestor ${context.workspace.display(current)} is not a directory.`,
+        );
+      }
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw error;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
+async function assertGitRevisionAncestorsAllowCreate(
+  repoRoot: string,
+  rev: string,
+  repoRel: string,
+  displayPath: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  const parts = repoRel.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = parts.slice(0, i).join("/");
+    const entry = await lookupGitTreeEntry(repoRoot, rev, ancestor, signal, timeoutMs);
+    if (entry === undefined) return;
+    if (entry.type !== "tree") {
+      throw new Error(
+        `Patch cannot create ${displayPath}: ancestor ${ancestor} at ${rev} is not a directory.`,
+      );
+    }
+  }
+}
+
+function assertNoPatchPathHierarchyConflicts(
+  fileList: readonly PendingFileWrite[],
+  context: ToolContext,
+): void {
+  const livePaths = new Map<string, PendingFileWrite>();
+  for (const file of fileList) {
+    if (!file.deleted) {
+      livePaths.set(normalizePathKey(file.filePath), file);
+    }
+  }
+  for (const file of fileList) {
+    if (file.deleted) continue;
+    let current = path.dirname(file.filePath);
+    while (true) {
+      const conflict = livePaths.get(normalizePathKey(current));
+      if (conflict !== undefined) {
+        throw new Error(
+          `Patch conflict: cannot have both file ${context.workspace.display(conflict.filePath)} and nested path ${context.workspace.display(file.filePath)}.`,
+        );
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+}
+
 export async function toolApplyPatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
+  const { dryRun, rev } = parseApplyPatchOptions(args);
   const hasPatch = args.patch !== undefined;
   const hasEdits = args.edits !== undefined;
   if (hasPatch === hasEdits) {
     throw new ToolInputError('Provide either "patch" or "edits", not both.');
   }
-  if (!hasPatch) return await toolEditBatch(args, context);
+  if (!hasPatch) {
+    return await toolEditBatch(args, context, { dryRun, ...(rev === undefined ? {} : { rev }) });
+  }
   if (typeof args.patch !== "string" || args.patch.trim().length === 0) {
     throw new ToolInputError('Argument "patch" must be a non-empty unified diff string.');
   }
   const files = parseUnifiedPatch(args.patch);
-  const pending = new Map<string, PendingFileWrite>();
-  for (const filePatch of files) {
+  const resolveMode = dryRun ? "read" : "write";
+  const resolvedFiles = files.map((filePatch) => {
     const relativePath = filePatch.newPath ?? filePatch.oldPath;
     if (relativePath === null) throw new ToolInputError("Patch target path is missing.");
-    const filePath = context.workspace.resolve(relativePath, "write");
-    const displayPath = context.workspace.display(filePath);
+    const filePath =
+      dryRun && rev !== undefined
+        ? context.workspace.resolveLexical(relativePath, "read")
+        : context.workspace.resolve(relativePath, resolveMode);
+    return { filePatch, filePath, displayPath: context.workspace.display(filePath) };
+  });
+
+  const timeoutMs = Math.min(context.config.shellTimeoutMs, 60_000);
+  const resolveRepoForFile =
+    dryRun && rev !== undefined
+      ? createGitRevisionRepoResolver(context.workspace, rev, context.signal, timeoutMs)
+      : undefined;
+
+  const pending = new Map<string, PendingFileWrite>();
+  for (const { filePatch, filePath, displayPath } of resolvedFiles) {
     if (pending.has(filePath)) {
       throw new ToolInputError(`Patch contains multiple sections for ${displayPath}.`);
     }
     const creating = filePatch.oldPath === null;
     const deleting = filePatch.newPath === null;
+    const displayTarget = rev === undefined ? displayPath : `${displayPath} @ ${rev}`;
     let original = "";
     let originalBytes: Buffer | undefined;
     let convertedFrom: string | undefined;
     let existed = false;
-    if (creating) {
+    if (dryRun && rev !== undefined) {
+      const repoRoot = await resolveRepoForFile!(filePath);
+      if (creating) {
+        const repoRel = toGitRepoRelativePathLexical(repoRoot, filePath);
+        if (repoRel === ".") {
+          throw new Error("Patch target must refer to a file, not the repository root.");
+        }
+        await assertGitRevisionAncestorsAllowCreate(
+          repoRoot,
+          rev,
+          repoRel,
+          displayPath,
+          context.signal,
+          timeoutMs,
+        );
+        const existingEntry = await lookupGitTreeEntry(repoRoot, rev, repoRel, context.signal, timeoutMs);
+        if (existingEntry !== undefined) {
+          throw new Error(`Patch cannot create ${displayPath}: it already exists at ${rev}.`);
+        }
+      } else {
+        const read = await readGitRevisionTextFile(repoRoot, rev, filePath, displayPath, context.signal, timeoutMs);
+        original = read.text;
+        originalBytes = read.bytes;
+        convertedFrom = read.convertedFrom;
+        existed = true;
+      }
+    } else if (creating) {
+      await assertWorkingTreeAncestorsAllowCreate(filePath, displayPath, context);
       if (fs.existsSync(filePath)) {
         throw new Error(`Patch cannot create ${displayPath}: the file already exists.`);
       }
@@ -435,10 +576,10 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       convertedFrom = read.convertedFrom;
       existed = true;
     }
-    let text = applyPatchHunksToText(displayPath, original, filePatch.hunks);
+    let text = applyPatchHunksToText(displayTarget, original, filePatch.hunks);
     if (deleting) {
       if (text.length > 0) {
-        throw new Error(`Deletion patch for ${displayPath} did not remove every line.`);
+        throw new Error(`Deletion patch for ${displayTarget} did not remove every line.`);
       }
       text = "";
     }
@@ -454,6 +595,43 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
     });
   }
   const fileList = [...pending.values()];
+  assertNoPatchPathHierarchyConflicts(fileList, context);
+  if (dryRun) {
+    const targetLabel = rev === undefined ? "working tree" : rev;
+    const result = buildBatchResult(
+      context,
+      fileList,
+      [
+        `Dry run passed (no files written; target: ${targetLabel}): ${fileList.length} file(s):`,
+        ...fileList.map((file) => {
+          const display = context.workspace.display(file.filePath);
+          const hunkLabel = `${file.replacements} ${file.replacements === 1 ? "hunk" : "hunks"}`;
+          if (file.deleted) return `- would delete ${display} (${hunkLabel})`;
+          if (!file.existed) return `- would create ${display} (${hunkLabel})`;
+          const conversionNote = file.convertedFrom === undefined ? "" : ` (would convert from ${file.convertedFrom} to UTF-8)`;
+          return `- would update ${display} (${hunkLabel})${conversionNote}`;
+        }),
+      ],
+      {
+        dryRun: true,
+        appliesCleanly: true,
+        ...(rev === undefined ? {} : { rev }),
+        files: fileList.map((file) => ({
+          path: file.filePath,
+          action: file.deleted ? "deleted" : file.existed ? "updated" : "created",
+          hunks: file.replacements,
+          ...(file.deleted || file.convertedFrom === undefined ? {} : { convertedFrom: file.convertedFrom }),
+        })),
+      },
+    );
+    return {
+      result: {
+        ...result,
+        acpContent: [...textContent(result.output), ...(result.acpContent ?? [])],
+      },
+      async commit() {},
+    };
+  }
   const result = buildBatchResult(
     context,
     fileList,

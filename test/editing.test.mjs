@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import { buildSystemPrompt, formatShellEnvironmentNote } from "../dist/prompt.js";
+import { toolBatchInfo } from "../dist/agent/helpers.js";
+import { HarnessCore } from "../dist/agent.js";
+import { SessionStore } from "../dist/sessionStore.js";
 import { describeToolCall, executeTool, formatEditNotFoundHint, renameWithWindowsRetry } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
@@ -1297,5 +1301,500 @@ test("apply_patch rejects unsupported operations instead of silently skipping th
     assert.equal(readFile(root, "foo b/bar.txt"), "after\n");
   } finally {
     removeDir(root);
+  }
+});
+
+test("apply_patch dry_run validates patches and edits without writing or requesting permission", async () => {
+  const root = tempDir("apply-patch-dry-run");
+  try {
+    writeFile(root, "a.txt", "alpha\nbeta\ngamma\n");
+    writeFile(root, "delete.txt", "bye\n");
+
+    let commitCallbackCalls = 0;
+    const context = {
+      ...contextFor(root),
+      commitFileEdit: async (_paths, commit) => {
+        commitCallbackCalls += 1;
+        await commit();
+      },
+    };
+
+    const patch = [
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1,3 +1,3 @@",
+      " alpha",
+      "-beta",
+      "+BETA",
+      " gamma",
+      "--- /dev/null",
+      "+++ b/created.txt",
+      "@@ -0,0 +1 @@",
+      "+fresh",
+      "--- a/delete.txt",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-bye",
+      "",
+    ].join("\n");
+
+    const descriptor = describeToolCall("apply_patch", { patch, dry_run: true }, context.workspace);
+    assert.equal(descriptor.kind, "read");
+    assert.equal(descriptor.requiresPermission, false);
+    assert.match(descriptor.title, /Dry-run patch on 3 file\(s\)/);
+    assert.equal(descriptor.rawInput.dry_run, true);
+
+    const dryRes = await executeTool("apply_patch", { patch, dry_run: true }, context);
+    assert.equal(dryRes.isError, false, dryRes.output);
+    assert.match(dryRes.output, /Dry run passed \(no files written; target: working tree\)/);
+    assert.match(dryRes.output, /would update a\.txt/);
+    assert.match(dryRes.output, /would create created\.txt/);
+    assert.match(dryRes.output, /would delete delete\.txt/);
+    assert.equal(dryRes.rawOutput.dryRun, true);
+    assert.equal(dryRes.rawOutput.appliesCleanly, true);
+    assert.equal(dryRes.acpContent[0].type, "content");
+    assert.ok(dryRes.acpContent.some((item) => item.type === "diff"));
+    assert.equal(commitCallbackCalls, 0);
+    assert.equal(readFile(root, "a.txt"), "alpha\nbeta\ngamma\n");
+    assert.equal(fs.existsSync(path.join(root, "created.txt")), false);
+    assert.equal(readFile(root, "delete.txt"), "bye\n");
+
+    const editsDescriptor = describeToolCall(
+      "apply_patch",
+      { edits: [{ path: "a.txt", old_string: "beta", new_string: "BETA" }], dry_run: true },
+      context.workspace,
+    );
+    assert.equal(editsDescriptor.kind, "read");
+    assert.equal(editsDescriptor.requiresPermission, false);
+
+    const editsDryRes = await executeTool(
+      "apply_patch",
+      { edits: [{ path: "a.txt", old_string: "beta", new_string: "BETA" }], dry_run: true },
+      context,
+    );
+    assert.equal(editsDryRes.isError, false, editsDryRes.output);
+    assert.match(editsDryRes.output, /Dry run passed \(no files written; target: working tree\)/);
+    assert.equal(editsDryRes.rawOutput.dryRun, true);
+    assert.equal(editsDryRes.rawOutput.appliesCleanly, true);
+    assert.equal(commitCallbackCalls, 0);
+    assert.equal(readFile(root, "a.txt"), "alpha\nbeta\ngamma\n");
+
+    const badPatch = [
+      "--- a/a.txt",
+      "+++ b/a.txt",
+      "@@ -1,2 +1,2 @@",
+      " alpha",
+      "-missing",
+      "+BETA",
+      "",
+    ].join("\n");
+    const badRes = await executeTool("apply_patch", { patch: badPatch, dry_run: true }, context);
+    assert.equal(badRes.isError, true);
+    assert.match(badRes.output, /does not match/);
+    assert.equal(readFile(root, "a.txt"), "alpha\nbeta\ngamma\n");
+
+    // Creating a file beneath an existing non-directory ancestor is rejected
+    const underFilePatch = [
+      "--- /dev/null",
+      "+++ b/a.txt/child.txt",
+      "@@ -0,0 +1 @@",
+      "+nested",
+      "",
+    ].join("\n");
+    const underFileDry = await executeTool("apply_patch", { patch: underFilePatch, dry_run: true }, context);
+    assert.equal(underFileDry.isError, true);
+    assert.match(underFileDry.output, /not a directory/i);
+
+    // Mutually incompatible creations in one patch (item and item/child) are rejected
+    const conflictingCreatesPatch = [
+      "--- /dev/null",
+      "+++ b/item",
+      "@@ -0,0 +1 @@",
+      "+as file",
+      "--- /dev/null",
+      "+++ b/item/child.txt",
+      "@@ -0,0 +1 @@",
+      "+as child",
+      "",
+    ].join("\n");
+    const conflictDry = await executeTool("apply_patch", { patch: conflictingCreatesPatch, dry_run: true }, context);
+    assert.equal(conflictDry.isError, true);
+    assert.match(conflictDry.output, /Patch conflict/i);
+    assert.equal(fs.existsSync(path.join(root, "item")), false);
+
+    // Invalid option combinations
+    const revWithoutDryRun = await executeTool("apply_patch", { patch, rev: "HEAD" }, context);
+    assert.equal(revWithoutDryRun.isError, true);
+    assert.match(revWithoutDryRun.output, /"rev" can only be used with "dry_run: true"/);
+
+    const nonBoolDryRun = await executeTool("apply_patch", { patch, dry_run: "true" }, context);
+    assert.equal(nonBoolDryRun.isError, true);
+    assert.match(nonBoolDryRun.output, /dry_run/i);
+
+    const nonGitRev = await executeTool("apply_patch", { patch, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(nonGitRev.isError, true);
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("apply_patch dry_run with rev validates against a git revision without touching working tree", async () => {
+  const root = tempDir("apply-patch-dry-run-git");
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  try {
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test User"]);
+    git(["config", "commit.gpgsign", "false"]);
+
+    writeFile(root, "tracked.txt", "one\ntwo\nthree\n");
+    writeFile(root, "to-delete.txt", "remove me\n");
+    fs.writeFileSync(path.join(root, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+
+    // Diverge working tree from HEAD: edit tracked.txt, delete to-delete.txt, add untracked.txt
+    writeFile(root, "tracked.txt", "one\nLOCAL_EDIT\nthree\n");
+    fs.unlinkSync(path.join(root, "to-delete.txt"));
+    writeFile(root, "untracked.txt", "exists only in worktree\n");
+
+    const context = contextFor(root);
+    const headPatch = [
+      "--- a/tracked.txt",
+      "+++ b/tracked.txt",
+      "@@ -1,3 +1,3 @@",
+      " one",
+      "-two",
+      "+TWO",
+      " three",
+      "--- /dev/null",
+      "+++ b/untracked.txt",
+      "@@ -0,0 +1 @@",
+      "+new at HEAD",
+      "--- a/to-delete.txt",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-remove me",
+      "",
+    ].join("\n");
+
+    const descriptor = describeToolCall("apply_patch", { patch: headPatch, dry_run: true, rev: "HEAD" }, context.workspace);
+    assert.equal(descriptor.kind, "read");
+    assert.equal(descriptor.requiresPermission, false);
+    assert.match(descriptor.title, /@ HEAD/);
+    assert.equal(descriptor.rawInput.rev, "HEAD");
+
+    // Against working tree, this patch fails (tracked.txt was modified, untracked.txt already exists, to-delete.txt is gone)
+    const wtFail = await executeTool("apply_patch", { patch: headPatch, dry_run: true }, context);
+    assert.equal(wtFail.isError, true);
+
+    // Against HEAD, this patch succeeds cleanly and leaves working tree untouched
+    const headOk = await executeTool("apply_patch", { patch: headPatch, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(headOk.isError, false, headOk.output);
+    assert.match(headOk.output, /Dry run passed \(no files written; target: HEAD\): 3 file\(s\)/);
+    assert.equal(headOk.rawOutput.dryRun, true);
+    assert.equal(headOk.rawOutput.appliesCleanly, true);
+    assert.equal(headOk.rawOutput.rev, "HEAD");
+    assert.equal(readFile(root, "tracked.txt"), "one\nLOCAL_EDIT\nthree\n");
+    assert.equal(readFile(root, "untracked.txt"), "exists only in worktree\n");
+    assert.equal(fs.existsSync(path.join(root, "to-delete.txt")), false);
+
+    // Edits form against HEAD also works
+    const editsHeadOk = await executeTool(
+      "apply_patch",
+      { edits: [{ path: "tracked.txt", old_string: "two", new_string: "TWO" }], dry_run: true, rev: "HEAD" },
+      context,
+    );
+    assert.equal(editsHeadOk.isError, false, editsHeadOk.output);
+    assert.match(editsHeadOk.output, /target: HEAD/);
+    assert.equal(readFile(root, "tracked.txt"), "one\nLOCAL_EDIT\nthree\n");
+
+    // Patch matching only the dirty working tree fails against HEAD
+    const worktreeOnlyPatch = [
+      "--- a/tracked.txt",
+      "+++ b/tracked.txt",
+      "@@ -1,3 +1,3 @@",
+      " one",
+      "-LOCAL_EDIT",
+      "+CHANGED",
+      " three",
+      "",
+    ].join("\n");
+    const headMismatch = await executeTool(
+      "apply_patch",
+      { patch: worktreeOnlyPatch, dry_run: true, rev: "HEAD" },
+      context,
+    );
+    assert.equal(headMismatch.isError, true);
+    assert.match(headMismatch.output, /tracked\.txt @ HEAD does not match/);
+
+    // Creating a file that already exists at HEAD fails
+    const dupCreatePatch = [
+      "--- /dev/null",
+      "+++ b/tracked.txt",
+      "@@ -0,0 +1 @@",
+      "+collision",
+      "",
+    ].join("\n");
+    const dupCreate = await executeTool(
+      "apply_patch",
+      { patch: dupCreatePatch, dry_run: true, rev: "HEAD" },
+      context,
+    );
+    assert.equal(dupCreate.isError, true);
+    assert.match(dupCreate.output, /already exists at HEAD/);
+
+    // Unknown revision fails even for create-only patches
+    const createOnlyPatch = [
+      "--- /dev/null",
+      "+++ b/brand-new.txt",
+      "@@ -0,0 +1 @@",
+      "+hello",
+      "",
+    ].join("\n");
+    const badRev = await executeTool(
+      "apply_patch",
+      { patch: createOnlyPatch, dry_run: true, rev: "no-such-branch" },
+      context,
+    );
+    assert.equal(badRev.isError, true);
+    assert.match(badRev.output, /not found/i);
+
+    // Invalid revision syntax rejected
+    const flagRev = await executeTool(
+      "apply_patch",
+      { patch: createOnlyPatch, dry_run: true, rev: "--all" },
+      context,
+    );
+    assert.equal(flagRev.isError, true);
+    assert.match(flagRev.output, /must not start with "-"/);
+
+    const colonRev = await executeTool(
+      "apply_patch",
+      { patch: createOnlyPatch, dry_run: true, rev: "HEAD:tracked.txt" },
+      context,
+    );
+    assert.equal(colonRev.isError, true);
+    assert.match(colonRev.output, /invalid characters/);
+
+    // Binary file at HEAD is rejected
+    const binPatch = [
+      "--- a/bin.dat",
+      "+++ b/bin.dat",
+      "@@ -1 +1 @@",
+      "-x",
+      "+y",
+      "",
+    ].join("\n");
+    const binRes = await executeTool("apply_patch", { patch: binPatch, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(binRes.isError, true);
+    assert.match(binRes.output, /binary/i);
+
+    // Creating a file beneath a tracked file ancestor at HEAD is rejected
+    const underTrackedPatch = [
+      "--- /dev/null",
+      "+++ b/tracked.txt/child.txt",
+      "@@ -0,0 +1 @@",
+      "+nested",
+      "",
+    ].join("\n");
+    const underTracked = await executeTool("apply_patch", { patch: underTrackedPatch, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(underTracked.isError, true);
+    assert.match(underTracked.output, /ancestor tracked\.txt at HEAD is not a directory/i);
+
+    // Working-tree symlink/junction does not redirect historical rev lookup
+    writeFile(root, "dirA/item.txt", "from-a\n");
+    writeFile(root, "dirB/item.txt", "from-b\n");
+    git(["add", "dirA/item.txt", "dirB/item.txt"]);
+    git(["commit", "-m", "add dirA and dirB"]);
+    fs.rmSync(path.join(root, "dirA"), { recursive: true, force: true });
+    fs.symlinkSync(
+      path.join(root, "dirB"),
+      path.join(root, "dirA"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const patchFromA = [
+      "--- a/dirA/item.txt",
+      "+++ b/dirA/item.txt",
+      "@@ -1 +1 @@",
+      "-from-a",
+      "+FROM-A",
+      "",
+    ].join("\n");
+    const patchFromB = [
+      "--- a/dirA/item.txt",
+      "+++ b/dirA/item.txt",
+      "@@ -1 +1 @@",
+      "-from-b",
+      "+FROM-B",
+      "",
+    ].join("\n");
+    const revAOk = await executeTool("apply_patch", { patch: patchFromA, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(revAOk.isError, false, revAOk.output);
+    const revBWrong = await executeTool("apply_patch", { patch: patchFromB, dry_run: true, rev: "HEAD" }, context);
+    assert.equal(revBWrong.isError, true);
+    assert.match(revBWrong.output, /does not match/);
+
+    const editsRevAOk = await executeTool(
+      "apply_patch",
+      { edits: [{ path: "dirA/item.txt", old_string: "from-a", new_string: "FROM-A" }], dry_run: true, rev: "HEAD" },
+      context,
+    );
+    assert.equal(editsRevAOk.isError, false, editsRevAOk.output);
+    const editsRevBWrong = await executeTool(
+      "apply_patch",
+      { edits: [{ path: "dirA/item.txt", old_string: "from-b", new_string: "FROM-B" }], dry_run: true, rev: "HEAD" },
+      context,
+    );
+    assert.equal(editsRevBWrong.isError, true);
+
+    // Additional workspace root in a separate git repository uses that repository's HEAD
+    const secondRoot = tempDir("apply-patch-dry-run-git-second");
+    try {
+      const git2 = (args) =>
+        execFileSync("git", args, {
+          cwd: secondRoot,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        });
+      git2(["init"]);
+      git2(["config", "user.email", "test@example.com"]);
+      git2(["config", "user.name", "Test User"]);
+      git2(["config", "commit.gpgsign", "false"]);
+      writeFile(secondRoot, "other.txt", "second-head\n");
+      git2(["add", "other.txt"]);
+      git2(["commit", "-m", "second initial"]);
+      writeFile(secondRoot, "other.txt", "second-dirty\n");
+
+      const multiContext = {
+        workspace: new Workspace(root, [secondRoot]),
+        config: { shellTimeoutMs: 5000, webSearchUrl: "" },
+        signal: new AbortController().signal,
+      };
+      const otherPath = path.join(secondRoot, "other.txt");
+      const multiEditsOk = await executeTool(
+        "apply_patch",
+        { edits: [{ path: otherPath, old_string: "second-head", new_string: "SECOND-HEAD" }], dry_run: true, rev: "HEAD" },
+        multiContext,
+      );
+      assert.equal(multiEditsOk.isError, false, multiEditsOk.output);
+      assert.equal(readFile(secondRoot, "other.txt"), "second-dirty\n");
+    } finally {
+      removeDir(secondRoot);
+    }
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("apply_patch dry_run runs as read-only in the agent loop without permission prompts and works in plan mode", async () => {
+  const root = tempDir("apply-patch-dry-run-agent");
+  const dataDir = tempDir("apply-patch-dry-run-data");
+  try {
+    writeFile(root, "file.txt", "before\n");
+    const patch = ["--- a/file.txt", "+++ b/file.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
+    const badPatch = ["--- a/file.txt", "+++ b/file.txt", "@@ -1 +1 @@", "-wrong", "+after", ""].join("\n");
+
+    const store = new SessionStore(dataDir);
+    const core = new HarnessCore({
+      baseUrl: "http://127.0.0.1:1",
+      apiKey: "test",
+      model: "fake-model",
+      reasoningEffort: "off",
+      compactionModel: [],
+      compactionModels: {},
+      modelRoles: {},
+      compactionEffort: "inherit",
+      modelEfforts: {},
+      autoCompact: false,
+      precomputeCompaction: false,
+      maxSteps: 4,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      trustedExtensionDirs: [],
+      fullAccess: false,
+      debug: false,
+    }, store);
+
+    const session = await core.newSession(root, [], undefined, { fullAccess: false, persist: false });
+    session.planMode = true;
+    const planToolDefs = core.rt.context.sessionTools(session);
+    const planApplyPatch = planToolDefs.find((tool) => tool.function.name === "apply_patch");
+    assert.ok(planApplyPatch, "apply_patch should be offered to the model in plan mode for dry-run checks");
+    assert.match(planApplyPatch.function.description, /dry_run: true/);
+    assert.equal(
+      toolBatchInfo(session, { id: "c1", name: "apply_patch", arguments: JSON.stringify({ patch, dry_run: true }) }).kind,
+      "read",
+    );
+    assert.equal(
+      toolBatchInfo(session, { id: "c2", name: "apply_patch", arguments: JSON.stringify({ patch }) }).kind,
+      "edit",
+    );
+
+    const events = [];
+    let permissionCalls = 0;
+    const host = {
+      emit: async (event) => {
+        events.push(event);
+      },
+      requestPermission: async () => {
+        permissionCalls += 1;
+        return "deny";
+      },
+    };
+
+    const signal = new AbortController().signal;
+    // Dry-run succeeds in plan mode without requesting permission
+    const okOut = await core.rt.toolRunner.runToolCall(
+      session,
+      { id: "call_ok", name: "apply_patch", arguments: JSON.stringify({ patch, dry_run: true }) },
+      host,
+      signal,
+      [],
+      [],
+    );
+    assert.match(okOut, /Dry run passed/);
+    assert.equal(permissionCalls, 0);
+    assert.equal(readFile(root, "file.txt"), "before\n");
+
+    // Normal apply_patch is still blocked in plan mode
+    const blockedOut = await core.rt.toolRunner.runToolCall(
+      session,
+      { id: "call_blocked", name: "apply_patch", arguments: JSON.stringify({ patch }) },
+      host,
+      signal,
+      [],
+      [],
+    );
+    assert.match(blockedOut, /Plan mode is read only/);
+    assert.equal(permissionCalls, 0);
+
+    // Mismatched dry-run emits normal dry-run tool_call title and fails cleanly without permission prompt
+    const failOut = await core.rt.toolRunner.runToolCall(
+      session,
+      { id: "call_fail", name: "apply_patch", arguments: JSON.stringify({ patch: badPatch, dry_run: true }) },
+      host,
+      signal,
+      [],
+      [],
+    );
+    assert.match(failOut, /does not match/);
+    assert.equal(permissionCalls, 0);
+    const failCallEvent = events.find((e) => e.type === "tool_call" && e.toolCallId === "call_fail");
+    assert.ok(failCallEvent);
+    assert.match(failCallEvent.title, /Dry-run patch/);
+    assert.equal(failCallEvent.kind, "read");
+  } finally {
+    removeDir(root);
+    removeDir(dataDir);
   }
 });

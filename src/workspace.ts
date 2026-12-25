@@ -185,6 +185,29 @@ export class Workspace {
     });
   }
 
+  resolveLexical(inputPath: string, mode: "read" | "write" = "read"): string {
+    if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
+      throw new WorkspaceError("Path is required.");
+    }
+    if (inputPath.includes("\0")) {
+      throw new WorkspaceError("Path contains a NUL byte.");
+    }
+    const candidate = path.isAbsolute(inputPath)
+      ? path.resolve(inputPath)
+      : path.resolve(this.cwd, inputPath);
+    if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
+      throw new WorkspaceError(
+        `Path is outside the workspace roots (${mode}): ${inputPath}`,
+      );
+    }
+    if (!this.allowOutsideRoots && !this.contains(candidate)) {
+      throw new WorkspaceError(
+        `Path is outside the workspace roots (${mode}): ${inputPath}`,
+      );
+    }
+    return candidate;
+  }
+
   resolve(inputPath: string, mode: "read" | "write" = "read"): string {
     if (typeof inputPath !== "string" || inputPath.trim().length === 0) {
       throw new WorkspaceError("Path is required.");

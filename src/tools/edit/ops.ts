@@ -8,6 +8,7 @@ import type { Workspace } from "../../workspace.js";
 import { readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
 import { readExistingSnapshotIfPresent } from "../read/common.js";
+import { createGitRevisionRepoResolver, readGitRevisionTextFile } from "../git/exec.js";
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile, renameWithWindowsRetry, writeTextFileAtomic } from "./atomic.js";
 import { formatEditNotFoundHint } from "./hint.js";
 
@@ -597,17 +598,40 @@ export function parseEditSpecs(raw: unknown): EditSpec[] {
   });
 }
 
-export async function toolEditBatch(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
+export async function toolEditBatch(
+  args: Record<string, unknown>,
+  context: ToolContext,
+  options: { dryRun?: boolean; rev?: string } = {},
+): Promise<PreparedEdit> {
+  const dryRun = options.dryRun === true;
+  const rev = options.rev;
   const edits = parseEditSpecs(args.edits);
+  const resolveMode = dryRun ? "read" : "write";
+  const resolvedEdits = edits.map((edit) => {
+    const filePath =
+      dryRun && rev !== undefined
+        ? context.workspace.resolveLexical(edit.path, "read")
+        : context.workspace.resolve(edit.path, resolveMode);
+    return { edit, filePath, displayPath: context.workspace.display(filePath) };
+  });
+
+  const timeoutMs = Math.min(context.config.shellTimeoutMs, 60_000);
+  const resolveRepoForFile =
+    dryRun && rev !== undefined
+      ? createGitRevisionRepoResolver(context.workspace, rev, context.signal, timeoutMs)
+      : undefined;
+
   const pending = new Map<string, PendingFileWrite>();
   let totalReplacements = 0;
-  for (let index = 0; index < edits.length; index++) {
-    const edit = edits[index]!;
-    const filePath = context.workspace.resolve(edit.path, "write");
-    const displayPath = context.workspace.display(filePath);
+  for (let index = 0; index < resolvedEdits.length; index++) {
+    const { edit, filePath, displayPath } = resolvedEdits[index]!;
+    const displayTarget = rev === undefined ? displayPath : `${displayPath} @ ${rev}`;
     let file = pending.get(filePath);
     if (file === undefined) {
-      const { text: original, bytes: originalBytes, convertedFrom } = await readExistingTextFile(filePath, displayPath);
+      const { text: original, bytes: originalBytes, convertedFrom } =
+        dryRun && rev !== undefined
+          ? await readGitRevisionTextFile(await resolveRepoForFile!(filePath), rev, filePath, displayPath, context.signal, timeoutMs)
+          : await readExistingTextFile(filePath, displayPath);
       file = {
         filePath,
         original,
@@ -626,13 +650,13 @@ export async function toolEditBatch(args: Record<string, unknown>, context: Tool
       const hint = formatEditNotFoundHint(file.text, edit.oldString);
       throw new Error(
         hint === undefined
-          ? `Edit ${index + 1} failed: old_string was not found in ${displayPath}.`
-          : `Edit ${index + 1} failed: old_string was not found in ${displayPath}. ${hint}`,
+          ? `Edit ${index + 1} failed: old_string was not found in ${displayTarget}.`
+          : `Edit ${index + 1} failed: old_string was not found in ${displayTarget}. ${hint}`,
       );
     }
     if (positions.length > 1 && !edit.replaceAll) {
       throw new Error(
-        `Edit ${index + 1} failed: old_string matched ${positions.length} times in ${displayPath}. Include more context or set replace_all to true.`,
+        `Edit ${index + 1} failed: old_string matched ${positions.length} times in ${displayTarget}. Include more context or set replace_all to true.`,
       );
     }
     const replacements = edit.replaceAll ? positions.length : 1;
@@ -648,6 +672,39 @@ export async function toolEditBatch(args: Record<string, unknown>, context: Tool
     totalReplacements += replacements;
   }
   const files = [...pending.values()];
+  if (dryRun) {
+    const targetLabel = rev === undefined ? "working tree" : rev;
+    const result = buildBatchResult(
+      context,
+      files,
+      [
+        `Dry run passed (no files written; target: ${targetLabel}): ${totalReplacements} edit(s) across ${files.length} file(s):`,
+        ...files.map(
+          (file) =>
+            `- ${context.workspace.display(file.filePath)}: ${file.replacements} replacement(s)${file.convertedFrom === undefined ? "" : ` (would convert from ${file.convertedFrom} to UTF-8)`}`,
+        ),
+      ],
+      {
+        dryRun: true,
+        appliesCleanly: true,
+        ...(rev === undefined ? {} : { rev }),
+        edits: edits.length,
+        replacements: totalReplacements,
+        files: files.map((file) => ({
+          path: file.filePath,
+          replacements: file.replacements,
+          ...(file.convertedFrom === undefined ? {} : { convertedFrom: file.convertedFrom }),
+        })),
+      },
+    );
+    return {
+      result: {
+        ...result,
+        acpContent: [...textContent(result.output), ...(result.acpContent ?? [])],
+      },
+      async commit() {},
+    };
+  }
   const result = buildBatchResult(
     context,
     files,

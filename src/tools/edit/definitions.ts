@@ -151,7 +151,7 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "apply_patch",
       description:
-        "Apply a unified diff patch to one or more files in one permission-gated operation. Provide either patch text or an edits array. All changes are validated before writing.",
+        "Apply a unified diff patch to one or more files in one permission-gated operation, or validate it without writing using dry_run: true (optionally against a git revision via rev). Provide either patch text or an edits array. All changes are validated before writing.",
       parameters: {
         type: "object",
         properties: {
@@ -174,6 +174,16 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
               required: ["path", "old_string", "new_string"],
               additionalProperties: false,
             },
+          },
+          dry_run: {
+            type: "boolean",
+            description:
+              "Validate whether the patch or edits apply cleanly without writing any files or requiring edit approval. Defaults to false.",
+          },
+          rev: {
+            type: "string",
+            description:
+              "Optional git revision (e.g. HEAD, main, commit SHA) to validate against instead of the working tree. Requires dry_run: true.",
           },
         },
         additionalProperties: false,

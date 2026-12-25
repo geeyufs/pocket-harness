@@ -6,7 +6,7 @@ import { abortError, throwIfAborted } from "../../abort.js";
 import { buildChildEnv } from "../../config.js";
 import { findExecutableOnPath } from "../../shell.js";
 import type { Workspace } from "../../workspace.js";
-import { booleanArg, decodeChunk, DEFAULT_GIT_LOG_LIMIT, DEFAULT_READ_LINES, INSPECT_GIT_ACTIONS, type InspectGitAction, integerArg, MAX_GIT_DIFF_BYTES, MAX_GIT_LOG_LIMIT, MAX_READ_LINES, requiredString, STRICT_UTF8_DECODER, stringArg, ToolInputError } from "../common.js";
+import { booleanArg, decodeChunk, decodeTextBuffer, DEFAULT_GIT_LOG_LIMIT, DEFAULT_READ_LINES, INSPECT_GIT_ACTIONS, type InspectGitAction, integerArg, MAX_EDIT_FILE_BYTES, MAX_GIT_DIFF_BYTES, MAX_GIT_LOG_LIMIT, MAX_READ_LINES, requiredString, STRICT_UTF8_DECODER, stringArg, ToolInputError } from "../common.js";
 import { mergeChildEnv, terminateProcessTree } from "../shell/process.js";
 import { getEnvCaseInsensitive, resolveRealPathOrNearestAncestor } from "../shell/script.js";
 
@@ -21,7 +21,7 @@ interface ParsedInspectGitArgs {
   limit: number;
 }
 
-function parseGitRevisionArg(value: string | undefined, name: string, required: boolean): string | undefined {
+export function parseGitRevisionArg(value: string | undefined, name: string, required: boolean): string | undefined {
   if (value === undefined) {
     if (required) throw new ToolInputError(`Argument "${name}" is required for this action.`);
     return undefined;
@@ -306,6 +306,20 @@ export function toGitRepoRelativePath(repoRoot: string, resolvedTarget: string):
   return exactRel.split(path.sep).join("/");
 }
 
+export function toGitRepoRelativePathLexical(repoRoot: string, lexicalTarget: string): string {
+  const realRoot = resolveRealPathOrNearestAncestor(repoRoot);
+  const resolvedTarget = path.resolve(lexicalTarget);
+  const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+  const normTarget = process.platform === "win32" ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const rel = path.relative(normRoot, normTarget);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Path ${lexicalTarget} is outside the git repository root (${realRoot}).`);
+  }
+  if (rel === "") return ".";
+  const exactRel = path.relative(realRoot, resolvedTarget);
+  return exactRel.split(path.sep).join("/");
+}
+
 export async function resolveGitRepoInfo(
   cwd: string,
   signal: AbortSignal,
@@ -330,6 +344,122 @@ export async function resolveGitRepoInfo(
   const repoRoot = path.resolve(parts[0]!);
   const gitDir = path.isAbsolute(parts[1]!) ? parts[1]! : path.resolve(cwd, parts[1]!);
   return { repoRoot, gitDir };
+}
+
+export async function verifyGitRevisionTree(
+  repoRoot: string,
+  rev: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  const verified = await runGitCommand(
+    ["rev-parse", "--verify", "--quiet", `${rev}^{tree}`],
+    repoRoot,
+    signal,
+    { timeoutMs, maxStdoutBytes: 1024 },
+  );
+  if (verified.exitCode !== 0) {
+    throw new Error(verified.stderr || `Git revision "${rev}" was not found.`);
+  }
+}
+
+export interface GitTreeEntry {
+  mode: string;
+  type: string;
+  objectId: string;
+  path: string;
+}
+
+export async function lookupGitTreeEntry(
+  repoRoot: string,
+  rev: string,
+  repoRelPath: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<GitTreeEntry | undefined> {
+  const listed = await runGitCommand(
+    ["--literal-pathspecs", "ls-tree", "-z", rev, "--", repoRelPath],
+    repoRoot,
+    signal,
+    { timeoutMs, maxStdoutBytes: 64 * 1024 },
+  );
+  if (listed.exitCode !== 0) {
+    throw new Error(listed.stderr || `Could not inspect ${repoRelPath} at revision ${rev}.`);
+  }
+  for (const rawEntry of splitBufferOnNul(listed.stdout)) {
+    if (rawEntry.byteLength === 0) continue;
+    const entryText = rawEntry.toString("utf8");
+    const tabIndex = entryText.indexOf("\t");
+    if (tabIndex < 0) continue;
+    const entryPath = entryText.slice(tabIndex + 1);
+    if (entryPath !== repoRelPath) continue;
+    const meta = entryText.slice(0, tabIndex).split(" ");
+    if (meta.length < 3) continue;
+    return {
+      mode: meta[0]!,
+      type: meta[1]!,
+      objectId: meta[2]!,
+      path: entryPath,
+    };
+  }
+  return undefined;
+}
+
+export async function readGitBlob(
+  repoRoot: string,
+  objectId: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  maxBytes: number,
+): Promise<{ bytes: Buffer; truncated: boolean }> {
+  const shown = await runGitCommand(
+    ["cat-file", "blob", objectId],
+    repoRoot,
+    signal,
+    { timeoutMs, maxStdoutBytes: maxBytes + 1 },
+  );
+  if (shown.exitCode !== 0) {
+    throw new Error(shown.stderr || `Could not read git blob ${objectId}.`);
+  }
+  return {
+    bytes: shown.stdout,
+    truncated: shown.stdoutTruncated || shown.stdout.byteLength > maxBytes,
+  };
+}
+
+export async function readGitRevisionTextFile(
+  repoRoot: string,
+  rev: string,
+  filePath: string,
+  displayPath: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<{ text: string; bytes: Buffer; convertedFrom?: string }> {
+  const repoRel = toGitRepoRelativePathLexical(repoRoot, filePath);
+  if (repoRel === ".") {
+    throw new Error("Patch target must refer to a file, not the repository root.");
+  }
+  const entry = await lookupGitTreeEntry(repoRoot, rev, repoRel, signal, timeoutMs);
+  if (entry === undefined) {
+    throw new Error(`File not found at ${rev}: ${displayPath}.`);
+  }
+  if (entry.type === "tree") {
+    throw new Error(`${displayPath} at ${rev} is a directory, not a file.`);
+  }
+  if (entry.mode === "120000") {
+    throw new Error(`${displayPath} at ${rev} is a symbolic link, not a regular file.`);
+  }
+  if (entry.type !== "blob") {
+    throw new Error(`${displayPath} at ${rev} is a git ${entry.type}, not a file.`);
+  }
+  const { bytes, truncated } = await readGitBlob(repoRoot, entry.objectId, signal, timeoutMs, MAX_EDIT_FILE_BYTES);
+  if (truncated) {
+    throw new Error(
+      `${displayPath} at ${rev} is too large to read for editing (limit ${MAX_EDIT_FILE_BYTES} bytes).`,
+    );
+  }
+  const { text, convertedFrom } = decodeTextBuffer(bytes, `${displayPath} @ ${rev}`);
+  return { text, bytes, ...(convertedFrom === undefined ? {} : { convertedFrom }) };
 }
 
 export function workspaceScopePathsForRepo(workspace: Workspace, repoRoot: string): string[] | undefined {
@@ -462,6 +592,64 @@ export function nearestExistingDir(target: string): string {
       current = parent;
     }
   }
+}
+
+export function nearestNonSymlinkExistingDir(workspace: Workspace, target: string): string {
+  const resolved = path.resolve(target);
+  const normTarget = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  let bestRoot: string | undefined;
+  for (const root of workspace.roots) {
+    const normRoot = process.platform === "win32" ? root.toLowerCase() : root;
+    const rel = path.relative(normRoot, normTarget);
+    if (rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))) {
+      if (bestRoot === undefined || root.length > bestRoot.length) {
+        bestRoot = root;
+      }
+    }
+  }
+  if (bestRoot === undefined) {
+    return nearestExistingDir(resolved);
+  }
+  const targetDir = path.dirname(resolved);
+  const relDir = path.relative(bestRoot, targetDir);
+  if (relDir === "" || relDir === ".." || relDir.startsWith(`..${path.sep}`) || path.isAbsolute(relDir)) {
+    return bestRoot;
+  }
+  let current = bestRoot;
+  for (const part of relDir.split(path.sep)) {
+    if (part.length === 0 || part === ".") continue;
+    const next = path.join(current, part);
+    const stat = fs.lstatSync(next, { throwIfNoEntry: false });
+    if (stat === undefined || stat.isSymbolicLink() || !stat.isDirectory()) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
+export function createGitRevisionRepoResolver(
+  workspace: Workspace,
+  rev: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): (filePath: string) => Promise<string> {
+  const repoByLookupDir = new Map<string, string>();
+  const verifiedRepos = new Set<string>();
+  return async (filePath: string): Promise<string> => {
+    const lookupDir = nearestNonSymlinkExistingDir(workspace, filePath);
+    let repoRoot = repoByLookupDir.get(lookupDir);
+    if (repoRoot === undefined) {
+      const repoInfo = await resolveGitRepoInfo(lookupDir, signal, timeoutMs);
+      repoRoot = repoInfo.repoRoot;
+      repoByLookupDir.set(lookupDir, repoRoot);
+    }
+    if (!verifiedRepos.has(repoRoot)) {
+      await verifyGitRevisionTree(repoRoot, rev, signal, timeoutMs);
+      verifiedRepos.add(repoRoot);
+    }
+    return repoRoot;
+  };
 }
 
 interface ConflictHunk {

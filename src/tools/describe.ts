@@ -7,7 +7,7 @@ import { parseListDirArgs } from "./read/listDir.js";
 import { parseSearchFilesArgs } from "./search/args.js";
 import { parseGlobArgs } from "./search/glob.js";
 import { describeFileOperation, parseEditSpecs } from "./edit/ops.js";
-import { parseUnifiedPatch } from "./edit/patch.js";
+import { parseApplyPatchOptions, parseUnifiedPatch } from "./edit/patch.js";
 import { parseScriptLanguageArg } from "./shell/process.js";
 import { parseShellOutputArgs } from "./shell/jobs.js";
 import { parseInspectGitArgs } from "./git/exec.js";
@@ -363,20 +363,30 @@ export function describeToolCall(
       };
     }
     case "apply_patch": {
+      const { dryRun, rev } = parseApplyPatchOptions(args);
       const hasPatch = args.patch !== undefined;
       const hasEdits = args.edits !== undefined;
       if (hasPatch === hasEdits) {
         throw new ToolInputError('Provide either "patch" or "edits", not both.');
       }
+      const resolveMode = dryRun ? "read" : "write";
+      const resolveTarget = (target: string): string =>
+        dryRun && rev !== undefined
+          ? workspace.resolveLexical(target, "read")
+          : workspace.resolve(target, resolveMode);
+      const revSuffix = rev === undefined ? "" : ` @ ${rev}`;
       if (hasEdits) {
         const edits = parseEditSpecs(args.edits).map((edit) => ({
           ...edit,
-          absolutePath: workspace.resolve(edit.path, "write"),
+          absolutePath: resolveTarget(edit.path),
         }));
+        const uniqueCount = new Set(edits.map((edit) => edit.absolutePath)).size;
         return {
           name,
-          title: `Apply edits to ${new Set(edits.map((edit) => edit.absolutePath)).size} file(s)`,
-          kind: "edit",
+          title: dryRun
+            ? `Dry-run edits on ${uniqueCount} file(s)${revSuffix}`
+            : `Apply edits to ${uniqueCount} file(s)`,
+          kind: dryRun ? "read" : "edit",
           rawInput: {
             edits: edits.map((edit) => ({
               path: edit.absolutePath,
@@ -384,9 +394,11 @@ export function describeToolCall(
               new_string: edit.newString,
               ...(edit.replaceAll ? { replace_all: true } : {}),
             })),
+            ...(dryRun ? { dry_run: true } : {}),
+            ...(rev === undefined ? {} : { rev }),
           },
           locations: edits.map((edit) => ({ path: edit.absolutePath })),
-          requiresPermission: true,
+          requiresPermission: !dryRun,
         };
       }
       if (typeof args.patch !== "string" || args.patch.trim().length === 0) {
@@ -396,15 +408,21 @@ export function describeToolCall(
       const paths = files.map((file) => {
         const relative = file.newPath ?? file.oldPath;
         if (relative === null) throw new ToolInputError("Patch target path is missing.");
-        return workspace.resolve(relative, "write");
+        return resolveTarget(relative);
       });
       return {
         name,
-        title: `Apply patch to ${paths.length} file(s)`,
-        kind: "edit",
-        rawInput: { patch: args.patch.slice(0, 10_000) },
+        title: dryRun
+          ? `Dry-run patch on ${paths.length} file(s)${revSuffix}`
+          : `Apply patch to ${paths.length} file(s)`,
+        kind: dryRun ? "read" : "edit",
+        rawInput: {
+          patch: args.patch.slice(0, 10_000),
+          ...(dryRun ? { dry_run: true } : {}),
+          ...(rev === undefined ? {} : { rev }),
+        },
         locations: paths.map((filePath) => ({ path: filePath })),
-        requiresPermission: true,
+        requiresPermission: !dryRun,
       };
     }
     case "shell": {

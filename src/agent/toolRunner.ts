@@ -68,7 +68,8 @@ export class ToolRunnerManager {
       return output;
     };
 
-    if (session.planMode && !PLAN_TOOLS.has(call.name)) {
+    const isReadOnlyDryRun = call.name === "apply_patch" && args.dry_run === true;
+    if (session.planMode && !PLAN_TOOLS.has(call.name) && !isReadOnlyDryRun) {
       return await emitBlockedCall(`Error: Plan mode is read only. Tool "${call.name}" is unavailable.`);
     }
     if ((session.disabledTools ?? []).includes(call.name)) {
@@ -112,7 +113,12 @@ export class ToolRunnerManager {
       if (call.name === "diff_turn" || call.name === "restore_turn") {
         edit = await prepareTurnFileTool(call.name, args, context, (id) =>
           this.rt.store.loadTurnFiles(session.id, id, toolMetadata?.turnFiles?.id));
-      } else if (fileOperation || (session.fullAccess !== true && PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name))) {
+      } else if (
+        fileOperation ||
+        (session.fullAccess !== true &&
+          PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name) &&
+          initialDescriptor?.requiresPermission !== false)
+      ) {
         edit = await prepareEdit(call.name, args, context);
       }
       editPreview = edit?.preview ?? (checkpointTool ? undefined : edit?.result.acpContent);
@@ -159,8 +165,12 @@ export class ToolRunnerManager {
       ...(locations === undefined ? {} : { locations }),
     });
 
-    if ((PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name) ||
-      descriptor.name === "restore_turn") && toolMetadata?.beforeEdit !== undefined) {
+    if (
+      descriptor.kind === "edit" &&
+      (PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name) ||
+        descriptor.name === "restore_turn") &&
+      toolMetadata?.beforeEdit !== undefined
+    ) {
       const guidance = toolMetadata.beforeEdit(descriptor);
       if (guidance.paths.length > 0) {
         toolMetadata.loadedInstructionPaths = guidance.paths;

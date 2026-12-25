@@ -53,7 +53,22 @@ export class ContextUsageManager {
   ): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
-    if (session.planMode) return builtins.filter((tool) => PLAN_TOOLS.has(tool.function.name));
+    if (session.planMode) {
+      return builtins.flatMap((tool) => {
+        if (PLAN_TOOLS.has(tool.function.name)) return [tool];
+        if (tool.function.name !== "apply_patch") return [];
+        return [
+          {
+            ...tool,
+            function: {
+              ...tool.function,
+              description:
+                "Read-only dry-run patch check in plan mode: validate whether a unified diff patch or edits array applies cleanly without writing files (optionally against a git revision via rev). Must pass dry_run: true.",
+            },
+          },
+        ];
+      });
+    }
     const bindings = allBindings.filter(
       (binding) =>
         !disabled.has(binding.modelName) &&

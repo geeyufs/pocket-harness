@@ -151,6 +151,9 @@ export function toolBatchInfo(
     try {
       const args = parseToolArguments(call.arguments);
       const descriptor = describeToolCall(call.name, args, session.workspace);
+      if (descriptor.kind === "read" && !descriptor.requiresPermission) {
+        return { kind: "read" };
+      }
       const locations = descriptor.locations ?? [];
       if (
         locations.length === 0 ||

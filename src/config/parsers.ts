@@ -4,7 +4,6 @@ import * as path from "node:path";
 import * as sea from "node:sea";
 import { fileURLToPath } from "node:url";
 import type { CompactBuffer } from "../context.js";
-import { APP_NAME } from "../version.js";
 import { type CompactionEffortSetting, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata } from "./types.js";
 
 function resolveProjectRoot(): string {
@@ -21,20 +20,8 @@ export const PROJECT_ROOT = resolveProjectRoot();
 
 export const USER_HOME_DIR = path.join(os.homedir(), ".pocket-harness");
 
-function isDirectory(dirPath: string): boolean {
-  try {
-    return fs.statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 export function resolveDefaultDataDir(homeDir: string = os.homedir()): string {
-  const newDir = path.join(homeDir, ".pocket-harness");
-  if (isDirectory(path.join(newDir, "sessions"))) return newDir;
-  const legacyDir = path.join(homeDir, APP_NAME);
-  if (isDirectory(path.join(legacyDir, "sessions"))) return legacyDir;
-  return newDir;
+  return path.join(homeDir, ".pocket-harness");
 }
 
 export function parseBoolean(value: string): boolean | undefined {

@@ -9,10 +9,7 @@ export class SessionStorePaths {
 
   async ensureSessionsDirAsync(): Promise<void> {
     if (this.rt.sessionsDirReady) return;
-    const created = await fs.promises.mkdir(this.rt.sessionsDir, { recursive: true });
-    if (created !== undefined) {
-      await this.rt.summaries.markSubagentIndexReadyAsync().catch(() => {});
-    }
+    await fs.promises.mkdir(this.rt.sessionsDir, { recursive: true });
     this.rt.sessionsDirReady = true;
   }
 

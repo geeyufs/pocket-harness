@@ -87,8 +87,7 @@ export function registerLifecycleHandlers(app: acp.AgentApp, ctx: AcpAppContext)
             ? { _meta: { corrupt: true, error: session.error } }
             : {}),
         }));
-        // Numeric legacy offsets still apply to a fresh listing.
-        if (offset + SESSION_LIST_PAGE_SIZE < all.length) {
+        if (all.length > SESSION_LIST_PAGE_SIZE) {
           if (sessionListSnapshots.size >= SESSION_LIST_SNAPSHOT_LIMIT) {
             sessionListSnapshots.delete(sessionListSnapshots.keys().next().value!);
           }

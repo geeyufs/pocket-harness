@@ -382,18 +382,9 @@ export class SessionStoreSummaries {
     return sessions;
   }
 
-  async markSubagentIndexReadyAsync(): Promise<void> {
-    await fs.promises.mkdir(this.rt.subagentIndexDir, { recursive: true });
-    await fs.promises.writeFile(path.join(this.rt.subagentIndexDir, ".ready-v2"), "", { flag: "a", mode: 0o600 });
-  }
-
   async addSubagentIndexEntryAsync(parentId: string | undefined, id: string): Promise<void> {
     if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
-    await this.writeSubagentIndexMarkerAsync(parentId, id);
-  }
-
-  async writeSubagentIndexMarkerAsync(group: string, id: string): Promise<void> {
-    const directory = path.join(this.rt.subagentIndexDir, group);
+    const directory = path.join(this.rt.subagentIndexDir, parentId);
     const marker = path.join(directory, id);
     await fs.promises.mkdir(directory, { recursive: true });
     await fs.promises.writeFile(marker, "", { flag: "a", mode: 0o600 });
@@ -410,22 +401,6 @@ export class SessionStoreSummaries {
     await fs.promises.unlink(path.join(this.rt.subagentIndexDir, parentId, id)).catch(() => {});
   }
 
-  async initializeSubagentIndexAsync(): Promise<void> {
-    try {
-      await fs.promises.access(path.join(this.rt.subagentIndexDir, ".ready-v2"));
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    // Legacy sessions predate the index. Concurrent saves write their entries
-    // before committing the session, and concurrent migrations are idempotent.
-    for (const session of await this.rt.listAsync()) {
-      await this.addSubagentIndexEntryAsync(session.subagentParentSessionId, session.id);
-      if (session.corrupt === true) await this.writeSubagentIndexMarkerAsync(".unresolved", session.id);
-    }
-    await this.markSubagentIndexReadyAsync();
-  }
-
   async readSubagentIndexGroupAsync(group: string): Promise<string[]> {
     try {
       const names = await fs.promises.readdir(path.join(this.rt.subagentIndexDir, group));
@@ -439,28 +414,12 @@ export class SessionStoreSummaries {
   async listSubagentSessionsAsync(parentId: string): Promise<SessionSummary[]> {
     if (!SESSION_ID_PATTERN.test(parentId)) return [];
     let ids: string[];
-    let unresolved: Set<string>;
     try {
-      this.rt.subagentIndexInitialization ??= this.initializeSubagentIndexAsync().finally(() => {
-        this.rt.subagentIndexInitialization = undefined;
-      });
-      await this.rt.subagentIndexInitialization;
-      // Read unresolved IDs first so concurrent repair cannot move an ID past both reads.
-      unresolved = new Set(await this.readSubagentIndexGroupAsync(".unresolved"));
       ids = await this.readSubagentIndexGroupAsync(parentId);
     } catch {
       return (await this.rt.listAsync()).filter((session) => session.subagentParentSessionId === parentId);
     }
-    const summaries = await this.listSummariesAsync([...new Set([...ids, ...unresolved])]);
-    for (const session of summaries) {
-      if (!unresolved.has(session.id) || session.corrupt === true) continue;
-      try {
-        await this.addSubagentIndexEntryAsync(session.subagentParentSessionId, session.id);
-        await fs.promises.unlink(path.join(this.rt.subagentIndexDir, ".unresolved", session.id));
-      } catch {
-        // Retry the repair on a later lookup if the marker could not be moved.
-      }
-    }
+    const summaries = await this.listSummariesAsync(ids);
     return summaries.filter((session) => session.subagentParentSessionId === parentId);
   }
 

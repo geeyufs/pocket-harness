@@ -297,4 +297,4 @@ export const SESSION_LIST_SNAPSHOT_LIMIT = 8;
 
 export const SESSION_LIST_SNAPSHOT_TTL_MS = 2 * 60_000;
 
-export const SESSION_LIST_CURSOR = /^(?:([0-9a-f]{32}):)?([0-9]+)$/u;
+export const SESSION_LIST_CURSOR = /^([0-9a-f]{32}):([0-9]+)$/u;

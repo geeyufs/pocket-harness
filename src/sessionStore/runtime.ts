@@ -22,7 +22,6 @@ export interface SessionStoreRuntime {
   readonly sessionOpQueues: Map<string, Promise<void>>;
   readonly deleteEpochs: Map<string, number>;
   sessionsDirReady: boolean;
-  subagentIndexInitialization: Promise<void> | undefined;
   readonly paths: SessionStorePaths;
   readonly attachments: SessionStoreAttachments;
   readonly cursors: SessionStoreCursors;

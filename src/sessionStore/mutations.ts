@@ -42,7 +42,6 @@ export class SessionStoreMutations {
         }
         await Promise.all([
           this.rt.summaries.removeSubagentIndexEntryAsync(parentId, id),
-          fs.promises.unlink(path.join(this.rt.subagentIndexDir, ".unresolved", id)).catch(() => {}),
           fs.promises.rm(path.join(this.rt.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
           fs.promises.rm(this.rt.paths.cursorChunkDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.rt.paths.attachmentDir(id), { recursive: true, force: true }),

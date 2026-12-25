@@ -439,9 +439,13 @@ test("ACP session/list reuses filtered listings between pages and session/load c
     assert.equal(refreshedSecond.sessions[0].sessionId, second.sessions[1].sessionId);
     assert.equal(scans.mock.callCount(), 2);
     await assert.rejects(list(first.nextCursor, "only"), /Restart from the first page/u);
+    await assert.rejects(list("0"), /Invalid session list cursor/u);
+    await assert.rejects(list("50"), /Invalid session list cursor/u);
     await assert.rejects(list("9007199254740992"), /Invalid session list cursor/u);
-    assert.deepEqual((await list("50")).sessions, refreshedSecond.sessions);
-    assert.equal(scans.mock.callCount(), 3);
+    await assert.rejects(list(""), /Invalid session list cursor/u);
+    await assert.rejects(list(":50"), /Invalid session list cursor/u);
+    await assert.rejects(list(`${first.nextCursor.split(":")[0]}:9007199254740992`), /Invalid session list cursor/u);
+    assert.equal(scans.mock.callCount(), 2);
     for (let i = 0; i < 7; i++) await list();
     await assert.rejects(list(first.nextCursor), /Restart from the first page/u);
     const oldestRemaining = await list();

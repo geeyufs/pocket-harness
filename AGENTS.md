@@ -6,7 +6,7 @@
 
 ## Logging
 
-- User logs are stored in the configured `dataDir` (default `~/pocket-harness`, configurable via `dataDir` / `POCKET_HARNESS_DATA_DIR`) and are only written when their respective toggle is enabled (both default to `false`).
+- User logs are stored in the configured `dataDir` (default `~/.pocket-harness`, configurable via `dataDir` / `POCKET_HARNESS_DATA_DIR`) and are only written when their respective toggle is enabled (both default to `false`).
 - `debug.log` (`debug` / `POCKET_HARNESS_DEBUG`, also mirrored to stderr): app startup, model catalog fetches, MCP connections/requests, and ACP protocol/transport diagnostics.
 - `sessions.log` (`sessionsLog` / `POCKET_HARNESS_SESSIONS_LOG`, file-only): conversation and agent work — session setup, turns, tools, model HTTP/stream timings, retries, and `[TOKENS]` lines containing privacy-safe request prefix fingerprints and per-call token/cache hit summaries (leading with `hit=...% in=... cached=... uncached=... out=...`).
 

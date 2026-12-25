@@ -38,7 +38,6 @@ class SessionStoreRuntimeImpl implements SessionStoreRuntime {
   readonly sessionOpQueues = new Map<string, Promise<void>>();
   readonly deleteEpochs = new Map<string, number>();
   sessionsDirReady = false;
-  subagentIndexInitialization: Promise<void> | undefined;
   readonly paths: SessionStorePaths;
   readonly attachments: SessionStoreAttachments;
   readonly cursors: SessionStoreCursors;

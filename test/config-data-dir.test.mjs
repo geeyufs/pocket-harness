@@ -39,13 +39,12 @@ test("JSON dataDir is honored, validated, and overridden by the environment", as
     assert.notEqual(skipped.config.model, "file-model");
     assert.equal(skipped.config.dataDir, path.join(home, ".pocket-harness"));
 
-    // A git clone at ~/pocket-harness without a sessions subfolder still uses ~/.pocket-harness.
+    // Existing ~/pocket-harness/.git or ~/pocket-harness/sessions does not trigger legacy fallback; always defaults to ~/.pocket-harness.
     fs.mkdirSync(path.join(home, "pocket-harness", ".git"), { recursive: true });
     assert.equal(run({ POCKET_HARNESS_NO_CONFIG: "1" }).config.dataDir, path.join(home, ".pocket-harness"));
 
-    // Existing ~/pocket-harness/sessions is preserved until ~/.pocket-harness/sessions exists.
     fs.mkdirSync(path.join(home, "pocket-harness", "sessions"), { recursive: true });
-    assert.equal(run({ POCKET_HARNESS_NO_CONFIG: "1" }).config.dataDir, path.join(home, "pocket-harness"));
+    assert.equal(run({ POCKET_HARNESS_NO_CONFIG: "1" }).config.dataDir, path.join(home, ".pocket-harness"));
 
     fs.mkdirSync(path.join(home, ".pocket-harness", "sessions"), { recursive: true });
     assert.equal(run({ POCKET_HARNESS_NO_CONFIG: "1" }).config.dataDir, path.join(home, ".pocket-harness"));

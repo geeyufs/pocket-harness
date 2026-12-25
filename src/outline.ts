@@ -27,6 +27,8 @@ export interface OutlineEntry {
   /** 1-based inclusive end line of this symbol's scope (equals line for single-line / bodyless declarations) */
   endLine: number;
   kind: string;
+  /** Declaration/heading identifier name when available */
+  name?: string;
   /** Cleaned declaration/heading signature */
   signature: string;
   /** Leading indentation in columns (tabs = 2 spaces) */
@@ -703,7 +705,7 @@ const MD_HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/;
 const YAML_KEY_RE = /^([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)*)\s*:(?:\s|$)/;
 const TOML_SECTION_RE = /^(\[\[?[^\]]+\]\]?)\s*(?:#.*)?$/;
 
-function matchTsJs(trimmed: string, indent: number): { kind: string; signature: string } | undefined {
+function matchTsJs(trimmed: string, indent: number): { kind: string; name: string; signature: string } | undefined {
   const decl = TS_JS_DECL_RE.exec(trimmed);
   if (decl !== null) {
     const rawKind = decl[1]!;
@@ -711,69 +713,88 @@ function matchTsJs(trimmed: string, indent: number): { kind: string; signature: 
       return undefined;
     }
     const kind = rawKind.startsWith("function") ? "function" : rawKind.includes("enum") ? "enum" : rawKind;
-    return { kind, signature: cleanSignature(trimmed) };
+    return { kind, name: decl[2]!, signature: cleanSignature(trimmed) };
   }
   if (indent === 0) {
     const arrow = TS_JS_ARROW_RE.exec(trimmed);
     if (arrow !== null) {
-      return { kind: "function", signature: cleanSignature(trimmed) };
+      return { kind: "function", name: arrow[1]!, signature: cleanSignature(trimmed) };
     }
   }
   if (indent > 0) {
     const method = TS_JS_METHOD_RE.exec(trimmed);
     if (method !== null && !CONTROL_KEYWORDS.has(method[1]!)) {
-      return { kind: "method", signature: cleanSignature(trimmed) };
+      return { kind: "method", name: method[1]!, signature: cleanSignature(trimmed) };
     }
   }
   return undefined;
 }
 
-function matchGo(trimmed: string): { kind: string; signature: string } | undefined {
-  if (GO_FUNC_RE.test(trimmed)) return { kind: "function", signature: cleanSignature(trimmed) };
+function matchGo(trimmed: string): { kind: string; name: string; signature: string } | undefined {
+  const fnMatch = GO_FUNC_RE.exec(trimmed);
+  if (fnMatch !== null) return { kind: "function", name: fnMatch[1]!, signature: cleanSignature(trimmed) };
   const typeMatch = GO_TYPE_RE.exec(trimmed);
-  if (typeMatch !== null) return { kind: typeMatch[2]!, signature: cleanSignature(trimmed) };
+  if (typeMatch !== null) return { kind: typeMatch[2]!, name: typeMatch[1]!, signature: cleanSignature(trimmed) };
   return undefined;
 }
 
-function matchRust(trimmed: string): { kind: string; signature: string } | undefined {
-  if (RUST_FN_RE.test(trimmed)) return { kind: "function", signature: cleanSignature(trimmed) };
+function extractRustImplName(signature: string): string {
+  const forMatch = /\bfor\s+([A-Za-z_][\w:]*)/.exec(signature);
+  if (forMatch !== null) return forMatch[1]!;
+  const directMatch = /\bimpl(?:\s*<[^>]*>)?\s+([A-Za-z_][\w:]*)/.exec(signature);
+  if (directMatch !== null) return directMatch[1]!;
+  return signature;
+}
+
+function matchRust(trimmed: string): { kind: string; name: string; signature: string } | undefined {
+  const fnMatch = RUST_FN_RE.exec(trimmed);
+  if (fnMatch !== null) return { kind: "function", name: fnMatch[1]!, signature: cleanSignature(trimmed) };
   const item = RUST_ITEM_RE.exec(trimmed);
-  if (item !== null) return { kind: item[1]!, signature: cleanSignature(trimmed) };
-  if (RUST_IMPL_RE.test(trimmed)) return { kind: "impl", signature: cleanSignature(trimmed) };
+  if (item !== null) return { kind: item[1]!, name: item[2]!, signature: cleanSignature(trimmed) };
+  if (RUST_IMPL_RE.test(trimmed)) {
+    const signature = cleanSignature(trimmed);
+    return { kind: "impl", name: extractRustImplName(signature), signature };
+  }
   return undefined;
 }
 
-function matchC(trimmed: string, nextLineStartsWithBrace: boolean): { kind: string; signature: string } | undefined {
+function matchC(trimmed: string, nextLineStartsWithBrace: boolean): { kind: string; name: string; signature: string } | undefined {
   const typeMatch = C_TYPE_RE.exec(trimmed);
   if (typeMatch !== null && (!trimmed.endsWith(";") || trimmed.includes("{"))) {
-    return { kind: typeMatch[1]!.split(/\s+/)[0]!, signature: cleanSignature(trimmed) };
+    return { kind: typeMatch[1]!.split(/\s+/)[0]!, name: typeMatch[2]!, signature: cleanSignature(trimmed) };
   }
   const fnMatch = C_FUNC_HEADER_RE.exec(trimmed);
   if (fnMatch !== null && (fnMatch[2] === "{" || nextLineStartsWithBrace)) {
-    const name = fnMatch[1]!.split("::").pop()!;
+    const fullName = fnMatch[1]!;
+    const name = fullName.split("::").pop()!;
     if (!CONTROL_KEYWORDS.has(name)) {
-      return { kind: "function", signature: cleanSignature(trimmed) };
+      return { kind: "function", name: fullName, signature: cleanSignature(trimmed) };
     }
   }
   return undefined;
 }
 
-function matchJavaCs(trimmed: string, nextLineStartsWithBrace: boolean): { kind: string; signature: string } | undefined {
+function matchJavaCs(trimmed: string, nextLineStartsWithBrace: boolean): { kind: string; name: string; signature: string } | undefined {
   const typeMatch = JAVA_CS_TYPE_RE.exec(trimmed);
-  if (typeMatch !== null) return { kind: typeMatch[1]!, signature: cleanSignature(trimmed) };
+  if (typeMatch !== null) return { kind: typeMatch[1]!, name: typeMatch[2]!, signature: cleanSignature(trimmed) };
   const methodMatch = JAVA_CS_METHOD_HEADER_RE.exec(trimmed);
   if (methodMatch !== null && (methodMatch[2] === "{" || nextLineStartsWithBrace)) {
     const name = methodMatch[1]!;
     if (!CONTROL_KEYWORDS.has(name)) {
-      return { kind: "method", signature: cleanSignature(trimmed) };
+      return { kind: "method", name, signature: cleanSignature(trimmed) };
     }
   }
   return undefined;
 }
 
-function matchShell(trimmed: string): { kind: string; signature: string } | undefined {
-  if (SHELL_FUNC_KW_RE.test(trimmed) || SHELL_FUNC_PARENS_RE.test(trimmed)) {
-    return { kind: "function", signature: cleanSignature(trimmed) };
+function matchShell(trimmed: string): { kind: string; name: string; signature: string } | undefined {
+  const kwMatch = SHELL_FUNC_KW_RE.exec(trimmed);
+  if (kwMatch !== null) {
+    return { kind: "function", name: kwMatch[1]!, signature: cleanSignature(trimmed) };
+  }
+  const parensMatch = SHELL_FUNC_PARENS_RE.exec(trimmed);
+  if (parensMatch !== null) {
+    return { kind: "function", name: parensMatch[1]!, signature: cleanSignature(trimmed) };
   }
   return undefined;
 }
@@ -827,6 +848,7 @@ function detectJsonOutline(lines: readonly string[]): OutlineEntry[] {
               line: lineNum,
               endLine: lineNum,
               kind: "key",
+              name: rawKey,
               signature: sig,
               indent: cachedIndent,
             };
@@ -894,11 +916,13 @@ function detectMarkdownOutline(lines: readonly string[]): OutlineEntry[] {
       while (openStack.length > 0 && openStack[openStack.length - 1]!.level >= level) {
         openStack.pop()!.entry.endLine = lineNum - 1;
       }
+      const headingText = heading[2]!.trim();
       const entry: OutlineEntry = {
         line: lineNum,
         endLine: lines.length,
         kind: `h${level}`,
-        signature: cleanSignature(`${heading[1]!} ${heading[2]!.trim()}`),
+        name: headingText,
+        signature: cleanSignature(`${heading[1]!} ${headingText}`),
         indent: 0,
       };
       entries.push(entry);
@@ -1013,21 +1037,25 @@ function detectPythonOutline(lines: readonly string[]): OutlineEntry[] {
       openStack.pop()!.endLine = i;
     }
 
-    if (PY_DEF_RE.test(trimmed)) {
+    const pyDef = PY_DEF_RE.exec(trimmed);
+    const pyClass = pyDef === null ? PY_CLASS_RE.exec(trimmed) : null;
+    if (pyDef !== null) {
       const entry: OutlineEntry = {
         line: i + 1,
         endLine: lines.length,
         kind: "function",
+        name: pyDef[1]!,
         signature: cleanSignature(trimmed),
         indent,
       };
       entries.push(entry);
       openStack.push(entry);
-    } else if (PY_CLASS_RE.test(trimmed)) {
+    } else if (pyClass !== null) {
       const entry: OutlineEntry = {
         line: i + 1,
         endLine: lines.length,
         kind: "class",
+        name: pyClass[1]!,
         signature: cleanSignature(trimmed),
         indent,
       };
@@ -1194,7 +1222,7 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
       }
     }
 
-    let matched: { kind: string; signature: string } | undefined;
+    let matched: { kind: string; name?: string; signature: string } | undefined;
     let nextLineStartsWithBrace: boolean | undefined;
 
     if (language === "ts" || language === "js") {
@@ -1215,13 +1243,13 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
       if (indent === 0 && trimmed !== "---" && trimmed !== "...") {
         const yamlKey = YAML_KEY_RE.exec(trimmed);
         if (yamlKey !== null) {
-          matched = { kind: "key", signature: cleanSignature(yamlKey[1]!) };
+          matched = { kind: "key", name: yamlKey[1]!, signature: cleanSignature(yamlKey[1]!) };
         }
       }
     } else if (language === "toml") {
       const tomlSection = TOML_SECTION_RE.exec(trimmed);
       if (tomlSection !== null) {
-        matched = { kind: "section", signature: cleanSignature(tomlSection[1]!) };
+        matched = { kind: "section", name: tomlSection[1]!, signature: cleanSignature(tomlSection[1]!) };
       }
     }
 
@@ -1230,6 +1258,7 @@ export function detectOutline(fileName: string, lines: readonly string[]): Outli
         line: lineNum,
         endLine: lineNum,
         kind: matched.kind,
+        ...(matched.name === undefined ? {} : { name: matched.name }),
         signature: matched.signature,
         indent,
       };
@@ -1355,6 +1384,7 @@ function detachOutlineEntries(entries: readonly OutlineEntry[]): OutlineEntry[] 
       line: entry.line,
       endLine: entry.endLine,
       kind: detachString(entry.kind),
+      ...(entry.name === undefined ? {} : { name: detachString(entry.name) }),
       signature: detachString(entry.signature),
       indent: entry.indent,
     }),
@@ -1478,4 +1508,120 @@ export function findEnclosingSymbol(
   }
 
   return undefined;
+}
+
+export interface MatchedOutlineSymbol {
+  entry: OutlineEntry;
+  name: string;
+  qualifiedName: string;
+}
+
+export interface OutlineSymbolLookupResult {
+  matches: MatchedOutlineSymbol[];
+  suggestions: MatchedOutlineSymbol[];
+}
+
+function normalizeSymbolKey(value: string, language: OutlineLanguage | null): string {
+  let out = value.trim();
+  if (language === "toml") {
+    out = out.replace(/^\[+|\]+$/g, "").trim();
+  } else if (language === "json") {
+    if (out.length >= 2 && out.startsWith('"') && out.endsWith('"')) {
+      out = out.slice(1, -1);
+    }
+  } else if (language === "markdown") {
+    out = out.replace(/^#{1,6}\s+/, "").trim();
+  }
+  return out.replace(/::/g, ".");
+}
+
+function buildQualifiedOutlineSymbols(outline: OutlineResult): MatchedOutlineSymbol[] {
+  const result: MatchedOutlineSymbol[] = [];
+  const stack: Array<{ entry: OutlineEntry; name: string }> = [];
+  const isBraceLang = outline.language !== null && BRACE_LANGUAGES.has(outline.language);
+  for (const entry of outline.entries) {
+    const baseName = entry.name ?? entry.signature;
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const enclosed =
+        top.entry.endLine > top.entry.line &&
+        entry.line > top.entry.line &&
+        (isBraceLang ? entry.line < top.entry.endLine : entry.line <= top.entry.endLine);
+      if (enclosed) break;
+      stack.pop();
+    }
+    const qualifiedName =
+      stack.length > 0 ? `${stack.map((item) => item.name).join(".")}.${baseName}` : baseName;
+    result.push({ entry, name: baseName, qualifiedName });
+    if (entry.endLine > entry.line) {
+      stack.push({ entry, name: baseName });
+    }
+  }
+  return result;
+}
+
+export function findOutlineSymbols(
+  outline: OutlineResult,
+  rawQuery: string,
+): OutlineSymbolLookupResult {
+  if (!outline.supported || outline.entries.length === 0) {
+    return { matches: [], suggestions: [] };
+  }
+  const trimmed = rawQuery.trim();
+  if (trimmed.length === 0) {
+    return { matches: [], suggestions: [] };
+  }
+  const normalizedQuery = normalizeSymbolKey(trimmed, outline.language);
+  const queryLower = normalizedQuery.toLowerCase();
+  const isQualifiedQuery = normalizedQuery.includes(".");
+  const symbols = buildQualifiedOutlineSymbols(outline);
+
+  const matchKeysFor = (item: MatchedOutlineSymbol): string[] => {
+    const keys = new Set<string>();
+    const normName = normalizeSymbolKey(item.name, outline.language);
+    const normQualified = normalizeSymbolKey(item.qualifiedName, outline.language);
+    keys.add(normQualified);
+    if (!isQualifiedQuery) {
+      keys.add(normName);
+      if (normName.includes(".")) {
+        keys.add(normName.split(".").pop()!);
+      }
+    } else if (normName.includes(".")) {
+      keys.add(normName);
+    }
+    if (outline.language === "markdown") {
+      keys.add(item.entry.signature.trim());
+    }
+    return [...keys];
+  };
+
+  const exactMatches = symbols.filter((item) => {
+    const keys = matchKeysFor(item);
+    return keys.includes(normalizedQuery) || keys.includes(trimmed);
+  });
+  if (exactMatches.length > 0) {
+    return { matches: exactMatches, suggestions: [] };
+  }
+
+  const trimmedLower = trimmed.toLowerCase();
+  const ciMatches = symbols.filter((item) => {
+    const keys = matchKeysFor(item);
+    return keys.some((k) => {
+      const kl = k.toLowerCase();
+      return kl === queryLower || kl === trimmedLower;
+    });
+  });
+  if (ciMatches.length > 0) {
+    return { matches: ciMatches, suggestions: [] };
+  }
+
+  const suggestions = symbols
+    .filter(
+      (item) =>
+        item.name.toLowerCase().includes(queryLower) ||
+        item.qualifiedName.toLowerCase().includes(queryLower) ||
+        item.entry.signature.toLowerCase().includes(queryLower),
+    )
+    .slice(0, 10);
+  return { matches: [], suggestions };
 }

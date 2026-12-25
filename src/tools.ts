@@ -28,6 +28,7 @@ import {
 import {
   detectOutlineCached,
   findEnclosingSymbol,
+  findOutlineSymbols,
   languageForFile,
   type OutlineEntry,
 } from "./outline.js";
@@ -67,6 +68,7 @@ export const MAX_MODEL_OUTPUT_CHARS = 48_000;
 export const MAX_ACP_TEXT_CHARS = 24_000;
 const MAX_READ_LINES = 1000;
 const DEFAULT_READ_LINES = 200;
+const MAX_READ_SLICES = 20;
 const MAX_SEARCH_MATCHES = 300;
 const DEFAULT_SEARCH_MATCHES = 100;
 const MAX_SEARCH_MATCHES_PER_FILE = 15;
@@ -108,17 +110,47 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "read_file",
       description:
-        "Read a text file with 1-based line numbers, or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Also supports metadata_only: true (byte size and line count without contents) and outline: true (structural declarations), both of which accept paths to inspect up to 50 files in one call. Paths are absolute or relative to the workspace cwd.",
+        "Read a text file with 1-based line numbers, read a specific declaration by name (symbol), read a batch of targeted text slices (slices, up to 20), or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Also supports metadata_only: true (byte size and line count without contents) and outline: true (structural declarations), both of which accept paths to inspect up to 50 files in one call. Paths are absolute or relative to the workspace cwd.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "File path. Provide either path or paths." },
+          path: { type: "string", description: "File path. Provide exactly one of path, paths, or slices." },
           paths: {
             type: "array",
             minItems: 1,
             maxItems: 50,
             items: { type: "string" },
-            description: "Multiple file paths to inspect in one call (up to 50). Only supported with metadata_only: true or outline: true. Cannot be combined with path.",
+            description: "Multiple file paths to inspect in one call (up to 50). Only supported with metadata_only: true or outline: true. Cannot be combined with path or slices.",
+          },
+          slices: {
+            type: "array",
+            minItems: 1,
+            maxItems: MAX_READ_SLICES,
+            items: {
+              type: "object",
+              properties: {
+                path: { type: "string", description: "File path." },
+                offset: {
+                  type: "integer",
+                  minimum: 1,
+                  description: "First 1-based line to return. Defaults to 1.",
+                },
+                limit: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: MAX_READ_LINES,
+                  description: `Maximum lines to return. Defaults to ${DEFAULT_READ_LINES}.`,
+                },
+              },
+              required: ["path"],
+              additionalProperties: false,
+            },
+            description: `Read a batch of targeted text file slices (up to ${MAX_READ_SLICES}) in one call within the output budget. Cannot be combined with path, paths, offset, limit, cursor, outline, top_level_only, metadata_only, or symbol.`,
+          },
+          symbol: {
+            type: "string",
+            description:
+              'Read a specific symbol/declaration by name (e.g. "myFunc" or "MyClass.render") using the outline extractor\'s exact line span. Lists candidates if ambiguous. Only valid with path; cannot be combined with offset, limit, cursor, outline, top_level_only, metadata_only, paths, or slices.',
           },
           offset: {
             type: "integer",
@@ -138,7 +170,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           outline: {
             type: "boolean",
             description:
-              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Supports path or paths; single-file outlines also support offset (starting line), limit (max declarations), cursor (continue truncated outlines), and top_level_only. Cannot be combined with metadata_only.",
+              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Supports path or paths; single-file outlines also support offset (starting line), limit (max declarations), cursor (continue truncated outlines), and top_level_only. Cannot be combined with metadata_only, symbol, or slices.",
           },
           top_level_only: {
             type: "boolean",
@@ -148,7 +180,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           metadata_only: {
             type: "boolean",
             description:
-              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Supports path or paths. Cannot be combined with offset, limit, cursor, outline, or top_level_only.",
+              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Supports path or paths. Cannot be combined with offset, limit, cursor, outline, top_level_only, symbol, or slices.",
           },
         },
         additionalProperties: false,
@@ -159,13 +191,36 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "list_dir",
-      description: "List directory entries. Directories end with /.",
+      description:
+        "List directory entries (directories end with /), or pass summary: true for a compact folder-rollup project map aggregating file count, text line count, and byte size grouped by subfolder up to depth.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
             description: "Directory path. Defaults to the workspace cwd.",
+          },
+          summary: {
+            type: "boolean",
+            description:
+              "Set to true to return a compact folder-level rollup aggregating file count, text line count, and byte size grouped by subfolder up to depth, honoring .gitignore and skipping noisy/generated files by default.",
+          },
+          depth: {
+            type: "integer",
+            minimum: 1,
+            maximum: 8,
+            description:
+              "Only valid with summary: true. Maximum subfolder depth to group by (1 = top-level subfolders, 2 = two levels deep, etc.). Defaults to 2.",
+          },
+          include_noisy: {
+            type: "boolean",
+            description:
+              "Only valid with summary: true. Include noisy/generated files (lock files, minified bundles, source maps) that are skipped by default. Defaults to false.",
+          },
+          include_ignored: {
+            type: "boolean",
+            description:
+              "Only valid with summary: true. Include files and directories ignored by .gitignore and nested ignore files (still skips .git). Defaults to false.",
           },
         },
         additionalProperties: false,
@@ -177,7 +232,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "search_files",
       description:
-        "Search text files with a regular expression or literal text. Returns matching lines with context, exact match locations, or matching file paths. Honors .gitignore and nested ignore files, skips binary or large files, caps matches per file when searching directories, and reports when results are incomplete.",
+        "Search text files with a regular expression or literal text. Returns matching lines with context, exact match locations, matching file paths, or per-file match counts. Supports include and exclude glob filters and searching multiple roots via paths. Honors .gitignore and nested ignore files, skips binary or large files, caps matches per file when searching directories, and reports when results are incomplete.",
       parameters: {
         type: "object",
         properties: {
@@ -187,7 +242,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           path: {
             type: "string",
-            description: "File or directory to search. Defaults to the workspace cwd.",
+            description: "File or directory to search. Defaults to the workspace cwd. Cannot be combined with paths.",
+          },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 20,
+            items: { type: "string" },
+            description: "Multiple files or directories to search in order under one shared budget. Missing paths are skipped and noted when multiple paths are given. Cannot be combined with path.",
           },
           case_sensitive: {
             type: "boolean",
@@ -215,7 +277,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           include: {
             type: "string",
-            description: "Optional file glob filter relative to path (e.g. **/*.{ts,tsx}); for an explicit file, matches its basename.",
+            description: "Optional file glob filter relative to each search root (e.g. **/*.{ts,tsx}); for an explicit file, matches its basename.",
+          },
+          exclude: {
+            type: "string",
+            description: "Optional file glob filter to exclude relative to each search root (e.g. **/*.test.ts or dist/**); for an explicit file, matches its basename.",
           },
           include_noisy: {
             type: "boolean",
@@ -1127,17 +1193,58 @@ export function describeToolCall(
     case "read_file": {
       const rawPath = stringArg(args, "path", { optional: true });
       const rawPaths = args.paths;
-      if ((rawPath === undefined) === (rawPaths === undefined)) {
-        throw new ToolInputError('Provide either "path" or "paths", not both.');
+      const rawSlices = args.slices;
+      const providedTargets = [rawPath !== undefined, rawPaths !== undefined, rawSlices !== undefined].filter(Boolean).length;
+      if (providedTargets !== 1) {
+        throw new ToolInputError('Provide exactly one of "path", "paths", or "slices".');
       }
       const outline = booleanArg(args, "outline") === true;
       const topLevelOnly = booleanArg(args, "top_level_only") === true;
       const metadataOnly = booleanArg(args, "metadata_only") === true;
+      const rawSymbol = stringArg(args, "symbol", { optional: true });
+      let symbol: string | undefined;
+      if (rawSymbol !== undefined) {
+        const trimmed = rawSymbol.trim();
+        if (trimmed.length === 0) {
+          throw new ToolInputError('Argument "symbol" cannot be empty.');
+        }
+        symbol = trimmed;
+      }
       if (topLevelOnly && !outline) {
         throw new ToolInputError('Argument "top_level_only" can only be used with "outline: true".');
       }
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+      if (rawSlices !== undefined) {
+        if (
+          outline ||
+          topLevelOnly ||
+          metadataOnly ||
+          symbol !== undefined ||
+          offset !== undefined ||
+          limit !== undefined ||
+          args.cursor !== undefined
+        ) {
+          throw new ToolInputError(
+            'Argument "slices" cannot be combined with "offset", "limit", "cursor", "outline", "top_level_only", "metadata_only", or "symbol".',
+          );
+        }
+        const slices = parseReadSlicesArg(rawSlices);
+        const resolvedSlices = slices.map((slice) => ({
+          path: workspace.resolveReadableFile(slice.path),
+          ...(slice.offset === undefined ? {} : { offset: slice.offset }),
+          ...(slice.limit === undefined ? {} : { limit: slice.limit }),
+        }));
+        const uniquePaths = [...new Set(resolvedSlices.map((slice) => slice.path))];
+        return {
+          name,
+          title: `Read ${resolvedSlices.length} ${resolvedSlices.length === 1 ? "slice" : "slices"}`,
+          kind: "read",
+          rawInput: { slices: resolvedSlices },
+          locations: uniquePaths.flatMap((p) => locationsFor(p)),
+          requiresPermission: false,
+        };
+      }
       if (rawPaths !== undefined) {
         if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 50) {
           throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
@@ -1152,8 +1259,8 @@ export function describeToolCall(
         if (metadataOnly === outline) {
           throw new ToolInputError('Argument "paths" requires either "metadata_only: true" or "outline: true" (not both).');
         }
-        if (offset !== undefined || limit !== undefined || args.cursor !== undefined) {
-          throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", or "cursor".');
+        if (symbol !== undefined || offset !== undefined || limit !== undefined || args.cursor !== undefined) {
+          throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", "cursor", or "symbol".');
         }
         const resolvedPaths = inputPaths.map((p) => workspace.resolveReadableFile(p));
         return {
@@ -1171,40 +1278,66 @@ export function describeToolCall(
       if (inputPath.trim().length === 0) {
         throw new ToolInputError('Argument "path" cannot be empty.');
       }
+      if (
+        symbol !== undefined &&
+        (outline || topLevelOnly || metadataOnly || offset !== undefined || limit !== undefined || args.cursor !== undefined)
+      ) {
+        throw new ToolInputError(
+          'Argument "symbol" cannot be combined with "offset", "limit", "cursor", "outline", "top_level_only", or "metadata_only".',
+        );
+      }
       const filePath = workspace.resolveReadableFile(inputPath);
       const display = workspace.display(filePath);
       return {
         name,
-        title: metadataOnly ? `Inspect ${display}` : outline ? `Outline ${display}` : `Read ${display}`,
+        title:
+          symbol !== undefined
+            ? `Read symbol "${quotedPreview(symbol, 48)}" in ${display}`
+            : metadataOnly
+              ? `Inspect ${display}`
+              : outline
+                ? `Outline ${display}`
+                : `Read ${display}`,
         kind: "read",
-        rawInput: metadataOnly
-          ? { path: filePath, metadata_only: true }
-          : outline
-            ? {
-                path: filePath,
-                outline: true,
-                ...(topLevelOnly ? { top_level_only: true } : {}),
-                ...(offset === undefined ? {} : { offset }),
-                ...(limit === undefined ? {} : { limit }),
-              }
-            : {
-                path: filePath,
-                ...(offset === undefined ? {} : { offset }),
-                ...(limit === undefined ? {} : { limit }),
-              },
+        rawInput:
+          symbol !== undefined
+            ? { path: filePath, symbol }
+            : metadataOnly
+              ? { path: filePath, metadata_only: true }
+              : outline
+                ? {
+                    path: filePath,
+                    outline: true,
+                    ...(topLevelOnly ? { top_level_only: true } : {}),
+                    ...(offset === undefined ? {} : { offset }),
+                    ...(limit === undefined ? {} : { limit }),
+                  }
+                : {
+                    path: filePath,
+                    ...(offset === undefined ? {} : { offset }),
+                    ...(limit === undefined ? {} : { limit }),
+                  },
         locations: locationsFor(filePath),
         requiresPermission: false,
       };
     }
     case "list_dir": {
-      const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
-      const dirPath = workspace.resolve(inputPath, "read");
+      const parsed = parseListDirArgs(args);
+      const dirPath = workspace.resolve(parsed.inputPath, "read");
       const display = workspace.display(dirPath);
       return {
         name,
-        title: `List ${display}`,
+        title: parsed.summary ? `Summarize ${display}` : `List ${display}`,
         kind: "search",
-        rawInput: { path: dirPath },
+        rawInput: parsed.summary
+          ? {
+              path: dirPath,
+              summary: true,
+              depth: parsed.depth,
+              ...(parsed.includeNoisy ? { include_noisy: true } : {}),
+              ...(parsed.includeIgnored ? { include_ignored: true } : {}),
+            }
+          : { path: dirPath },
         locations: locationsFor(dirPath),
         requiresPermission: false,
       };
@@ -1246,15 +1379,18 @@ export function describeToolCall(
     }
     case "search_files": {
       const parsed = parseSearchFilesArgs(args);
-      const searchPath = workspace.resolve(parsed.inputPath, "read");
-      const display = workspace.display(searchPath);
+      const resolvedPaths = parsed.inputPaths.map((p) => workspace.resolve(p, "read"));
+      const displayTarget =
+        resolvedPaths.length === 1
+          ? workspace.display(resolvedPaths[0]!)
+          : `${resolvedPaths.length} paths`;
       return {
         name,
-        title: `Search "${quotedPreview(parsed.pattern, 48)}" in ${display}`,
+        title: `Search "${quotedPreview(parsed.pattern, 48)}" in ${displayTarget}`,
         kind: "search",
         rawInput: {
           pattern: parsed.pattern,
-          path: searchPath,
+          ...(parsed.multiPath ? { paths: resolvedPaths } : { path: resolvedPaths[0]! }),
           ...(parsed.caseSensitive ? { case_sensitive: true } : {}),
           ...(parsed.maxResults !== DEFAULT_SEARCH_MATCHES ? { max_results: parsed.maxResults } : {}),
           ...(parsed.contextLines !== (parsed.outputMode === "content" ? DEFAULT_SEARCH_CONTEXT_LINES : 0)
@@ -1263,12 +1399,13 @@ export function describeToolCall(
           ...(parsed.literal ? { literal: true } : {}),
           ...(parsed.multiline ? { multiline: true } : {}),
           ...(parsed.include === undefined ? {} : { include: parsed.include }),
+          ...(parsed.exclude === undefined ? {} : { exclude: parsed.exclude }),
           ...(parsed.includeNoisy ? { include_noisy: true } : {}),
           ...(parsed.includeIgnored ? { include_ignored: true } : {}),
           ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
           ...(parsed.outputMode !== "content" ? { output_mode: parsed.outputMode } : {}),
         },
-        locations: locationsFor(searchPath),
+        locations: resolvedPaths.flatMap((p) => locationsFor(p)),
         requiresPermission: false,
       };
     }
@@ -3247,22 +3384,433 @@ async function toolReadFileBatch(
   };
 }
 
-async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+interface ReadFileSliceRequest {
+  path: string;
+  offset?: number;
+  limit?: number;
+}
+
+function parseReadSlicesArg(rawSlices: unknown): ReadFileSliceRequest[] {
+  if (!Array.isArray(rawSlices) || rawSlices.length === 0 || rawSlices.length > MAX_READ_SLICES) {
+    throw new ToolInputError(
+      `Argument "slices" must be an array of 1 to ${MAX_READ_SLICES} slice objects.`,
+    );
+  }
+  const allowedKeys = new Set(["path", "offset", "limit"]);
+  const parsed: ReadFileSliceRequest[] = [];
+  for (let i = 0; i < rawSlices.length; i++) {
+    const entry = rawSlices[i];
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new ToolInputError(`Argument "slices[${i}]" must be an object with a "path" string.`);
+    }
+    const record = entry as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!allowedKeys.has(key)) {
+        throw new ToolInputError(`Unknown property "${key}" in "slices[${i}]".`);
+      }
+    }
+    const slicePath = stringArg(record, "path");
+    if (slicePath === undefined || slicePath.trim().length === 0) {
+      throw new ToolInputError(`Argument "slices[${i}].path" must be a non-empty string.`);
+    }
+    const offset = integerArg(record, "offset", { optional: true, min: 1 });
+    if (offset !== undefined && !Number.isSafeInteger(offset)) {
+      throw new ToolInputError(`Argument "slices[${i}].offset" must be a safe integer.`);
+    }
+    const limit = integerArg(record, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+    parsed.push({
+      path: slicePath,
+      ...(offset === undefined ? {} : { offset }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+  }
+  return parsed;
+}
+
+async function buildFileSymbolResult(
+  filePath: string,
+  display: string,
+  fileSize: number,
+  symbolQuery: string,
+  signal: AbortSignal,
+): Promise<ToolResult> {
+  const boundedDisplay = display.length > 400 ? `${display.slice(0, 397)}...` : display;
+  const language = languageForFile(filePath);
+  if (language === null) {
+    const ext = path.extname(filePath).toLowerCase() || "(no extension)";
+    const output = `Symbol lookup is not supported for ${ext} (${boundedDisplay}). Use search_files or read_file with offset/limit instead.`;
+    return {
+      output,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        bytes: fileSize,
+        symbol: symbolQuery,
+        supported: false,
+        matched: false,
+        language: null,
+        type: "text",
+        text: output,
+      },
+    };
+  }
+  const makeTooLargeResult = (sizeBytes: number): ToolResult => {
+    const output = `${boundedDisplay} is too large for symbol lookup (${sizeBytes} bytes; limit ${MAX_LINE_COUNT_FILE_BYTES} bytes). Use search_files or read_file with offset/limit.`;
+    return {
+      output,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        bytes: sizeBytes,
+        symbol: symbolQuery,
+        supported: true,
+        matched: false,
+        language,
+        reason: "file_too_large",
+        type: "text",
+        text: output,
+      },
+    };
+  };
+  if (fileSize > MAX_LINE_COUNT_FILE_BYTES) {
+    return makeTooLargeResult(fileSize);
+  }
+  const readRes = await readBoundedFileBuffer(filePath, MAX_LINE_COUNT_FILE_BYTES, signal);
+  if (readRes.kind === "too_large") {
+    return makeTooLargeResult(readRes.bytesRead);
+  }
+  const { text: decodedText, convertedFrom } = decodeTextBuffer(readRes.buffer, display, "read");
+  const lines = splitSearchLines(decodedText);
+  const outlineResult = detectOutlineCached(filePath, lines, {
+    filePath,
+    size: decodedText.length,
+    mtimeMs: readRes.mtimeMs,
+    content: decodedText,
+    encoding: convertedFrom ?? "utf8",
+  });
+  const lookup = findOutlineSymbols(outlineResult, symbolQuery);
+
+  if (lookup.matches.length === 0) {
+    const suggestionLines = lookup.suggestions.map((item) => {
+      const qualPrefix = item.qualifiedName !== item.name ? `${item.qualifiedName} — ` : "";
+      return `- L${item.entry.line}-${item.entry.endLine} [${item.entry.kind}] ${qualPrefix}${item.entry.signature}`;
+    });
+    const output =
+      suggestionLines.length > 0
+        ? `Symbol ${JSON.stringify(symbolQuery)} not found in ${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}). Close matches:\n${suggestionLines.join("\n")}`
+        : `Symbol ${JSON.stringify(symbolQuery)} not found in ${boundedDisplay} (${lines.length} ${lines.length === 1 ? "line" : "lines"}, ${outlineResult.language}). Use outline: true to list available declarations.`;
+    return {
+      output,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        bytes: fileSize,
+        lines: lines.length,
+        symbol: symbolQuery,
+        supported: true,
+        matched: false,
+        language: outlineResult.language,
+        ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
+        suggestions: lookup.suggestions.map((item) => ({
+          name: item.name,
+          qualifiedName: item.qualifiedName,
+          kind: item.entry.kind,
+          line: item.entry.line,
+          endLine: item.entry.endLine,
+          signature: item.entry.signature,
+        })),
+        type: "text",
+        text: boundRawOutputText(output),
+      },
+    };
+  }
+
+  if (lookup.matches.length > 1) {
+    const matchLines = lookup.matches.map((item) => {
+      const qualPrefix = item.qualifiedName !== item.name ? `${item.qualifiedName} — ` : "";
+      return `- L${item.entry.line}-${item.entry.endLine} [${item.entry.kind}] ${qualPrefix}${item.entry.signature}`;
+    });
+    const output =
+      `Multiple declarations matched symbol ${JSON.stringify(symbolQuery)} in ${boundedDisplay} (${lookup.matches.length} matches):\n` +
+      `${matchLines.join("\n")}\n` +
+      `Disambiguate with a qualified name (e.g. "ClassName.methodName") or call read_file with offset and limit.`;
+    const bounded = output.length > MAX_MODEL_OUTPUT_CHARS ? truncateMiddle(output, MAX_MODEL_OUTPUT_CHARS) : output;
+    return {
+      output: bounded,
+      isError: false,
+      instructionTargets: [display],
+      rawOutput: {
+        path: filePath,
+        bytes: fileSize,
+        lines: lines.length,
+        symbol: symbolQuery,
+        supported: true,
+        matched: false,
+        ambiguous: true,
+        language: outlineResult.language,
+        ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
+        matches: lookup.matches.map((item) => ({
+          name: item.name,
+          qualifiedName: item.qualifiedName,
+          kind: item.entry.kind,
+          line: item.entry.line,
+          endLine: item.entry.endLine,
+          signature: item.entry.signature,
+        })),
+        type: "text",
+        text: boundRawOutputText(bounded),
+      },
+    };
+  }
+
+  const matched = lookup.matches[0]!;
+  const startLine = Math.max(1, Math.min(lines.length, matched.entry.line));
+  const endLine = Math.max(startLine, Math.min(lines.length, matched.entry.endLine));
+  const encodingNote =
+    convertedFrom === undefined
+      ? ""
+      : `; decoded as ${convertedFrom} (not UTF-8; editing will convert to UTF-8)`;
+  const width = String(endLine).length;
+  const contentBudget = Math.max(256, MAX_MODEL_OUTPUT_CHARS - boundedDisplay.length - matched.entry.signature.length - 512);
+  const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
+  let usedChars = 0;
+  let truncated = false;
+  for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
+    const rawLine = lines[lineNum - 1] ?? "";
+    const prefixLen = width + 3 + (selected.length > 0 ? 1 : 0);
+    if (usedChars + prefixLen >= contentBudget) {
+      truncated = true;
+      break;
+    }
+    const remaining = contentBudget - usedChars - prefixLen;
+    if (rawLine.length <= remaining) {
+      selected.push({ lineNumber: lineNum, text: rawLine, clipped: false });
+      usedChars += prefixLen + rawLine.length;
+    } else {
+      selected.push({ lineNumber: lineNum, text: sliceWithinChars(rawLine, remaining), clipped: true });
+      usedChars += prefixLen + remaining;
+      truncated = true;
+      break;
+    }
+  }
+  const lastShown = selected.at(-1)?.lineNumber ?? startLine;
+  const chunks = selected.map(
+    (line) => `${String(line.lineNumber).padStart(width, " ")} | ${line.text}${line.clipped ? " … (line clipped; use read_file with offset/limit)" : ""}`,
+  );
+  const header = truncated
+    ? `${boundedDisplay} (symbol ${matched.entry.signature}, lines ${startLine}-${lastShown}+ of ${lines.length}, ${fileSize} bytes${encodingNote}; output limit reached; use read_file with offset and limit to read the rest)`
+    : `${boundedDisplay} (symbol ${matched.entry.signature}, lines ${startLine}-${endLine} of ${lines.length}, ${fileSize} bytes${encodingNote})`;
+  const output = `${header}\n${chunks.join("\n")}`;
+  const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
+  const t3FileField = truncated
+    ? {
+        text: formatT3FileExcerptText(
+          filePath,
+          startLine,
+          excerptLines,
+          `symbol ${matched.entry.signature}, lines ${startLine}-${lastShown}+ of ${lines.length}; output limit reached`,
+        ),
+      }
+    : {
+        file: {
+          filePath,
+          content: excerptLines.join("\n"),
+          startLine,
+          numLines: selected.length,
+          totalLines: lines.length,
+        },
+      };
+  return {
+    output,
+    isError: false,
+    instructionTargets: [display],
+    rawOutput: {
+      path: filePath,
+      bytes: fileSize,
+      lines: lines.length,
+      symbol: symbolQuery,
+      supported: true,
+      matched: true,
+      name: matched.name,
+      qualifiedName: matched.qualifiedName,
+      kind: matched.entry.kind,
+      signature: matched.entry.signature,
+      language: outlineResult.language,
+      ...(convertedFrom === undefined ? {} : { encoding: convertedFrom }),
+      offset: startLine,
+      endLine: lastShown,
+      symbolEndLine: endLine,
+      truncated,
+      type: "text",
+      ...t3FileField,
+    },
+  };
+}
+
+async function toolReadFileSlices(
+  slices: readonly ReadFileSliceRequest[],
+  context: ToolContext,
+): Promise<ToolResult> {
+  // Enforce workspace boundaries upfront for every requested slice.
+  const resolvedSlices = slices.map((slice) => ({
+    ...slice,
+    filePath: context.workspace.resolveReadableFile(slice.path),
+  }));
+  throwIfAborted(context.signal);
+
+  const FOOTER_RESERVE = 256;
+  const maxBodyChars = MAX_MODEL_OUTPUT_CHARS - FOOTER_RESERVE;
+  let remainingBudget = maxBodyChars;
+  const blocks: string[] = [];
+  const items: Array<Record<string, unknown>> = [];
+  const instructionTargets: string[] = [];
+  let emittedSlices = 0;
+  let truncated = false;
+
+  for (let i = 0; i < resolvedSlices.length; i++) {
+    throwIfAborted(context.signal);
+    const slice = resolvedSlices[i]!;
+    const display = context.workspace.display(slice.filePath);
+    const sepCost = blocks.length > 0 ? 2 : 0;
+    if (remainingBudget - sepCost < 160) {
+      truncated = true;
+      break;
+    }
+    const sliceBudget = remainingBudget - sepCost;
+    try {
+      const result = await toolReadFile(
+        {
+          path: slice.path,
+          ...(slice.offset === undefined ? {} : { offset: slice.offset }),
+          ...(slice.limit === undefined ? {} : { limit: slice.limit }),
+        },
+        context,
+        { maxOutputChars: sliceBudget, allowImages: false },
+      );
+      let blockText = result.output;
+      let blockClipped = false;
+      if (blockText.length > sliceBudget) {
+        blockText = `${sliceWithinChars(blockText, Math.max(0, sliceBudget - 40))}\n... (slice truncated by output budget)`;
+        blockClipped = true;
+      }
+      blocks.push(blockText);
+      remainingBudget -= sepCost + blockText.length;
+      emittedSlices += 1;
+      instructionTargets.push(display);
+      const raw = (result.rawOutput ?? {}) as Record<string, unknown>;
+      items.push({
+        ...raw,
+        requestedOffset: slice.offset ?? 1,
+        requestedLimit: slice.limit ?? DEFAULT_READ_LINES,
+      });
+      const sliceTruncated =
+        blockClipped ||
+        (raw.linesTruncated === true &&
+          (raw.stopReason === "output_limit" || raw.stopReason === "scan_limit"));
+      if (sliceTruncated) {
+        truncated = true;
+        if (blockClipped || raw.stopReason === "output_limit") {
+          break;
+        }
+      }
+    } catch (error) {
+      if (context.signal.aborted) throw error;
+      const errMsg = errorMessage(error);
+      let blockText = `${display}: Error: ${errMsg}`;
+      if (blockText.length > sliceBudget) {
+        blockText = sliceWithinChars(blockText, sliceBudget);
+        truncated = true;
+      }
+      blocks.push(blockText);
+      remainingBudget -= sepCost + blockText.length;
+      emittedSlices += 1;
+      items.push({
+        path: slice.filePath,
+        requestedOffset: slice.offset ?? 1,
+        requestedLimit: slice.limit ?? DEFAULT_READ_LINES,
+        isError: true,
+        error: errMsg,
+      });
+      if (truncated) break;
+    }
+  }
+
+  const omittedSlices = resolvedSlices.length - emittedSlices;
+  if (omittedSlices > 0) truncated = true;
+  const footer =
+    omittedSlices > 0
+      ? `\n\n... (output limit reached; omitted ${omittedSlices} of ${resolvedSlices.length} requested ${resolvedSlices.length === 1 ? "slice" : "slices"})`
+      : "";
+  const fullOutput = `${blocks.join("\n\n")}${footer}`;
+  const output = fullOutput.length <= MAX_MODEL_OUTPUT_CHARS ? fullOutput : truncateMiddle(fullOutput, MAX_MODEL_OUTPUT_CHARS);
+
+  return {
+    output,
+    isError: false,
+    ...(instructionTargets.length > 0 ? { instructionTargets } : {}),
+    rawOutput: {
+      slices: items,
+      requestedSlices: resolvedSlices.length,
+      emittedSlices,
+      omittedSlices,
+      truncated,
+      type: "text",
+      text: boundRawOutputText(output),
+    },
+  };
+}
+
+async function toolReadFile(
+  args: Record<string, unknown>,
+  context: ToolContext,
+  internalOptions?: { maxOutputChars?: number; allowImages?: boolean },
+): Promise<ToolResult> {
   const rawPath = stringArg(args, "path", { optional: true });
   const rawPaths = args.paths;
-  if ((rawPath === undefined) === (rawPaths === undefined)) {
-    throw new ToolInputError('Provide either "path" or "paths", not both.');
+  const rawSlices = args.slices;
+  const providedTargets = [rawPath !== undefined, rawPaths !== undefined, rawSlices !== undefined].filter(Boolean).length;
+  if (providedTargets !== 1) {
+    throw new ToolInputError('Provide exactly one of "path", "paths", or "slices".');
   }
   const outline = booleanArg(args, "outline") === true;
   const rawTopLevelOnly = booleanArg(args, "top_level_only");
   const topLevelOnly = rawTopLevelOnly === true;
   const metadataOnly = booleanArg(args, "metadata_only") === true;
+  const rawSymbol = stringArg(args, "symbol", { optional: true });
+  let symbol: string | undefined;
+  if (rawSymbol !== undefined) {
+    const trimmed = rawSymbol.trim();
+    if (trimmed.length === 0) {
+      throw new ToolInputError('Argument "symbol" cannot be empty.');
+    }
+    symbol = trimmed;
+  }
   if (topLevelOnly && !outline) {
     throw new ToolInputError('Argument "top_level_only" can only be used with "outline: true".');
   }
   const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
   const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
   const cursorArg = stringArg(args, "cursor", { optional: true });
+  if (rawSlices !== undefined) {
+    if (
+      outline ||
+      topLevelOnly ||
+      metadataOnly ||
+      symbol !== undefined ||
+      requestedOffset !== undefined ||
+      requestedLimit !== undefined ||
+      cursorArg !== undefined
+    ) {
+      throw new ToolInputError(
+        'Argument "slices" cannot be combined with "offset", "limit", "cursor", "outline", "top_level_only", "metadata_only", or "symbol".',
+      );
+    }
+    const parsedSlices = parseReadSlicesArg(rawSlices);
+    return await toolReadFileSlices(parsedSlices, context);
+  }
   if (rawPaths !== undefined) {
     if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 50) {
       throw new ToolInputError('Argument "paths" must be an array of 1 to 50 non-empty path strings.');
@@ -3277,8 +3825,8 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     if (metadataOnly === outline) {
       throw new ToolInputError('Argument "paths" requires either "metadata_only: true" or "outline: true" (not both).');
     }
-    if (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
-      throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", or "cursor".');
+    if (symbol !== undefined || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+      throw new ToolInputError('Argument "paths" cannot be combined with "offset", "limit", "cursor", or "symbol".');
     }
     return await toolReadFileBatch(inputPaths, metadataOnly ? "metadata_only" : "outline", context, {
       ...(topLevelOnly ? { topLevelOnly: true } : {}),
@@ -3287,6 +3835,14 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   const inputPath = rawPath!;
   if (inputPath.trim().length === 0) {
     throw new ToolInputError('Argument "path" cannot be empty.');
+  }
+  if (
+    symbol !== undefined &&
+    (outline || topLevelOnly || metadataOnly || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)
+  ) {
+    throw new ToolInputError(
+      'Argument "symbol" cannot be combined with "offset", "limit", "cursor", "outline", "top_level_only", or "metadata_only".',
+    );
   }
   if (metadataOnly && (outline || topLevelOnly || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
     throw new ToolInputError('Argument "metadata_only" cannot be combined with "offset", "limit", "cursor", "outline", or "top_level_only".');
@@ -3316,7 +3872,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       return buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
     }
     if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" && context.workspace.isT3Attachment(filePath)) {
-      if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+      if (internalOptions?.allowImages === false) {
+        throw new ToolInputError(`${display} is a PDF attachment and cannot be read inside "slices".`);
+      }
+      if (outline || symbol !== undefined || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
         throw new ToolInputError("PDF attachments must be read as a whole.");
       }
       const read = await readBoundedFileBuffer(filePath, MAX_READ_IMAGE_BYTES, context.signal);
@@ -3332,12 +3891,15 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     }
     const imageMime = detectImageMimeType(headSlice);
     if (imageMime !== undefined) {
+      if (internalOptions?.allowImages === false) {
+        throw new ToolInputError(`${display} is an image (${imageMime}) and cannot be read inside "slices".`);
+      }
       if (context.supportsImages === false) {
         throw new ToolInputError(`${display} is an image (${imageMime}). The current model does not support image input.`);
       }
-      if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
+      if (outline || symbol !== undefined || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
         throw new ToolInputError(
-          `${display} is an image (${imageMime}); "offset", "limit", "cursor", and "outline" are not supported for image files.`,
+          `${display} is an image (${imageMime}); "offset", "limit", "cursor", "outline", and "symbol" are not supported for image files.`,
         );
       }
       if (stat.size > MAX_READ_IMAGE_BYTES) {
@@ -3391,6 +3953,12 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   if (metadataOnly) {
     return buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
   }
+  if (symbol !== undefined) {
+    if (!stat.isFile()) {
+      throw new Error(`${display} is not a regular file and cannot be inspected by symbol.`);
+    }
+    return buildFileSymbolResult(filePath, display, stat.size, symbol, context.signal);
+  }
   if (outline) {
     if (!stat.isFile()) {
       throw new Error(`${display} is not a regular file and cannot be outlined.`);
@@ -3406,15 +3974,20 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       ...(rawTopLevelOnly === undefined ? {} : { topLevelOnly: rawTopLevelOnly }),
     });
   }
+  const effectiveMaxOutputChars = internalOptions?.maxOutputChars ?? MAX_MODEL_OUTPUT_CHARS;
+  const reserveForBudget =
+    internalOptions?.maxOutputChars === undefined
+      ? 2048
+      : Math.min(2048, Math.max(128, Math.floor(effectiveMaxOutputChars * 0.2)));
   const normalizedInputPathForBom = path.normalize(inputPath);
   let continuationPathForBom = JSON.stringify(inputPath).length <= JSON.stringify(normalizedInputPathForBom).length
     ? inputPath
     : normalizedInputPathForBom;
-  if (process.platform === "win32" && JSON.stringify(continuationPathForBom).length > MAX_MODEL_OUTPUT_CHARS - 4096) {
+  if (process.platform === "win32" && JSON.stringify(continuationPathForBom).length > effectiveMaxOutputChars - 4096) {
     continuationPathForBom = continuationPathForBom.replace(/\\/gu, "/");
   }
-  const headerPathForBom = display.length + JSON.stringify(continuationPathForBom).length > MAX_MODEL_OUTPUT_CHARS - 4096 ? "(file)" : display;
-  const contentBudgetForBom = Math.max(2, MAX_MODEL_OUTPUT_CHARS - headerPathForBom.length - JSON.stringify(continuationPathForBom).length - 2048);
+  const headerPathForBom = display.length + JSON.stringify(continuationPathForBom).length > Math.max(256, effectiveMaxOutputChars - 4096) ? "(file)" : display;
+  const contentBudgetForBom = Math.max(2, effectiveMaxOutputChars - headerPathForBom.length - JSON.stringify(continuationPathForBom).length - reserveForBudget);
 
   if (cursorArg === undefined && headSlice !== undefined) {
     const utf16Encoding = detectUtf16Bom(headSlice.subarray(0, Math.min(4, headSlice.length)));
@@ -3499,10 +4072,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     continuationPath = continuationPath.replace(/\\/gu, "/");
   }
   const continuationPathLength = JSON.stringify(continuationPath).length;
-  const headerPath = display.length + continuationPathLength > MAX_MODEL_OUTPUT_CHARS - 4096 ? "(file)" : display;
+  const headerPath = display.length + continuationPathLength > Math.max(256, effectiveMaxOutputChars - 4096) ? "(file)" : display;
   // Reserve space for the path, line labels, the cursor, and explanatory text.
   // That keeps the actual text sent to the model below its output limit.
-  const contentBudget = Math.max(2, MAX_MODEL_OUTPUT_CHARS - headerPath.length - continuationPathLength - 2048);
+  const contentBudget = Math.max(2, effectiveMaxOutputChars - headerPath.length - continuationPathLength - reserveForBudget);
   const maxLineWidth = String(windowEnd).length;
   const selected: Array<{ lineNumber: number; text: string; clipped: boolean }> = [];
   let selectedChars = 0;
@@ -3798,13 +4371,356 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   };
 }
 
-async function toolListDir(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+const DEFAULT_SUMMARY_DEPTH = 2;
+const MAX_SUMMARY_DEPTH = 8;
+
+interface ParsedListDirArgs {
+  inputPath: string;
+  summary: boolean;
+  depth: number;
+  includeNoisy: boolean;
+  includeIgnored: boolean;
+}
+
+function parseListDirArgs(args: Record<string, unknown>): ParsedListDirArgs {
   const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
-  const dirPath = context.workspace.resolve(inputPath, "read");
+  const summary = booleanArg(args, "summary") ?? false;
+  const rawDepth = integerArg(args, "depth", { optional: true, min: 1, max: MAX_SUMMARY_DEPTH });
+  const rawIncludeNoisy = booleanArg(args, "include_noisy");
+  const rawIncludeIgnored = booleanArg(args, "include_ignored");
+  if (!summary && (rawDepth !== undefined || rawIncludeNoisy !== undefined || rawIncludeIgnored !== undefined)) {
+    throw new ToolInputError(
+      'Arguments "depth", "include_noisy", and "include_ignored" can only be used with "summary: true".',
+    );
+  }
+  return {
+    inputPath,
+    summary,
+    depth: rawDepth ?? DEFAULT_SUMMARY_DEPTH,
+    includeNoisy: rawIncludeNoisy ?? false,
+    includeIgnored: rawIncludeIgnored ?? false,
+  };
+}
+
+interface FolderSummaryBucket {
+  folder: string;
+  files: number;
+  textFiles: number;
+  binaryFiles: number;
+  lines: number;
+  anyBounded: boolean;
+  bytes: number;
+}
+
+async function toolListDirSummary(
+  dirPath: string,
+  display: string,
+  depth: number,
+  includeNoisy: boolean,
+  includeIgnored: boolean,
+  context: ToolContext,
+): Promise<ToolResult> {
+  const workspaceRoot = workspaceRootForPath(context, dirPath, true);
+  const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
+  const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
+  const deadlineMs = performance.now() + searchTimeBudgetMs;
+  const skipNoisy = !includeNoisy;
+  const walkState: GitIgnoreWalkState = {
+    truncated: false,
+    timedOut: false,
+    visitedFiles: 0,
+    unreadableDirs: 0,
+  };
+
+  const buckets = new Map<string, FolderSummaryBucket>();
+  let skippedNoisy = 0;
+  let skippedUnreadableEntries = 0;
+  let timedOut = false;
+
+  const bucketKeyFor = (absolutePath: string): string => {
+    const rel = path.relative(dirPath, absolutePath).split(path.sep).join("/");
+    const segments = rel.split("/");
+    if (segments.length <= 1) return ".";
+    const dirSegments = segments.slice(0, -1);
+    return `${dirSegments.slice(0, depth).join("/")}/`;
+  };
+
+  const statBatch: Array<import("./gitignore.js").WorkspaceFileEntry> = [];
+  const flushBatch = async (): Promise<void> => {
+    if (statBatch.length === 0) return;
+    throwIfAborted(context.signal);
+    const batch = statBatch.splice(0, statBatch.length);
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        try {
+          const s = await fs.promises.stat(entry.absolutePath);
+          if (!s.isFile()) return { entry, skip: true as const };
+          if (skipNoisy && s.size >= NOISY_MINIFIED_MIN_BYTES) {
+            const sampleLen = Math.min(s.size, 8_192);
+            const sample = Buffer.allocUnsafe(sampleLen);
+            const handle = await fs.promises.open(entry.absolutePath, "r");
+            let bytesRead = 0;
+            try {
+              const res = await handle.read(sample, 0, sampleLen, 0);
+              bytesRead = res.bytesRead;
+            } finally {
+              await handle.close();
+            }
+            const prefix = sample.subarray(0, bytesRead);
+            if (!isBinary(prefix) && isMinifiedContent(prefix)) {
+              return { entry, skip: false as const, noisy: true as const };
+            }
+          }
+          const lineStats = await inspectFileLineStats(entry.absolutePath, s.size, context.signal);
+          return { entry, skip: false as const, noisy: false as const, unreadable: false as const, bytes: s.size, lineStats };
+        } catch (error) {
+          if (context.signal.aborted) throw error;
+          return { entry, skip: false as const, noisy: false as const, unreadable: true as const };
+        }
+      }),
+    );
+    throwIfAborted(context.signal);
+    for (const res of results) {
+      if (res.skip) continue;
+      if (res.noisy) {
+        skippedNoisy += 1;
+        continue;
+      }
+      if (res.unreadable) {
+        skippedUnreadableEntries += 1;
+        continue;
+      }
+      const folder = bucketKeyFor(res.entry.absolutePath);
+      let bucket = buckets.get(folder);
+      if (bucket === undefined) {
+        bucket = { folder, files: 0, textFiles: 0, binaryFiles: 0, lines: 0, anyBounded: false, bytes: 0 };
+        buckets.set(folder, bucket);
+      }
+      bucket.files += 1;
+      bucket.bytes += res.bytes;
+      if (res.lineStats.isBinary || res.lineStats.lineCountStatus === "unavailable") {
+        bucket.binaryFiles += 1;
+      } else {
+        bucket.textFiles += 1;
+        if (res.lineStats.lineCountStatus === "exact" && typeof res.lineStats.lines === "number") {
+          bucket.lines += res.lineStats.lines;
+        } else if (res.lineStats.lineCountStatus === "bounded") {
+          bucket.lines += res.lineStats.minLines ?? 0;
+          bucket.anyBounded = true;
+        }
+      }
+    }
+  };
+
+  const fileFilter = (entry: import("./gitignore.js").WorkspaceFileEntry): boolean => {
+    if (skipNoisy && isNoisyFileName(entry.absolutePath)) {
+      skippedNoisy += 1;
+      return false;
+    }
+    return true;
+  };
+
+  for await (const entry of walkGitIgnoredFiles(dirPath, {
+    root: workspaceRoot,
+    maxFiles: maxVisitedFiles,
+    deadlineMs,
+    includeIgnored,
+    entryTypes: "files",
+    fileFilter,
+    signal: context.signal,
+    state: walkState,
+  })) {
+    statBatch.push(entry);
+    if (statBatch.length >= GLOB_STAT_BATCH_SIZE) {
+      if (performance.now() >= deadlineMs) {
+        timedOut = true;
+        break;
+      }
+      await flushBatch();
+    }
+  }
+  if (!timedOut) {
+    if (performance.now() >= deadlineMs && statBatch.length > 0) {
+      timedOut = true;
+    } else {
+      await flushBatch();
+    }
+  }
+  throwIfAborted(context.signal);
+
+  const visitedFiles = walkState.visitedFiles ?? 0;
+  const skippedUnreadableDirs = walkState.unreadableDirs ?? 0;
+  const skippedUnreadable = skippedUnreadableDirs + skippedUnreadableEntries;
+  const anyTimedOut = timedOut || walkState.timedOut === true;
+  const walkFileLimitHit = !anyTimedOut && walkState.truncated;
+  const ignoredRoot =
+    !includeIgnored &&
+    walkState.startIgnored === true &&
+    walkState.ignoredRootPath !== undefined &&
+    isPathAtOrAbove(walkState.ignoredRootPath, dirPath)
+      ? context.workspace.display(walkState.ignoredRootPath)
+      : undefined;
+
+  const sortedBuckets = [...buckets.values()].sort((a, b) => {
+    if (a.folder === ".") return -1;
+    if (b.folder === ".") return 1;
+    return a.folder.localeCompare(b.folder);
+  });
+
+  let totalFiles = 0;
+  let totalTextFiles = 0;
+  let totalBinaryFiles = 0;
+  let totalLines = 0;
+  let totalBytes = 0;
+  let anyBounded = false;
+  for (const b of sortedBuckets) {
+    totalFiles += b.files;
+    totalTextFiles += b.textFiles;
+    totalBinaryFiles += b.binaryFiles;
+    totalLines += b.lines;
+    totalBytes += b.bytes;
+    if (b.anyBounded) anyBounded = true;
+  }
+
+  const buildInfo = (outputBudgetTruncated: boolean): {
+    truncated: boolean;
+    complete: boolean;
+    incompleteReasons: string[];
+    notes: string[];
+  } => {
+    const truncated = anyTimedOut || walkFileLimitHit || outputBudgetTruncated;
+    const incompleteReasons: string[] = [];
+    const notes: string[] = [];
+    if (ignoredRoot !== undefined) {
+      incompleteReasons.push("ignored_path");
+      notes.push(`path ${JSON.stringify(ignoredRoot)} is git-ignored (pass include_ignored: true to include)`);
+    }
+    if (outputBudgetTruncated) {
+      incompleteReasons.push("output_budget");
+      notes.push("output limit reached; narrow path or lower depth");
+    }
+    if (anyTimedOut) {
+      incompleteReasons.push("time_budget");
+      notes.push(`stopped after ${formatTimeBudgetLabel(searchTimeBudgetMs)} search time budget before traversal completed`);
+    }
+    if (walkFileLimitHit) {
+      incompleteReasons.push("visited_file_limit");
+      notes.push(`stopped after visiting ${maxVisitedFiles} candidate files before traversal completed`);
+    }
+    if (skippedUnreadable > 0) {
+      incompleteReasons.push("unreadable_entries");
+      notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "entry" : "entries"}`);
+    }
+    if (skippedNoisy > 0) {
+      notes.push(
+        `skipped ${skippedNoisy} noisy/generated ${skippedNoisy === 1 ? "file" : "files"} (pass include_noisy: true to include)`,
+      );
+    }
+    return { truncated, complete: incompleteReasons.length === 0, incompleteReasons, notes };
+  };
+
+  const formatBucketLine = (b: FolderSummaryBucket): string => {
+    const fileLabel = `${b.files} ${b.files === 1 ? "file" : "files"}${b.binaryFiles > 0 ? ` (${b.binaryFiles} binary)` : ""}`;
+    const linePart =
+      b.textFiles > 0
+        ? `, ${b.lines}${b.anyBounded ? "+" : ""} ${b.lines === 1 && !b.anyBounded ? "line" : "lines"}`
+        : "";
+    return `${b.folder}: ${fileLabel}${linePart}, ${b.bytes} bytes`;
+  };
+
+  const header = `${display}/ (summary, depth ${depth}):`;
+  const totalLine =
+    `Total: ${totalFiles} ${totalFiles === 1 ? "file" : "files"}${totalBinaryFiles > 0 ? ` (${totalBinaryFiles} binary)` : ""}, ` +
+    `${totalLines}${anyBounded ? "+" : ""} ${totalLines === 1 && !anyBounded ? "line" : "lines"}, ${totalBytes} bytes`;
+
+  if (sortedBuckets.length === 0) {
+    const info = buildInfo(false);
+    const noteSuffix = info.notes.length > 0 ? `\n... (${info.notes.join("; ")})` : "";
+    const output = `${header}\n(no matching files)\n${totalLine}${noteSuffix}`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: dirPath,
+        summary: true,
+        depth,
+        folders: [],
+        totals: { files: 0, textFiles: 0, binaryFiles: 0, lines: 0, bytes: 0 },
+        truncated: info.truncated,
+        complete: info.complete,
+        incompleteReasons: info.incompleteReasons,
+        visitedFiles,
+        skipped: { unreadable: skippedUnreadable, noisy: skippedNoisy },
+        output: boundRawOutputText(output),
+      },
+    };
+  }
+
+  const blocks: BudgetedBlock[] = sortedBuckets.map((b, idx) => ({
+    lines: idx === 0 ? [header, formatBucketLine(b)] : [formatBucketLine(b)],
+    matchCount: 1,
+  }));
+  const buildFooter = (outputBudgetTruncated: boolean): string | undefined => {
+    const info = buildInfo(outputBudgetTruncated);
+    const noteLine = info.notes.length > 0 ? `... (${info.notes.join("; ")})` : undefined;
+    return noteLine !== undefined ? `${totalLine}\n${noteLine}` : totalLine;
+  };
+  const budgeted = formatBudgetedBlocks(blocks, "\n", MAX_SEARCH_OUTPUT_CHARS, buildFooter);
+  const finalInfo = buildInfo(budgeted.outputBudgetTruncated);
+  const emittedFolders = sortedBuckets.slice(0, budgeted.emittedBlocks).map((b) => ({
+    folder: b.folder,
+    files: b.files,
+    textFiles: b.textFiles,
+    binaryFiles: b.binaryFiles,
+    lines: b.lines,
+    bytes: b.bytes,
+    ...(b.anyBounded ? { anyBounded: true } : {}),
+  }));
+
+  return {
+    output: budgeted.text,
+    isError: false,
+    rawOutput: {
+      path: dirPath,
+      summary: true,
+      depth,
+      folders: emittedFolders,
+      totalFolders: sortedBuckets.length,
+      totals: {
+        files: totalFiles,
+        textFiles: totalTextFiles,
+        binaryFiles: totalBinaryFiles,
+        lines: totalLines,
+        bytes: totalBytes,
+        ...(anyBounded ? { anyBounded: true } : {}),
+      },
+      truncated: finalInfo.truncated,
+      complete: finalInfo.complete,
+      incompleteReasons: finalInfo.incompleteReasons,
+      visitedFiles,
+      skipped: { unreadable: skippedUnreadable, noisy: skippedNoisy },
+      output: boundRawOutputText(budgeted.text),
+    },
+  };
+}
+
+async function toolListDir(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
+  const parsed = parseListDirArgs(args);
+  const dirPath = context.workspace.resolve(parsed.inputPath, "read");
   const display = context.workspace.display(dirPath);
   throwIfAborted(context.signal);
   const stat = await fs.promises.stat(dirPath);
   if (!stat.isDirectory()) throw new Error(`${display} is not a directory.`);
+  if (parsed.summary) {
+    return await toolListDirSummary(
+      dirPath,
+      display,
+      parsed.depth,
+      parsed.includeNoisy,
+      parsed.includeIgnored,
+      context,
+    );
+  }
   const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
   entries.sort((left, right) => {
     if (left.isDirectory() !== right.isDirectory()) return left.isDirectory() ? -1 : 1;
@@ -3865,7 +4781,8 @@ type SearchOutputMode = "content" | "matches" | "files" | "counts";
 
 interface ParsedSearchFilesArgs {
   pattern: string;
-  inputPath: string;
+  inputPaths: string[];
+  multiPath: boolean;
   caseSensitive: boolean;
   maxResults: number;
   contextLines: number;
@@ -3873,6 +4790,7 @@ interface ParsedSearchFilesArgs {
   literal: boolean;
   multiline: boolean;
   include?: string;
+  exclude?: string;
   includeNoisy: boolean;
   includeIgnored: boolean;
   cursor?: string;
@@ -3886,7 +4804,28 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
   if (!multiline && /[\r\n]/.test(pattern)) {
     throw new ToolInputError('Argument "pattern" cannot contain line breaks unless "multiline" is true; search_files matches within individual lines by default.');
   }
-  const inputPath = stringArg(args, "path", { optional: true }) ?? ".";
+  const rawPath = stringArg(args, "path", { optional: true });
+  const rawPaths = args.paths;
+  if (rawPath !== undefined && rawPaths !== undefined) {
+    throw new ToolInputError('Provide either "path" or "paths", not both.');
+  }
+  let inputPaths: string[];
+  let multiPath = false;
+  if (rawPaths !== undefined) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > 20) {
+      throw new ToolInputError('Argument "paths" must be an array of 1 to 20 non-empty path strings.');
+    }
+    inputPaths = [];
+    for (const item of rawPaths) {
+      if (typeof item !== "string" || item.trim().length === 0) {
+        throw new ToolInputError('Argument "paths" must be an array of 1 to 20 non-empty path strings.');
+      }
+      inputPaths.push(item);
+    }
+    multiPath = true;
+  } else {
+    inputPaths = [rawPath ?? "."];
+  }
   const caseSensitive = booleanArg(args, "case_sensitive") ?? false;
   const maxResults = integerArg(args, "max_results", {
     optional: true,
@@ -3920,6 +4859,15 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     }
     include = trimmed;
   }
+  const rawExclude = stringArg(args, "exclude", { optional: true });
+  let exclude: string | undefined;
+  if (rawExclude !== undefined) {
+    const trimmed = rawExclude.trim();
+    if (trimmed.length === 0) {
+      throw new ToolInputError('Argument "exclude" cannot be empty.');
+    }
+    exclude = trimmed;
+  }
   const includeNoisy = booleanArg(args, "include_noisy") ?? false;
   const includeIgnored = booleanArg(args, "include_ignored") ?? false;
   const rawCursor = stringArg(args, "cursor", { optional: true });
@@ -3936,7 +4884,8 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
   }
   return {
     pattern,
-    inputPath,
+    inputPaths,
+    multiPath,
     caseSensitive,
     maxResults,
     contextLines,
@@ -3944,6 +4893,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     literal,
     multiline,
     ...(include === undefined ? {} : { include }),
+    ...(exclude === undefined ? {} : { exclude }),
     includeNoisy,
     includeIgnored,
     ...(cursor === undefined ? {} : { cursor }),
@@ -4046,6 +4996,7 @@ interface CappedFileResume {
   path: string;
   afterLine: number;
   fileVersion?: SearchFileVersion;
+  rootIndex?: number;
 }
 
 interface DecodedTraversalCursor {
@@ -4094,6 +5045,7 @@ function decodeTraversalCursor(
   tool: "search_files" | "glob",
   rootPath: string,
   queryKey: string,
+  maxRoots?: number,
 ): DecodedTraversalCursor {
   const invalid = () =>
     new ToolInputError(
@@ -4128,7 +5080,9 @@ function decodeTraversalCursor(
         rec.path.split("/").some((seg) => seg.length === 0 || seg === "." || seg === "..") ||
         !Number.isSafeInteger(rec.afterLine) ||
         (rec.afterLine as number) < 1 ||
-        (rec.fileVersion !== undefined && !isSearchFileVersion(rec.fileVersion))
+        (rec.fileVersion !== undefined && !isSearchFileVersion(rec.fileVersion)) ||
+        (rec.rootIndex !== undefined &&
+          (!Number.isSafeInteger(rec.rootIndex) || (rec.rootIndex as number) < 0))
       ) {
         throw invalid();
       }
@@ -4136,6 +5090,7 @@ function decodeTraversalCursor(
         path: rec.path,
         afterLine: rec.afterLine as number,
         ...(rec.fileVersion === undefined ? {} : { fileVersion: rec.fileVersion }),
+        ...(typeof rec.rootIndex === "number" && rec.rootIndex > 0 ? { rootIndex: rec.rootIndex } : {}),
       });
     }
   }
@@ -4146,13 +5101,16 @@ function decodeTraversalCursor(
     !/^[a-f0-9]{16}$/u.test(obj.root) ||
     typeof obj.query !== "string" ||
     !/^[a-f0-9]{16}$/u.test(obj.query) ||
-    (!hasAfter && cappedFiles === undefined && (!hasRootIndex || tool !== "glob")) ||
+    (!hasAfter && cappedFiles === undefined && !hasRootIndex) ||
     (hasAfter && (typeof obj.after !== "string" || obj.after.length === 0 || obj.after.length > 4096)) ||
     (obj.afterLine !== undefined &&
       (!hasAfter || !Number.isSafeInteger(obj.afterLine) || (obj.afterLine as number) < 1)) ||
     (obj.fileVersion !== undefined &&
       (tool !== "search_files" || obj.afterLine === undefined || !isSearchFileVersion(obj.fileVersion))) ||
-    (hasRootIndex && (tool !== "glob" || !Number.isSafeInteger(obj.rootIndex) || (obj.rootIndex as number) < 0))
+    (hasRootIndex &&
+      (!Number.isSafeInteger(obj.rootIndex) ||
+        (obj.rootIndex as number) < 0 ||
+        (maxRoots !== undefined && (obj.rootIndex as number) >= maxRoots)))
   ) {
     throw invalid();
   }
@@ -5008,6 +5966,7 @@ type SearchResultEntry = (SearchFileMatches | {
   omittedInFileInconclusive: boolean;
 }) & {
   walkRelativePath: string;
+  rootIndex: number;
   initialResume?: CappedFileResume;
   cappedAfterLine?: number;
   fileVersion: SearchFileVersion;
@@ -5022,6 +5981,8 @@ type PrefetchedSearchFile = (
   | { kind: "noisy" }
 ) & {
   walkRelativePath: string;
+  rootIndex: number;
+  rootIsDirectory: boolean;
   visitedFilesAtEntry: number;
   unreadableDirsAtEntry: number;
 };
@@ -5029,7 +5990,8 @@ type PrefetchedSearchFile = (
 async function toolSearchFiles(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const {
     pattern,
-    inputPath,
+    inputPaths,
+    multiPath,
     caseSensitive,
     maxResults,
     contextLines,
@@ -5037,6 +5999,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     literal,
     multiline,
     include,
+    exclude,
     includeNoisy,
     includeIgnored,
     cursor,
@@ -5051,6 +6014,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       throw new ToolInputError(`Invalid include glob pattern: ${errorMessage(error)}`);
     }
   }
+  let excludeMatcher: ReturnType<typeof compilePathGlob> | undefined;
+  if (exclude !== undefined) {
+    try {
+      excludeMatcher = compilePathGlob(exclude);
+    } catch (error) {
+      throw new ToolInputError(`Invalid exclude glob pattern: ${errorMessage(error)}`);
+    }
+  }
 
   const spanMatcher = outputMode === "matches" || outputMode === "counts" || multiline
     ? createSearchSpanMatcher(pattern, literal, caseSensitive, multiline)
@@ -5059,18 +6030,27 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     ? createSearchLineMatcher(pattern, literal, caseSensitive, maxResults)
     : undefined;
 
-  const searchPath = context.workspace.resolve(inputPath, "read");
-  const displayRoot = context.workspace.display(searchPath);
-  const stat = await fs.promises.stat(searchPath);
-  if (!stat.isFile() && !stat.isDirectory()) {
-    throw new Error(`${displayRoot} is neither a file nor a directory.`);
+  const resolvedRaw = inputPaths.map((p) => context.workspace.resolve(p, "read"));
+  const resolvedPaths: string[] = [];
+  const seenResolved = new Set<string>();
+  for (const resolved of resolvedRaw) {
+    const key = process.platform === "win32" || process.platform === "darwin" ? resolved.toLowerCase() : resolved;
+    if (seenResolved.has(key)) continue;
+    seenResolved.add(key);
+    resolvedPaths.push(resolved);
   }
-  const workspaceRoot = workspaceRootForPath(context, searchPath, stat.isDirectory());
+  const singleSearchPath = resolvedPaths[0]!;
+  const displayRoot =
+    resolvedPaths.length === 1
+      ? context.workspace.display(singleSearchPath)
+      : `${resolvedPaths.length} paths`;
+  const cursorRootKey = resolvedPaths.join("\0");
   const searchQueryKey = JSON.stringify({
     pattern,
     caseSensitive,
     literal,
     include: include ?? null,
+    ...(exclude === undefined ? {} : { exclude }),
     includeNoisy,
     includeIgnored,
     outputMode,
@@ -5078,8 +6058,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   });
   const decodedCursor =
     cursor !== undefined
-      ? decodeTraversalCursor(cursor, "search_files", searchPath, searchQueryKey)
+      ? decodeTraversalCursor(cursor, "search_files", cursorRootKey, searchQueryKey, resolvedPaths.length)
       : undefined;
+  const startRootIndex = decodedCursor?.rootIndex ?? 0;
+  if (startRootIndex >= resolvedPaths.length) {
+    throw new ToolInputError(
+      'Invalid search_files cursor. Copy the complete cursor from the previous result and try again, or restart without a cursor.',
+    );
+  }
   const startAfter = decodedCursor?.after;
   const startAfterLine = decodedCursor?.afterLine;
   const startFileVersion = decodedCursor?.fileVersion;
@@ -5087,10 +6073,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const searchTimeBudgetMs = context.searchTimeBudgetMs ?? DEFAULT_SEARCH_TIME_BUDGET_MS;
   const maxVisitedFiles = context.searchMaxVisitedFiles ?? MAX_SEARCH_VISITED_FILES;
   const deadlineMs = performance.now() + searchTimeBudgetMs;
-  const skipNoisy = !includeNoisy && stat.isDirectory() && !includeExplicitlyTargetsNoisy(include);
 
   const blocks: BudgetedBlock[] = [];
   const blockWalkPaths: string[] = [];
+  const blockRootIndices: number[] = [];
   const searchEntries: SearchResultEntry[] = [];
   const matchedFiles: string[] = [];
   const countEntries: Array<{ path: string; matches: number }> = [];
@@ -5105,30 +6091,36 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let skippedUnreadable = 0;
   let skippedBinary = 0;
   let skippedNoisy = 0;
+  let skippedMissingRoots = 0;
+  const ignoredRoots: string[] = [];
   let includedFiles = 0;
   let searchedFiles = 0;
   let partialBoundaryResume: CappedFileResume | undefined;
   let cappedBoundaryResume: CappedFileResume | undefined;
   const cappedFileResumes: CappedFileResume[] = [];
   const remainingCappedFromCursor: CappedFileResume[] = [];
-  const walkState: import("./gitignore.js").GitIgnoreWalkState = {
-    truncated: false,
-    timedOut: false,
-    visitedFiles: 0,
-    unreadableDirs: 0,
-  };
+  let totalVisitedFiles = 0;
+  let totalSkippedUnreadableDirs = 0;
+  let anyWalkTimedOut = false;
+  let anyWalkFileLimitHit = false;
+  let anyRootWasDirectory = false;
+  let singleRootIsFile = false;
+  const seenAbsoluteFiles = new Set<string>();
 
   const CHUNK_LINES = SEARCH_CHUNK_LINES;
 
   const readCandidateFile = async (
     filePath: string,
     walkRelativePath: string,
+    rootIndex: number,
+    rootIsDirectory: boolean,
+    skipNoisyForRoot: boolean,
     visitedFilesAtEntry: number,
     unreadableDirsAtEntry: number,
   ): Promise<PrefetchedSearchFile> => {
-    const meta = { walkRelativePath, visitedFilesAtEntry, unreadableDirsAtEntry };
+    const meta = { walkRelativePath, rootIndex, rootIsDirectory, visitedFilesAtEntry, unreadableDirsAtEntry };
     if (context.signal.aborted) return { kind: "skip", ...meta };
-    if (skipNoisy && isNoisyFileName(filePath)) return { kind: "noisy", ...meta };
+    if (skipNoisyForRoot && isNoisyFileName(filePath)) return { kind: "noisy", ...meta };
     let buffer: Buffer;
     let fileVersion: SearchFileVersion;
     let handle: fs.promises.FileHandle | undefined;
@@ -5151,13 +6143,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       }
     }
     if (isBinary(buffer)) return { kind: "binary", ...meta };
-    if (skipNoisy && isMinifiedContent(buffer)) return { kind: "noisy", ...meta };
+    if (skipNoisyForRoot && isMinifiedContent(buffer)) return { kind: "noisy", ...meta };
     return { kind: "ok", filePath, buffer, fileVersion, ...meta };
   };
 
-  let consumedVisitedFiles = 0;
-  let consumedUnreadableDirs = 0;
+  let consumedVisitedFilesInRoot = 0;
+  let consumedUnreadableDirsInRoot = 0;
   let lastProcessedWalkPath: string | undefined;
+  let lastProcessedRootIndex: number | undefined;
+  let lastWalkRelativePath: string | undefined;
+  let lastWalkRootIndex: number | undefined;
+  let resumeRootStartIndex: number | undefined;
 
   const searchOneFile = async (
     item: PrefetchedSearchFile,
@@ -5167,11 +6163,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     if (resultLimitHit || probeInconclusive || searchTimedOut) return;
     throwIfAborted(context.signal);
     const markWalkProcessed = (): void => {
-      if (!fromCappedResume) lastProcessedWalkPath = item.walkRelativePath;
+      if (!fromCappedResume) {
+        lastProcessedWalkPath = item.walkRelativePath;
+        lastProcessedRootIndex = item.rootIndex;
+      }
     };
     if (!fromCappedResume) {
-      consumedVisitedFiles = item.visitedFilesAtEntry;
-      consumedUnreadableDirs = item.unreadableDirsAtEntry;
+      consumedVisitedFilesInRoot = item.visitedFilesAtEntry;
+      consumedUnreadableDirsInRoot = item.unreadableDirsAtEntry;
     }
     if (item.kind === "skip") {
       markWalkProcessed();
@@ -5199,9 +6198,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
     const { filePath, buffer, fileVersion } = item;
+    const isDirRoot = item.rootIsDirectory;
     searchedFiles += 1;
     const relative = context.workspace.display(filePath);
-    const atWalkBoundary = item.walkRelativePath === startAfter;
+    const atWalkBoundary = item.rootIndex === startRootIndex && item.walkRelativePath === startAfter;
     const resumePosition = cappedResume?.afterLine ?? (atWalkBoundary ? startAfterLine : undefined);
     const resumeVersion = cappedResume !== undefined
       ? cappedResume.fileVersion
@@ -5258,7 +6258,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         return;
       }
 
-      const perFileCap = stat.isDirectory() ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
+      const perFileCap = isDirRoot ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
       const limit = outputMode === "files" ? 1 : Math.min(maxResults - selectedCount, perFileCap);
       const hits = runScan(fileStart, limit, false)!;
       markWalkProcessed();
@@ -5268,6 +6268,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       if (outputMode === "files") {
         blocks.push({ lines: [relative], matchCount: 1 });
         blockWalkPaths.push(item.walkRelativePath);
+        blockRootIndices.push(item.rootIndex);
         return;
       }
 
@@ -5281,7 +6282,12 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         omittedInFileInconclusive = probe === undefined;
         if (omittedInFile > 0 || omittedInFileInconclusive) {
           // In matches mode the cursor's legacy afterLine field holds an offset in the scanned text.
-          const resume = { path: item.walkRelativePath, afterLine: next, fileVersion };
+          const resume: CappedFileResume = {
+            path: item.walkRelativePath,
+            afterLine: next,
+            fileVersion,
+            ...(item.rootIndex > 0 ? { rootIndex: item.rootIndex } : {}),
+          };
           if (selectedCount >= maxResults) {
             resultLimitHit = omittedInFile > 0;
             probeInconclusive = omittedInFileInconclusive;
@@ -5302,6 +6308,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         omittedInFile,
         omittedInFileInconclusive,
         walkRelativePath: item.walkRelativePath,
+        rootIndex: item.rootIndex,
         fileVersion,
         ...(cappedResume === undefined ? {} : { initialResume: cappedResume }),
         ...(cappedAfterLine === undefined ? {} : { cappedAfterLine }),
@@ -5336,6 +6343,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         matchedFiles.push(relative);
         blocks.push({ lines: [relative], matchCount: 1 });
         blockWalkPaths.push(item.walkRelativePath);
+        blockRootIndices.push(item.rootIndex);
         selectedCount += 1;
         markWalkProcessed();
         return;
@@ -5399,12 +6407,13 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           matchedFiles.push(relative);
           blocks.push({ lines: [relative], matchCount: 1 });
           blockWalkPaths.push(item.walkRelativePath);
+          blockRootIndices.push(item.rootIndex);
           selectedCount += 1;
-          lastProcessedWalkPath = item.walkRelativePath;
+          markWalkProcessed();
           return;
         }
       }
-      lastProcessedWalkPath = item.walkRelativePath;
+      markWalkProcessed();
       return;
     }
 
@@ -5414,7 +6423,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       return;
     }
 
-    const perFileCap = stat.isDirectory() ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
+    const perFileCap = isDirRoot ? MAX_SEARCH_MATCHES_PER_FILE : maxResults;
     const targetFileHits = Math.min(maxResults - selectedCount, perFileCap);
     const fileSelectedIndices: number[] = [];
     let resumeLine = lines.length;
@@ -5432,10 +6441,8 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     let omittedInFile = 0;
     let omittedInFileInconclusive = false;
     const hitGlobalLimit = selectedCount + fileSelectedIndices.length >= maxResults;
-    if (!hitGlobalLimit && stat.isDirectory() && fileSelectedIndices.length >= perFileCap && resumeLine < lines.length) {
+    if (!hitGlobalLimit && isDirRoot && fileSelectedIndices.length >= perFileCap && resumeLine < lines.length) {
       const extraHits: number[] = [];
-      // First probe for a single extra match so a timeout on a later line in the same chunk
-      // cannot hide an already-confirmed omission.
       let countResumeLine = lines.length;
       for (let start = resumeLine; start < lines.length; start += CHUNK_LINES) {
         await runChunk(start, 1, true, extraHits);
@@ -5467,7 +6474,12 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         ? resumeLine
         : undefined;
     if (cappedAfterLine !== undefined) {
-      cappedFileResumes.push({ path: item.walkRelativePath, afterLine: cappedAfterLine, fileVersion });
+      cappedFileResumes.push({
+        path: item.walkRelativePath,
+        afterLine: cappedAfterLine,
+        fileVersion,
+        ...(item.rootIndex > 0 ? { rootIndex: item.rootIndex } : {}),
+      });
     }
 
     if (fileSelectedIndices.length > 0) {
@@ -5501,6 +6513,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           enclosingByIndex,
         ),
         walkRelativePath: item.walkRelativePath,
+        rootIndex: item.rootIndex,
         fileVersion,
         ...(cappedResume === undefined ? {} : { initialResume: cappedResume }),
         ...(cappedAfterLine === undefined ? {} : { cappedAfterLine }),
@@ -5511,14 +6524,18 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     }
 
     if (hitGlobalLimit && resumeLine < lines.length) {
-      // Probe separately after committing maxResults so a timeout on a later line
-      // never discards already-found matches.
       await probeFrom(resumeLine);
       if (resultLimitHit || probeInconclusive) {
+        const boundary: CappedFileResume = {
+          path: item.walkRelativePath,
+          afterLine: resumeLine,
+          fileVersion,
+          ...(item.rootIndex > 0 ? { rootIndex: item.rootIndex } : {}),
+        };
         if (fromCappedResume) {
-          cappedBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
+          cappedBoundaryResume = boundary;
         } else {
-          partialBoundaryResume = { path: item.walkRelativePath, afterLine: resumeLine, fileVersion };
+          partialBoundaryResume = boundary;
         }
       }
     }
@@ -5539,27 +6556,39 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         break;
       }
       const entry = resumeCappedFiles[i]!;
+      const entryRootIndex = entry.rootIndex ?? 0;
+      if (entryRootIndex >= resolvedPaths.length) continue;
+      const entrySearchPath = resolvedPaths[entryRootIndex]!;
+      let entryRootStat: fs.Stats;
+      try {
+        entryRootStat = await fs.promises.stat(entrySearchPath);
+      } catch {
+        continue;
+      }
+      if (!entryRootStat.isFile() && !entryRootStat.isDirectory()) continue;
+      const entryWorkspaceRoot = workspaceRootForPath(context, entrySearchPath, entryRootStat.isDirectory());
       let resolvedFile: string;
       try {
-        const candidate = path.resolve(workspaceRoot, ...entry.path.split("/"));
+        const candidate = path.resolve(entryWorkspaceRoot, ...entry.path.split("/"));
         resolvedFile = context.workspace.resolve(candidate, "read");
       } catch {
         continue;
       }
-      const relToSearch = path.relative(searchPath, resolvedFile);
+      const relToSearch = path.relative(entrySearchPath, resolvedFile);
       if (relToSearch === ".." || relToSearch.startsWith(`..${path.sep}`) || path.isAbsolute(relToSearch)) {
         continue;
       }
-      if (includeMatcher !== undefined) {
-        const relativeForFilter = stat.isFile()
-          ? path.basename(searchPath)
+      if (includeMatcher !== undefined || excludeMatcher !== undefined) {
+        const relativeForFilter = entryRootStat.isFile()
+          ? path.basename(entrySearchPath)
           : relToSearch.split(path.sep).join("/");
-        if (!includeMatcher.test(relativeForFilter)) continue;
+        if (includeMatcher !== undefined && !includeMatcher.test(relativeForFilter)) continue;
+        if (excludeMatcher !== undefined && excludeMatcher.test(relativeForFilter)) continue;
       }
       // Verify the file is still visible under current .gitignore rules.
       let visibleUnderIgnore = false;
       for await (const _entry of walkGitIgnoredFiles(resolvedFile, {
-        root: workspaceRoot,
+        root: entryWorkspaceRoot,
         maxFiles: 1,
         includeIgnored,
         signal: context.signal,
@@ -5567,12 +6596,20 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         visibleUnderIgnore = true;
       }
       if (!visibleUnderIgnore) continue;
-      const prefetched = await readCandidateFile(resolvedFile, entry.path, 0, 0);
+      const skipNoisyForEntry = !includeNoisy && entryRootStat.isDirectory() && !includeExplicitlyTargetsNoisy(include);
+      const prefetched = await readCandidateFile(
+        resolvedFile,
+        entry.path,
+        entryRootIndex,
+        entryRootStat.isDirectory(),
+        skipNoisyForEntry,
+        0,
+        0,
+      );
       const prevSelected = selectedCount;
       replayedCappedCount += 1;
       await searchOneFile(prefetched, entry);
       if ((resultLimitHit || probeInconclusive) && selectedCount === prevSelected) {
-        // This capped file was only probed because maxResults was already full; keep it for the next page.
         remainingCappedFromCursor.push(...resumeCappedFiles.slice(i));
         break;
       }
@@ -5580,135 +6617,271 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   }
 
   const shouldRunMainWalk =
-    (decodedCursor === undefined || startAfter !== undefined) &&
+    (decodedCursor === undefined || startAfter !== undefined || startRootIndex > 0) &&
     !resultLimitHit &&
     !probeInconclusive &&
     !searchTimedOut;
 
-  const narrowedSearch =
-    shouldRunMainWalk && stat.isDirectory()
-      ? await narrowWalkStartPath(searchPath, include)
-      : { walkPath: searchPath, missing: !shouldRunMainWalk, attemptedPath: searchPath };
-  const walkFileFilter =
-    includeMatcher === undefined
-      ? undefined
-      : (entry: import("./gitignore.js").WorkspaceFileEntry) => {
-          const relativeForFilter = stat.isFile()
-            ? path.basename(searchPath)
-            : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
-          return includeMatcher!.test(relativeForFilter);
-        };
-  const iterator = narrowedSearch.missing
-    ? (async function* (): AsyncGenerator<import("./gitignore.js").WorkspaceFileEntry> {})()[Symbol.asyncIterator]()
-    : walkGitIgnoredFiles(narrowedSearch.walkPath, {
-        root: workspaceRoot,
-        maxFiles: maxVisitedFiles,
-        deadlineMs,
-        includeIgnored,
-        ...(startAfter === undefined ? {} : { startAfter }),
-        ...(startAfterLine === undefined ? {} : { startInclusive: true }),
-        ...(walkFileFilter === undefined ? {} : { fileFilter: walkFileFilter }),
-        signal: context.signal,
-        state: walkState,
-      })[Symbol.asyncIterator]();
-  let iteratorDone = false;
-  let deferredWalkError: unknown;
-  let hasDeferredWalkError = false;
-  const pendingReads: Array<Promise<PrefetchedSearchFile>> = [];
   let hasUnconsumedPrefetch = false;
-
-  const fillQueue = async (): Promise<void> => {
-    const targetConcurrency = selectedCount >= maxResults ? 4 : SEARCH_READ_CONCURRENCY;
-    while (!iteratorDone && pendingReads.length < targetConcurrency) {
-      throwIfAborted(context.signal);
+  if (shouldRunMainWalk) {
+    mainWalkStarted = true;
+    for (let rootIndex = startRootIndex; rootIndex < resolvedPaths.length; rootIndex++) {
+      if (resultLimitHit || probeInconclusive || searchTimedOut || anyWalkTimedOut || anyWalkFileLimitHit) break;
       if (performance.now() >= deadlineMs) {
         searchTimedOut = true;
-        iteratorDone = true;
+        if (rootIndex > startRootIndex) resumeRootStartIndex = rootIndex;
         break;
       }
-      let next: IteratorResult<import("./gitignore.js").WorkspaceFileEntry>;
+      const searchPath = resolvedPaths[rootIndex]!;
+      let stat: fs.Stats;
       try {
-        next = await iterator.next();
+        stat = await fs.promises.stat(searchPath);
       } catch (error) {
-        deferredWalkError = error;
-        hasDeferredWalkError = true;
-        iteratorDone = true;
-        break;
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (inputPaths.length > 1 && (code === "ENOENT" || code === "ENOTDIR")) {
+          skippedMissingRoots += 1;
+          continue;
+        }
+        throw error;
       }
-      if (next.done) {
-        iteratorDone = true;
-        break;
+      if (!stat.isFile() && !stat.isDirectory()) {
+        if (inputPaths.length > 1) {
+          skippedMissingRoots += 1;
+          continue;
+        }
+        throw new Error(`${context.workspace.display(searchPath)} is neither a file nor a directory.`);
       }
-      const entry = next.value;
-      pendingReads.push(
-        readCandidateFile(
-          entry.absolutePath,
-          entry.relativePath,
-          walkState.visitedFiles ?? 0,
-          walkState.unreadableDirs ?? 0,
-        ),
-      );
-    }
-  };
+      if (stat.isDirectory()) anyRootWasDirectory = true;
+      else if (resolvedPaths.length === 1) singleRootIsFile = true;
 
-  try {
-    if (shouldRunMainWalk) {
-      mainWalkStarted = true;
-      while (!resultLimitHit && !probeInconclusive && !searchTimedOut) {
-        await fillQueue();
-        if (pendingReads.length === 0) {
-          if (hasDeferredWalkError) throw deferredWalkError;
-          break;
-        }
-        if (performance.now() >= deadlineMs) {
-          searchTimedOut = true;
-          break;
-        }
-        const item = await pendingReads.shift()!;
-        await searchOneFile(item);
+      const remainingBudgetFiles = Math.max(0, maxVisitedFiles - totalVisitedFiles);
+      if (remainingBudgetFiles === 0) {
+        anyWalkFileLimitHit = true;
+        if (rootIndex > startRootIndex) resumeRootStartIndex = rootIndex;
+        break;
       }
-    }
-  } finally {
-    hasUnconsumedPrefetch = pendingReads.length > 0;
-    await iterator.return?.(undefined);
-    if (pendingReads.length > 0) {
-      await Promise.allSettled(pendingReads);
+
+      const workspaceRoot = workspaceRootForPath(context, searchPath, stat.isDirectory());
+      const skipNoisy = !includeNoisy && stat.isDirectory() && !includeExplicitlyTargetsNoisy(include);
+      const walkState: import("./gitignore.js").GitIgnoreWalkState = {
+        truncated: false,
+        timedOut: false,
+        visitedFiles: 0,
+        unreadableDirs: 0,
+      };
+      consumedVisitedFilesInRoot = 0;
+      consumedUnreadableDirsInRoot = 0;
+
+      const narrowedSearch = stat.isDirectory()
+        ? await narrowWalkStartPath(searchPath, include)
+        : { walkPath: searchPath, missing: false, attemptedPath: searchPath };
+      const walkFileFilter =
+        includeMatcher === undefined && excludeMatcher === undefined
+          ? undefined
+          : (entry: import("./gitignore.js").WorkspaceFileEntry) => {
+              const relativeForFilter = stat.isFile()
+                ? path.basename(searchPath)
+                : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
+              if (includeMatcher !== undefined && !includeMatcher.test(relativeForFilter)) return false;
+              if (excludeMatcher !== undefined && excludeMatcher.test(relativeForFilter)) return false;
+              return true;
+            };
+      const rootStartAfter = rootIndex === startRootIndex ? startAfter : undefined;
+      const rootStartAfterLine = rootIndex === startRootIndex ? startAfterLine : undefined;
+      const iterator = narrowedSearch.missing
+        ? (async function* (): AsyncGenerator<import("./gitignore.js").WorkspaceFileEntry> {})()[Symbol.asyncIterator]()
+        : walkGitIgnoredFiles(narrowedSearch.walkPath, {
+            root: workspaceRoot,
+            maxFiles: remainingBudgetFiles,
+            deadlineMs,
+            includeIgnored,
+            ...(rootStartAfter === undefined ? {} : { startAfter: rootStartAfter }),
+            ...(rootStartAfterLine === undefined ? {} : { startInclusive: true }),
+            ...(walkFileFilter === undefined ? {} : { fileFilter: walkFileFilter }),
+            signal: context.signal,
+            state: walkState,
+          })[Symbol.asyncIterator]();
+      let iteratorDone = false;
+      let deferredWalkError: unknown;
+      let hasDeferredWalkError = false;
+      const pendingReads: Array<Promise<PrefetchedSearchFile>> = [];
+      let rootHasUnconsumedPrefetch = false;
+      const searchedBeforeRoot = searchedFiles;
+
+      const isCoveredByEarlierRoot = (
+        absolutePath: string,
+        absKey: string,
+        fileIsNoisyForDirRoot: boolean,
+      ): boolean => {
+        for (let prevIdx = 0; prevIdx < rootIndex; prevIdx++) {
+          const prevRoot = resolvedPaths[prevIdx]!;
+          if (!isPathAtOrAbove(prevRoot, absolutePath)) continue;
+          const prevIsExactFile =
+            prevRoot === absolutePath ||
+            ((process.platform === "win32" || process.platform === "darwin") &&
+              prevRoot.toLowerCase() === absKey);
+          if (
+            !prevIsExactFile &&
+            fileIsNoisyForDirRoot &&
+            !includeNoisy &&
+            !includeExplicitlyTargetsNoisy(include)
+          ) {
+            continue;
+          }
+          if (includeMatcher === undefined && excludeMatcher === undefined) {
+            return true;
+          }
+          const prevRel = prevIsExactFile
+            ? path.basename(prevRoot)
+            : path.relative(prevRoot, absolutePath).split(path.sep).join("/");
+          const prevIncluded = includeMatcher === undefined || includeMatcher.test(prevRel);
+          const prevExcluded = excludeMatcher !== undefined && excludeMatcher.test(prevRel);
+          if (prevIncluded && !prevExcluded) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const fillQueue = async (): Promise<void> => {
+        const targetConcurrency = selectedCount >= maxResults ? 4 : SEARCH_READ_CONCURRENCY;
+        while (!iteratorDone && pendingReads.length < targetConcurrency) {
+          throwIfAborted(context.signal);
+          if (performance.now() >= deadlineMs) {
+            searchTimedOut = true;
+            iteratorDone = true;
+            break;
+          }
+          let next: IteratorResult<import("./gitignore.js").WorkspaceFileEntry>;
+          try {
+            next = await iterator.next();
+          } catch (error) {
+            deferredWalkError = error;
+            hasDeferredWalkError = true;
+            iteratorDone = true;
+            break;
+          }
+          if (next.done) {
+            iteratorDone = true;
+            break;
+          }
+          const entry = next.value;
+          const absKey =
+            process.platform === "win32" || process.platform === "darwin"
+              ? entry.absolutePath.toLowerCase()
+              : entry.absolutePath;
+          if (seenAbsoluteFiles.has(absKey)) continue;
+          const mayRelaxNoisyFromDir =
+            stat.isFile() && !includeNoisy && !includeExplicitlyTargetsNoisy(include);
+          if (!mayRelaxNoisyFromDir && isCoveredByEarlierRoot(entry.absolutePath, absKey, false)) {
+            continue;
+          }
+          pendingReads.push(
+            readCandidateFile(
+              entry.absolutePath,
+              entry.relativePath,
+              rootIndex,
+              stat.isDirectory(),
+              skipNoisy,
+              walkState.visitedFiles ?? 0,
+              walkState.unreadableDirs ?? 0,
+            ),
+          );
+        }
+      };
+
+      try {
+        while (!resultLimitHit && !probeInconclusive && !searchTimedOut) {
+          await fillQueue();
+          if (pendingReads.length === 0) {
+            if (hasDeferredWalkError) throw deferredWalkError;
+            break;
+          }
+          if (performance.now() >= deadlineMs) {
+            searchTimedOut = true;
+            break;
+          }
+          const item = await pendingReads.shift()!;
+          if (item.kind === "ok") {
+            const absKey =
+              process.platform === "win32" || process.platform === "darwin"
+                ? item.filePath.toLowerCase()
+                : item.filePath;
+            if (seenAbsoluteFiles.has(absKey)) continue;
+            if (stat.isFile() && !includeNoisy && !includeExplicitlyTargetsNoisy(include)) {
+              const noisyInDir = isNoisyFileName(item.filePath) || isMinifiedContent(item.buffer);
+              if (isCoveredByEarlierRoot(item.filePath, absKey, noisyInDir)) continue;
+            }
+            seenAbsoluteFiles.add(absKey);
+          }
+          await searchOneFile(item);
+        }
+      } finally {
+        rootHasUnconsumedPrefetch = pendingReads.length > 0;
+        if (rootHasUnconsumedPrefetch) hasUnconsumedPrefetch = true;
+        await iterator.return?.(undefined);
+        if (pendingReads.length > 0) {
+          await Promise.allSettled(pendingReads);
+        }
+      }
+
+      const stoppedEarlyInRoot = resultLimitHit || probeInconclusive || searchTimedOut;
+      totalSkippedUnreadableDirs += stoppedEarlyInRoot ? consumedUnreadableDirsInRoot : (walkState.unreadableDirs ?? 0);
+      totalVisitedFiles += stoppedEarlyInRoot ? consumedVisitedFilesInRoot : (walkState.visitedFiles ?? 0);
+      if (!rootHasUnconsumedPrefetch && walkState.lastRelativePath !== undefined) {
+        lastWalkRelativePath = walkState.lastRelativePath;
+        lastWalkRootIndex = rootIndex;
+      }
+      if (!resultLimitHit && !probeInconclusive && walkState.timedOut === true) {
+        anyWalkTimedOut = true;
+        if (rootIndex > startRootIndex && lastProcessedRootIndex !== rootIndex && lastWalkRootIndex !== rootIndex) {
+          resumeRootStartIndex = rootIndex;
+        }
+      } else if (!stoppedEarlyInRoot && walkState.truncated) {
+        anyWalkFileLimitHit = true;
+        if (rootIndex > startRootIndex && lastProcessedRootIndex !== rootIndex && lastWalkRootIndex !== rootIndex) {
+          resumeRootStartIndex = rootIndex;
+        }
+      }
+
+      let ignoredForRoot: string | undefined =
+        !includeIgnored &&
+        walkState.startIgnored === true &&
+        walkState.ignoredRootPath !== undefined &&
+        isPathAtOrAbove(walkState.ignoredRootPath, narrowedSearch.walkPath)
+          ? walkState.ignoredRootPath
+          : undefined;
+      if (!includeIgnored && ignoredForRoot === undefined && narrowedSearch.missing && stat.isDirectory()) {
+        ignoredForRoot = await findIgnoredAncestorPath(narrowedSearch.attemptedPath, workspaceRoot);
+      }
+      if (
+        !includeIgnored &&
+        ignoredForRoot === undefined &&
+        searchedFiles === searchedBeforeRoot &&
+        include !== undefined &&
+        stat.isDirectory()
+      ) {
+        const exactInclude = extractExactGlobPath(include);
+        if (exactInclude !== undefined) {
+          ignoredForRoot = await findIgnoredAncestorPath(
+            path.join(searchPath, ...exactInclude.split("/")),
+            workspaceRoot,
+          );
+        }
+      }
+      if (ignoredForRoot !== undefined) {
+        ignoredRoots.push(context.workspace.display(ignoredForRoot));
+      }
     }
   }
 
   const stoppedEarly = resultLimitHit || probeInconclusive || searchTimedOut;
-  skippedUnreadable += stoppedEarly ? consumedUnreadableDirs : (walkState.unreadableDirs ?? 0);
-  const visitedFiles = (stoppedEarly ? consumedVisitedFiles : (walkState.visitedFiles ?? 0)) + replayedCappedCount;
-  const timedOut = searchTimedOut || (!resultLimitHit && !probeInconclusive && walkState.timedOut === true);
-  const walkFileLimitHit = !stoppedEarly && walkState.truncated && !timedOut;
+  skippedUnreadable += totalSkippedUnreadableDirs;
+  const visitedFiles = totalVisitedFiles + replayedCappedCount;
+  const timedOut = searchTimedOut || (!resultLimitHit && !probeInconclusive && anyWalkTimedOut);
+  const walkFileLimitHit = !stoppedEarly && anyWalkFileLimitHit && !timedOut;
   const walkTruncated = timedOut || walkFileLimitHit;
-  let ignoredTargetPath: string | undefined =
-    !includeIgnored &&
-    walkState.startIgnored === true &&
-    walkState.ignoredRootPath !== undefined &&
-    isPathAtOrAbove(walkState.ignoredRootPath, narrowedSearch.walkPath)
-      ? walkState.ignoredRootPath
-      : undefined;
-  if (!includeIgnored && ignoredTargetPath === undefined && shouldRunMainWalk && narrowedSearch.missing && stat.isDirectory()) {
-    ignoredTargetPath = await findIgnoredAncestorPath(narrowedSearch.attemptedPath, workspaceRoot);
-  }
-  if (
-    !includeIgnored &&
-    ignoredTargetPath === undefined &&
-    shouldRunMainWalk &&
-    searchedFiles === 0 &&
-    include !== undefined &&
-    stat.isDirectory()
-  ) {
-    const exactInclude = extractExactGlobPath(include);
-    if (exactInclude !== undefined) {
-      ignoredTargetPath = await findIgnoredAncestorPath(
-        path.join(searchPath, ...exactInclude.split("/")),
-        workspaceRoot,
-      );
-    }
-  }
-  const startPathIgnored = ignoredTargetPath !== undefined;
+  const startPathIgnored = ignoredRoots.length > 0;
 
   const buildSearchIncompleteInfo = (
     outputBudgetTruncated: boolean,
@@ -5766,6 +6939,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       incompleteReasons.push("unreadable_entries");
       notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "entry" : "entries"}`);
     }
+    if (skippedMissingRoots > 0) {
+      notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
+    }
+    if (ignoredRoots.length > 0 && (matchedFiles.length > 0 || countEntries.length > 0 || ignoredRoots.length < resolvedPaths.length)) {
+      notes.push(
+        `skipped ${ignoredRoots.length} git-ignored ${ignoredRoots.length === 1 ? "path" : "paths"} (${ignoredRoots.join(", ")})`,
+      );
+    }
     if (skippedNoisy > 0) {
       notes.push(
         `skipped ${skippedNoisy} noisy/generated ${skippedNoisy === 1 ? "file" : "files"} (pass include_noisy: true to include)`,
@@ -5779,7 +6960,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         outputMode === "content" && explicitContextLines && contextLines > 0 && outputBudgetTruncated
           ? ", or lower context_lines"
           : "";
-      notes.push(`narrow path, include, or pattern${lowerContextHint} for complete results`);
+      notes.push(`narrow path, include, exclude, or pattern${lowerContextHint} for complete results`);
     }
     const complete = incompleteReasons.length === 0;
     return { truncated, complete, incompleteReasons, notes };
@@ -5790,14 +6971,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     oversized: skippedOversized,
     binary: skippedBinary,
     noisy: skippedNoisy,
+    ...(skippedMissingRoots > 0 ? { missingPaths: skippedMissingRoots } : {}),
+    ...(ignoredRoots.length > 0 ? { ignoredPaths: ignoredRoots.length } : {}),
   };
 
   const dedupeCapped = (items: readonly CappedFileResume[]): CappedFileResume[] => {
     const seen = new Set<string>();
     const out: CappedFileResume[] = [];
     for (const item of items) {
-      if (seen.has(item.path)) continue;
-      seen.add(item.path);
+      const key = `${item.rootIndex ?? 0}\0${item.path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       out.push(item);
       if (out.length >= 50) break;
     }
@@ -5812,34 +6996,42 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let defaultAfter: string | undefined;
   let defaultAfterLine: number | undefined;
   let defaultFileVersion: SearchFileVersion | undefined;
+  let defaultRootIndex: number | undefined;
   if (partialBoundaryResume !== undefined) {
     defaultAfter = partialBoundaryResume.path;
     defaultAfterLine = partialBoundaryResume.afterLine;
     defaultFileVersion = partialBoundaryResume.fileVersion;
-  } else if (!mainWalkStarted && startAfter !== undefined) {
+    defaultRootIndex = partialBoundaryResume.rootIndex;
+  } else if (!mainWalkStarted && (startAfter !== undefined || startRootIndex > 0)) {
     defaultAfter = startAfter;
     defaultAfterLine = startAfterLine;
     defaultFileVersion = startFileVersion;
-  } else if (stat.isDirectory() && (walkTruncated || resultLimitHit || probeInconclusive)) {
-    defaultAfter =
-      resultLimitHit || probeInconclusive || hasUnconsumedPrefetch
-        ? (lastProcessedWalkPath ?? startAfter)
-        : (walkState.lastRelativePath ?? lastProcessedWalkPath ?? startAfter);
+    defaultRootIndex = startRootIndex > 0 ? startRootIndex : undefined;
+  } else if (resumeRootStartIndex !== undefined && (lastProcessedRootIndex === undefined || resumeRootStartIndex > lastProcessedRootIndex)) {
+    defaultRootIndex = resumeRootStartIndex;
+  } else if ((anyRootWasDirectory || resolvedPaths.length > 1) && (walkTruncated || resultLimitHit || probeInconclusive)) {
+    if (resultLimitHit || probeInconclusive || hasUnconsumedPrefetch) {
+      defaultAfter = lastProcessedWalkPath ?? startAfter;
+      defaultRootIndex = lastProcessedRootIndex ?? (startRootIndex > 0 ? startRootIndex : undefined);
+    } else {
+      defaultAfter = lastWalkRelativePath ?? lastProcessedWalkPath ?? startAfter;
+      defaultRootIndex = lastWalkRootIndex ?? lastProcessedRootIndex ?? (startRootIndex > 0 ? startRootIndex : undefined);
+    }
     if (defaultAfter === startAfter && lastProcessedWalkPath === undefined) {
       defaultAfterLine = startAfterLine;
       defaultFileVersion = startFileVersion;
     }
   }
   const defaultContinuationCursor =
-    defaultAfter !== undefined || defaultPendingCapped.length > 0
+    defaultAfter !== undefined || defaultPendingCapped.length > 0 || (defaultRootIndex !== undefined && defaultRootIndex > 0)
       ? encodeTraversalCursor(
           "search_files",
-          searchPath,
+          cursorRootKey,
           searchQueryKey,
           defaultAfter,
           defaultAfterLine,
           defaultPendingCapped.length > 0 ? defaultPendingCapped : undefined,
-          undefined,
+          defaultRootIndex,
           defaultFileVersion,
         )
       : undefined;
@@ -5859,24 +7051,27 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const suffixLabel = info.complete ? "note" : "incomplete";
     const suffix = info.notes.length > 0 ? ` (${suffixLabel}: ${info.notes.join("; ")})` : "";
     let rawPrefix: string;
-    if (startPathIgnored) {
-      const ignoredDisplay = context.workspace.display(ignoredTargetPath!);
+    if (startPathIgnored && ignoredRoots.length === resolvedPaths.length) {
+      const singleIgnored = ignoredRoots[0]!;
       const ignoredTargetLabel =
-        ignoredDisplay === displayRoot
-          ? "path is"
-          : `path ${JSON.stringify(ignoredDisplay)} is`;
-      rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot}: ${ignoredTargetLabel} git-ignored and was not searched.`;
+        resolvedPaths.length === 1
+          ? (singleIgnored === displayRoot
+              ? "path is"
+              : `path ${JSON.stringify(singleIgnored)} is`)
+          : `paths (${ignoredRoots.join(", ")}) are`;
+      const verb = resolvedPaths.length === 1 ? "was" : "were";
+      rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot}: ${ignoredTargetLabel} git-ignored and ${verb} not searched.`;
     } else if (include !== undefined && includedFiles === 0) {
       const boundedInclude = include.length > 200 ? `${include.slice(0, 197)}...` : include;
       const traversalIncomplete = walkTruncated || skippedUnreadable > 0;
       const zeroFilesPhrase = traversalIncomplete ? "matched 0 checked files" : "matched 0 files";
       let hint = "";
-      if (stat.isFile()) {
+      if (singleRootIsFile) {
         if (/[\\/]/.test(include)) {
           hint = " Note: for an explicit file, include matches its basename.";
         }
-      } else {
-        const suggested = suggestRelativeInclude(include, searchPath, displayRoot);
+      } else if (resolvedPaths.length === 1) {
+        const suggested = suggestRelativeInclude(include, singleSearchPath, displayRoot);
         if (suggested !== undefined) {
           const boundedSuggested = suggested.length > 200 ? `${suggested.slice(0, 197)}...` : suggested;
           hint = ` Note: include is relative to path; try ${JSON.stringify(boundedSuggested)}.`;
@@ -5901,7 +7096,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       output,
       isError: false,
       rawOutput: {
-        path: searchPath,
+        ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
         matches: 0,
         ...(outputMode === "files" ? { files: [] } : {}),
         ...(outputMode === "matches" ? { matchDetails: [] } : {}),
@@ -5965,7 +7160,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       output: countBudgeted.text,
       isError: false,
       rawOutput: {
-        path: searchPath,
+        ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
         matches: totalCountMatches,
         totalMatches: totalCountMatches,
         matchedFiles: countEntries.length,
@@ -6025,9 +7220,10 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
 
   const renderContentForContext = (
     ctx: number,
-  ): { blocks: BudgetedBlock[]; blockWalkPaths: string[]; blockEntryIndices: number[] } => {
+  ): { blocks: BudgetedBlock[]; blockWalkPaths: string[]; blockRootIndices: number[]; blockEntryIndices: number[] } => {
     const renderedBlocks: BudgetedBlock[] = [];
     const renderedWalkPaths: string[] = [];
+    const renderedRootIndices: number[] = [];
     const renderedEntryIndices: number[] = [];
     for (let entryIndex = 0; entryIndex < searchEntries.length; entryIndex++) {
       const entry = searchEntries[entryIndex]!;
@@ -6036,12 +7232,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       renderedBlocks.push(...fileBlocks);
       for (let i = 0; i < fileBlocks.length; i++) {
         renderedWalkPaths.push(entry.walkRelativePath);
+        renderedRootIndices.push(entry.rootIndex);
         renderedEntryIndices.push(entryIndex);
       }
     }
     return {
       blocks: renderedBlocks,
       blockWalkPaths: renderedWalkPaths,
+      blockRootIndices: renderedRootIndices,
       blockEntryIndices: renderedEntryIndices,
     };
   };
@@ -6049,6 +7247,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   let effectiveContextLines = contextLines;
   let finalBlocks: BudgetedBlock[];
   let finalBlockWalkPaths: string[];
+  let finalBlockRootIndices: number[];
   let finalBlockEntryIndices: number[];
   const spanBlocks: Array<{ span: SearchSpan; nextOffset: number; entryIndex: number }> = [];
   let budgeted: ReturnType<typeof formatBudgetedBlocks>;
@@ -6059,6 +7258,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           ctx: number;
           blocks: BudgetedBlock[];
           blockWalkPaths: string[];
+          blockRootIndices: number[];
           blockEntryIndices: number[];
           budgeted: ReturnType<typeof formatBudgetedBlocks>;
         }
@@ -6075,6 +7275,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
           ctx: candidateCtx,
           blocks: rendered.blocks,
           blockWalkPaths: rendered.blockWalkPaths,
+          blockRootIndices: rendered.blockRootIndices,
           blockEntryIndices: rendered.blockEntryIndices,
           budgeted: attempt,
         };
@@ -6084,6 +7285,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     effectiveContextLines = chosen!.ctx;
     finalBlocks = chosen!.blocks;
     finalBlockWalkPaths = chosen!.blockWalkPaths;
+    finalBlockRootIndices = chosen!.blockRootIndices;
     finalBlockEntryIndices = chosen!.blockEntryIndices;
     budgeted = chosen!.budgeted;
   } else if (outputMode === "content") {
@@ -6091,6 +7293,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     const sep = contextLines > 0 ? "\n--\n" : "\n";
     finalBlocks = rendered.blocks;
     finalBlockWalkPaths = rendered.blockWalkPaths;
+    finalBlockRootIndices = rendered.blockRootIndices;
     finalBlockEntryIndices = rendered.blockEntryIndices;
     budgeted = formatBudgetedBlocks(rendered.blocks, sep, MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
       buildFooter(outputBudgetTruncated, contextLines, defaultContinuationCursor),
@@ -6107,12 +7310,14 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
             matchCount: 1,
           });
           blockWalkPaths.push(entry.walkRelativePath);
+          blockRootIndices.push(entry.rootIndex);
           spanBlocks.push({ span, nextOffset: entry.nextOffsets[index]!, entryIndex });
         }
       }
     }
     finalBlocks = blocks;
     finalBlockWalkPaths = blockWalkPaths;
+    finalBlockRootIndices = blockRootIndices;
     finalBlockEntryIndices = spanBlocks.map((block) => block.entryIndex);
     budgeted = formatBudgetedBlocks(blocks, "\n", MAX_SEARCH_OUTPUT_CHARS, (outputBudgetTruncated) =>
       buildFooter(outputBudgetTruncated, 0, defaultContinuationCursor),
@@ -6133,6 +7338,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       const lastIdx = current.emittedBlocks - 1;
       const lastWalkPath = finalBlockWalkPaths[lastIdx];
       if (lastWalkPath === undefined) return undefined;
+      const lastBlockRootIndex = finalBlockRootIndices[lastIdx] ?? 0;
       const lastEntryIdx = finalBlockEntryIndices[lastIdx];
       const lastEntry = lastEntryIdx === undefined ? undefined : searchEntries[lastEntryIdx];
 
@@ -6141,29 +7347,44 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         for (let ei = 0; ei < lastEntryIdx; ei++) {
           const e = searchEntries[ei]!;
           if (e.cappedAfterLine !== undefined) {
-            carriedCapped.push({ path: e.walkRelativePath, afterLine: e.cappedAfterLine, fileVersion: e.fileVersion });
+            carriedCapped.push({
+              path: e.walkRelativePath,
+              afterLine: e.cappedAfterLine,
+              fileVersion: e.fileVersion,
+              ...(e.rootIndex > 0 ? { rootIndex: e.rootIndex } : {}),
+            });
           }
         }
       }
 
       const nextWalkPath = finalBlockWalkPaths[current.emittedBlocks];
+      const nextBlockRootIndex = finalBlockRootIndices[current.emittedBlocks];
       let boundaryAfterLine: number | undefined;
       if (current.clippedLastMatchLineIndex !== undefined) {
         boundaryAfterLine = current.clippedLastMatchLineIndex + 1;
-      } else if (nextWalkPath === lastWalkPath) {
+      } else if (nextWalkPath === lastWalkPath && nextBlockRootIndex === lastBlockRootIndex) {
         const lastMatchLine = finalBlocks[lastIdx]?.lastMatchLineIndex;
         if (lastMatchLine !== undefined) boundaryAfterLine = lastMatchLine + 1;
         else boundaryAfterLine = spanBlocks[lastIdx]?.nextOffset;
       } else if (lastEntry?.cappedAfterLine !== undefined) {
         boundaryAfterLine = lastEntry.cappedAfterLine;
-      } else if (partialBoundaryResume !== undefined && partialBoundaryResume.path === lastWalkPath) {
+      } else if (
+        partialBoundaryResume !== undefined &&
+        partialBoundaryResume.path === lastWalkPath &&
+        (partialBoundaryResume.rootIndex ?? 0) === lastBlockRootIndex
+      ) {
         boundaryAfterLine = partialBoundaryResume.afterLine;
       }
 
       if (lastEntry?.initialResume !== undefined) {
         const nextCapped: CappedFileResume[] = [...carriedCapped];
         if (boundaryAfterLine !== undefined) {
-          nextCapped.push({ path: lastWalkPath, afterLine: boundaryAfterLine, fileVersion: lastEntry.fileVersion });
+          nextCapped.push({
+            path: lastWalkPath,
+            afterLine: boundaryAfterLine,
+            fileVersion: lastEntry.fileVersion,
+            ...(lastBlockRootIndex > 0 ? { rootIndex: lastBlockRootIndex } : {}),
+          });
         }
         if (lastEntryIdx !== undefined) {
           for (let ei = lastEntryIdx + 1; ei < searchEntries.length; ei++) {
@@ -6177,12 +7398,12 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         const deduped = dedupeCapped(nextCapped);
         return encodeTraversalCursor(
           "search_files",
-          searchPath,
+          cursorRootKey,
           searchQueryKey,
           startAfter,
           startAfterLine,
           deduped.length > 0 ? deduped : undefined,
-          undefined,
+          startRootIndex > 0 ? startRootIndex : undefined,
           startFileVersion,
         );
       }
@@ -6191,24 +7412,25 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         const deduped = dedupeCapped([...carriedCapped, ...remainingCappedFromCursor]);
         return encodeTraversalCursor(
           "search_files",
-          searchPath,
+          cursorRootKey,
           searchQueryKey,
           lastWalkPath,
           boundaryAfterLine,
           deduped.length > 0 ? deduped : undefined,
-          undefined,
+          lastBlockRootIndex > 0 ? lastBlockRootIndex : undefined,
           lastEntry?.fileVersion,
         );
       }
-      if (!stat.isDirectory()) return undefined;
+      if (!anyRootWasDirectory && resolvedPaths.length === 1) return undefined;
       const deduped = dedupeCapped([...carriedCapped, ...remainingCappedFromCursor]);
       return encodeTraversalCursor(
         "search_files",
-        searchPath,
+        cursorRootKey,
         searchQueryKey,
         lastWalkPath,
         undefined,
         deduped.length > 0 ? deduped : undefined,
+        lastBlockRootIndex > 0 ? lastBlockRootIndex : undefined,
       );
     };
     let maxAllowedBlocks = budgeted.emittedBlocks;
@@ -6248,7 +7470,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     output: budgeted.text,
     isError: false,
     rawOutput: {
-      path: searchPath,
+      ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
       matches: budgeted.emittedMatches,
       ...(outputMode === "files" ? { files: matchedFiles.slice(0, budgeted.emittedBlocks) } : {}),
       ...(outputMode === "content" ? { contextLines: effectiveContextLines } : {}),
@@ -6538,7 +7760,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
   });
   const decodedCursor =
     cursor !== undefined
-      ? decodeTraversalCursor(cursor, "glob", cursorRootKey, globQueryKey)
+      ? decodeTraversalCursor(cursor, "glob", cursorRootKey, globQueryKey, resolvedPaths.length)
       : undefined;
   const startRootIndex = decodedCursor?.rootIndex ?? 0;
   const startAfter = decodedCursor?.after;

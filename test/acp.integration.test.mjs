@@ -3558,7 +3558,7 @@ test("T3 Plan blocks direct tool calls in full access and Build restores edits",
   assert.ok(mode.options.some((item) => item.value === "plan"));
   await set("access_mode", "full_access");
   await set(mode.id, "plan");
-  const blocked = ["write_file", "edit_file", "apply_patch", "edit_batch", "shell", "run_snippet", "subagent", "subagent_send", "external_tool"];
+  const blocked = ["write_file", "edit_file", "apply_patch", "edit_batch", "delete_file", "move_file", "copy_file", "shell", "run_snippet", "subagent", "subagent_send", "external_tool"];
   await prompt("Create hello.txt");
   assert.equal(fs.existsSync(path.join(workspace, "hello.txt")), false);
   const tools = model.calls[0].tools.map((tool) => tool.function.name);
@@ -3571,6 +3571,67 @@ test("T3 Plan blocks direct tool calls in full access and Build restores edits",
   await set(mode.id, "build");
   await prompt("Create hello.txt");
   assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "hello from pocket harness\n");
+});
+
+test("ACP glob deletion confirms exact files in full access and rejects stale previews", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "full_access");
+  const first = path.join(workspace, "a.tmp");
+  const second = path.join(workspace, "b.tmp");
+  const ignored = path.join(workspace, "ignored.tmp");
+  const late = path.join(workspace, "late.tmp");
+  for (const file of [first, second, ignored]) fs.writeFileSync(file, "keep");
+  fs.writeFileSync(path.join(workspace, ".gitignore"), "ignored.tmp\n");
+  const calls = [["delete_file", { pattern: "*.tmp" }]];
+  const forms = () => client.incomingRequests.filter((request) => request.method === "elicitation/create");
+
+  client.elicitationHandler = () => ({ action: "decline" });
+  await prompt("Decline cleanup", calls);
+  assert.equal(forms().length, 1);
+  assert.match(forms()[0].params.message, /"a\.tmp"\n"b\.tmp"/);
+  assert.doesNotMatch(forms()[0].params.message, /ignored\.tmp/);
+  assert.equal(fs.existsSync(first), true);
+
+  client.elicitationHandler = () => {
+    fs.writeFileSync(second, "changed while awaiting confirmation");
+    return { action: "accept", content: { allow: true } };
+  };
+  await prompt("Allow stale cleanup", calls);
+  assert.equal(forms().length, 2);
+  assert.equal(fs.existsSync(first), true);
+  assert.equal(fs.readFileSync(second, "utf8"), "changed while awaiting confirmation");
+  assert.ok(model.calls.at(-1).messages.some((message) => message.role === "tool" && /changed after preview/.test(message.content)));
+
+  client.elicitationHandler = () => {
+    fs.writeFileSync(late, "new after preview");
+    return { action: "accept", content: { allow: true } };
+  };
+  await prompt("Allow current cleanup", calls);
+  assert.equal(forms().length, 3);
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(fs.existsSync(second), false);
+  assert.equal(fs.readFileSync(ignored, "utf8"), "keep");
+  assert.equal(fs.readFileSync(late, "utf8"), "new after preview");
+  assert.ok(!client.incomingRequests.some((request) => request.method === "session/request_permission"));
+});
+
+test("ACP literal file operations use the edit permission flow", async (t) => {
+  const { workspace, client, prompt } = await issueSession(t);
+  const source = path.join(workspace, "source.txt");
+  const copied = path.join(workspace, "copy.txt");
+  const moved = path.join(workspace, "moved.txt");
+  fs.writeFileSync(source, "original");
+  const requests = () => client.incomingRequests.filter((request) => request.method === "session/request_permission");
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  await prompt("Reject literal delete", [["delete_file", { path: "source.txt" }]]);
+  assert.equal(fs.existsSync(source), true);
+
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "allow-once" } });
+  await prompt("Copy literal file", [["copy_file", { source: "source.txt", destination: "copy.txt" }]]);
+  await prompt("Move literal copy", [["move_file", { source: "copy.txt", destination: "moved.txt" }]]);
+  assert.equal(fs.existsSync(copied), false);
+  assert.equal(fs.readFileSync(moved, "utf8"), "original");
+  assert.deepEqual(requests().map((request) => request.params.toolCall.kind), ["edit", "edit", "edit"]);
 });
 
 test("T3 wrapped requests supply titles and read attached PDFs without exposing neighboring files", async (t) => {

@@ -15,6 +15,7 @@ import * as zlib from "node:zlib";
 
 import { abortError, throwIfAborted } from "./abort.js";
 import { buildChildEnv } from "./config.js";
+import { writeDebugLog } from "./debugLog.js";
 import { loadSkill, loadSkillsByPaths } from "./extensibility.js";
 import {
   compilePathGlob,
@@ -22,6 +23,7 @@ import {
   extractGlobDirectoryPrefix,
   findIgnoredAncestorPath,
   walkGitIgnoredFiles,
+  type GitIgnoreWalkState,
 } from "./gitignore.js";
 import {
   detectOutlineCached,
@@ -400,6 +402,38 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "delete_file",
+      description: "Permanently delete one regular file by literal path, or delete up to 100 regular files matching a workspace-relative glob after the user confirms the exact list, including in Full Access. Glob deletion honors gitignore.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Literal file path. Supply either path or pattern." },
+          pattern: { type: "string", description: "Glob relative to the working directory, such as scratch/**/*.tmp. Supply either path or pattern." },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  ...(["move_file", "copy_file"] as const).map((name): ToolDefinition => ({
+    type: "function",
+    function: {
+      name,
+      description: `${name === "move_file" ? "Move or rename" : "Copy"} a regular file to an exact destination path. Parent directories are created as needed.`,
+      parameters: {
+        type: "object",
+        properties: {
+          source: { type: "string", description: "Literal source file path." },
+          destination: { type: "string", description: "Literal destination file path, including the filename." },
+          overwrite: { type: "boolean", description: "Allow replacing an existing regular destination file. Defaults to false." },
+        },
+        required: ["source", "destination"],
+        additionalProperties: false,
+      },
+    },
+  })),
   {
     type: "function",
     function: {
@@ -1177,6 +1211,10 @@ export function describeToolCall(
         requiresPermission: true,
       };
     }
+    case "delete_file":
+    case "move_file":
+    case "copy_file":
+      return describeFileOperation(name, args, workspace);
     case "edit_file": {
       const inputPath = requiredString(args, "path");
       const oldString = requiredString(args, "old_string");
@@ -6559,6 +6597,8 @@ export function formatEditNotFoundHint(fileText: string, oldString: string): str
 interface PreparedEdit {
   result: ToolResult;
   commit: () => Promise<void>;
+  descriptor?: ToolDescriptor;
+  preview?: ToolContent[];
 }
 
 function preparedEdit(context: ToolContext, paths: string[], write: () => Promise<void>, result: ToolResult): PreparedEdit {
@@ -6578,6 +6618,9 @@ function preparedEdit(context: ToolContext, paths: string[], write: () => Promis
 
 export async function prepareEdit(name: string, args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   switch (name) {
+    case "delete_file": return prepareFileDeletion(args, context);
+    case "move_file":
+    case "copy_file": return prepareFileTransfer(name, args, context);
     case "write_file": return toolWriteFile(args, context);
     case "edit_file": return toolEditFile(args, context);
     case "edit_batch": return toolEditBatch(args, context);
@@ -6620,6 +6663,287 @@ async function toolWriteFile(args: Record<string, unknown>, context: ToolContext
     expectedOriginal,
     expectedStat,
   ), result);
+}
+
+const MAX_DELETE_MATCHES = 100;
+const MAX_DELETE_PREVIEW_CHARS = 12_000;
+
+function resolveOperationPath(workspace: Workspace, input: string, mode: "read" | "write"): string {
+  const literal = path.resolve(workspace.cwd, input);
+  if (process.platform === "win32" && literal.slice(path.parse(literal).root.length).includes(":")) {
+    throw new ToolInputError("Alternate data streams are unsupported by file operations.");
+  }
+  const resolved = workspace.resolve(input, mode);
+  if (fs.lstatSync(literal, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new ToolInputError(`Expected a regular file, found a symbolic link: ${input}`);
+  }
+  return resolved;
+}
+
+function describeFileOperation(
+  name: "delete_file" | "move_file" | "copy_file",
+  args: Record<string, unknown>,
+  workspace: Workspace,
+): ToolDescriptor {
+  if (name === "delete_file") {
+    const input = stringArg(args, "path", { optional: true });
+    const pattern = stringArg(args, "pattern", { optional: true });
+    if ((input === undefined) === (pattern === undefined)) {
+      throw new ToolInputError('Supply exactly one of "path" or "pattern".');
+    }
+    if (pattern !== undefined) {
+      const normalized = pattern.replace(/\\/gu, "/");
+      if (!pattern.trim() || pattern.includes("\0") || normalized.startsWith("/") ||
+          /^[a-z]:/iu.test(normalized) || normalized.split("/").includes("..")) {
+        throw new ToolInputError("Delete pattern must be a non-empty workspace-relative glob without parent traversal.");
+      }
+      return {
+        name, kind: "edit", title: "Delete files matching glob",
+        rawInput: { pattern }, requiresPermission: true, explicitApproval: true,
+      };
+    }
+    const target = resolveOperationPath(workspace, input!, "write");
+    return {
+      name, kind: "edit", title: `Delete ${JSON.stringify(workspace.display(target))}`,
+      rawInput: { path: target }, locations: locationsFor(target), requiresPermission: true,
+    };
+  }
+
+  const source = resolveOperationPath(workspace, requiredString(args, "source"), name === "move_file" ? "write" : "read");
+  const destination = resolveOperationPath(workspace, requiredString(args, "destination"), "write");
+  const overwrite = booleanArg(args, "overwrite") ?? false;
+  const verb = name === "move_file" ? "Move" : "Copy";
+  return {
+    name, kind: "edit",
+    title: `${verb} ${JSON.stringify(workspace.display(source))} to ${JSON.stringify(workspace.display(destination))}${overwrite ? " (replace if present)" : ""}`,
+    rawInput: { source, destination, overwrite },
+    locations: [...locationsFor(source), ...locationsFor(destination)],
+    requiresPermission: true,
+  };
+}
+
+function regularFileStat(filePath: string): fs.BigIntStats | undefined {
+  const stat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (stat !== undefined && !stat.isFile()) {
+    throw new ToolInputError(`Expected a regular file: ${filePath}`);
+  }
+  return stat;
+}
+
+function requireRegularFile(filePath: string): fs.BigIntStats {
+  const stat = regularFileStat(filePath);
+  if (stat === undefined) throw new ToolInputError(`File does not exist: ${filePath}`);
+  return stat;
+}
+
+function sameFileIdentity(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function verifyFileOperationTarget(
+  workspace: Workspace,
+  filePath: string,
+  expected: fs.BigIntStats | undefined,
+  mode: "read" | "write" = "write",
+): void {
+  const resolved = resolveOperationPath(workspace, filePath, mode);
+  const current = regularFileStat(resolved);
+  if (path.relative(filePath, resolved) !== "" || (expected === undefined ? current !== undefined :
+    current === undefined || !sameFileIdentity(expected, current) || expected.size !== current.size ||
+    expected.mtimeNs !== current.mtimeNs || expected.mode !== current.mode)) {
+    throw new Error(`File changed after preview: ${filePath}`);
+  }
+}
+
+function deleteGlobStart(workspace: Workspace, pattern: string): string | undefined {
+  const prefix = extractGlobDirectoryPrefix(pattern);
+  let candidate = workspace.cwd;
+  for (const part of prefix?.split("/") ?? []) {
+    if (part.toLowerCase() === ".git") return undefined;
+    candidate = path.join(candidate, part);
+    // Match the walker, which skips symbolic-link directories.
+    if (!fs.lstatSync(candidate, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  }
+  const resolved = workspace.resolve(candidate, "write");
+  return path.relative(candidate, resolved) === "" ? resolved : undefined;
+}
+
+async function prepareFileDeletion(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
+  const { workspace, signal } = context;
+  const descriptor = describeFileOperation("delete_file", args, workspace);
+  const { path: literal, pattern } = descriptor.rawInput as { path?: string; pattern?: string };
+  const files: Array<{ path: string; stat: fs.BigIntStats }> = [];
+  const start = pattern === undefined ? undefined : deleteGlobStart(workspace, pattern);
+  if (literal !== undefined) {
+    files.push({ path: literal, stat: requireRegularFile(literal) });
+  } else if (pattern !== undefined && start !== undefined) {
+    const matcher = compilePathGlob(pattern);
+    const state: GitIgnoreWalkState = { truncated: false };
+    for await (const entry of walkGitIgnoredFiles(start, {
+      root: workspace.cwd,
+      fileFilter: (entry) => !entry.relativePath.split("/").some((part) => part.toLowerCase() === ".git") &&
+        matcher.test(entry.relativePath),
+      maxFiles: MAX_DELETE_MATCHES,
+      deadlineMs: performance.now() + DEFAULT_SEARCH_TIME_BUDGET_MS,
+      signal,
+      state,
+    })) {
+      const resolved = resolveOperationPath(workspace, entry.absolutePath, "write");
+      if (path.relative(resolved, entry.absolutePath) !== "" || !workspace.contains(resolved)) {
+        throw new Error(`Glob target changed during traversal: ${entry.absolutePath}`);
+      }
+      files.push({ path: resolved, stat: requireRegularFile(resolved) });
+    }
+    throwIfAborted(signal);
+    if (state.unreadableDirs) {
+      throw new ToolInputError("Could not enumerate a complete delete list because directories or ignore rules could not be read.");
+    }
+    if (state.timedOut) {
+      throw new ToolInputError("Timed out while enumerating the delete list. Use a narrower pattern or a literal path.");
+    }
+    if (state.truncated) {
+      throw new ToolInputError(`Could not enumerate a complete delete list (maximum ${MAX_DELETE_MATCHES} files). Use a narrower pattern or a literal path.`);
+    }
+  }
+
+  const paths = files.map((file) => file.path);
+  const list = paths.map((filePath) => JSON.stringify(workspace.display(filePath))).join("\n");
+  const preview = pattern === undefined ? undefined : `Permanently delete these ${paths.length} files?\n\n${list}`;
+  if (preview !== undefined && preview.length > MAX_DELETE_PREVIEW_CHARS) {
+    throw new ToolInputError("Delete list is too long to preview. Use a narrower pattern.");
+  }
+  if (pattern !== undefined) {
+    descriptor.title = `Delete ${paths.length} file(s) matching ${JSON.stringify(pattern)}`;
+    descriptor.rawInput = { pattern, paths };
+    descriptor.locations = paths.flatMap(locationsFor);
+    descriptor.requiresPermission = paths.length > 0;
+    descriptor.explicitApproval = paths.length > 0;
+  }
+  return {
+    descriptor,
+    ...(descriptor.explicitApproval && preview !== undefined ? { preview: textContent(preview) } : {}),
+    result: {
+      output: paths.length === 0 ? "No files matched. Nothing deleted." : `Deleted ${paths.length} file(s).\n${list}`,
+      isError: false,
+      rawOutput: { paths },
+    },
+    async commit() {
+      throwIfAborted(signal);
+      for (const file of files) verifyFileOperationTarget(workspace, file.path, file.stat);
+      let deleted = 0;
+      for (const file of files) {
+        try {
+          throwIfAborted(signal);
+          verifyFileOperationTarget(workspace, file.path, file.stat);
+          await fs.promises.unlink(file.path);
+          deleted++;
+        } catch (error) {
+          if (deleted === 0) throw error;
+          const message = `Deleted ${deleted} of ${paths.length} approved files. Stopped at ${JSON.stringify(file.path)}: ${errorMessage(error)}`;
+          if (signal.aborted) throw abortError(message);
+          throw new Error(message);
+        }
+      }
+    },
+  };
+}
+
+function hardLinkUnavailable(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" ||
+    code === "EOPNOTSUPP" || code === "ENOSYS" || code === "EINVAL";
+}
+
+async function prepareFileTransfer(
+  name: "move_file" | "copy_file",
+  args: Record<string, unknown>,
+  context: ToolContext,
+): Promise<PreparedEdit> {
+  const { workspace, signal } = context;
+  const descriptor = describeFileOperation(name, args, workspace);
+  const { source, destination, overwrite } = descriptor.rawInput as {
+    source: string; destination: string; overwrite: boolean;
+  };
+  const move = name === "move_file";
+  const sourceMode = move ? "write" : "read";
+  const originalSource = requireRegularFile(source);
+  const originalDestination = regularFileStat(destination);
+  if (path.relative(source, destination) === "" ||
+      (originalDestination !== undefined && sameFileIdentity(originalSource, originalDestination))) {
+    throw new ToolInputError("Source and destination refer to the same file.");
+  }
+  if (originalDestination !== undefined && !overwrite) {
+    throw new ToolInputError("Destination already exists. Supply overwrite: true to replace it.");
+  }
+
+  const verifySource = (): void => verifyFileOperationTarget(workspace, source, originalSource, sourceMode);
+  const verifyTransfer = async (): Promise<void> => {
+    throwIfAborted(signal);
+    verifySource();
+    verifyFileOperationTarget(workspace, destination, originalDestination);
+  };
+  const removeSource = async (): Promise<void> => {
+    try {
+      verifySource();
+      await fs.promises.unlink(source);
+    } catch (error) {
+      throw new Error(`Placed file at ${destination}, but could not remove the source ${source}: ${errorMessage(error)}`);
+    }
+  };
+  const publish = async (from: string, staged: boolean): Promise<void> => {
+    if (overwrite) {
+      await renameWithWindowsRetry(from, destination, { verifyBeforeFirstAttempt: true, verifyUnchanged: verifyTransfer, signal });
+      return;
+    }
+    await verifyTransfer();
+    try {
+      await fs.promises.link(from, destination);
+    } catch (error) {
+      if (!staged || !hardLinkUnavailable(error)) throw error;
+      await verifyTransfer();
+      await fs.promises.copyFile(from, destination, fs.constants.COPYFILE_EXCL);
+    }
+  };
+  const result: ToolResult = {
+    output: `${move ? "Moved" : "Copied"} ${JSON.stringify(workspace.display(source))} to ${JSON.stringify(workspace.display(destination))}.`,
+    isError: false,
+    rawOutput: { source, destination, replaced: originalDestination !== undefined },
+  };
+  return {
+    descriptor,
+    result,
+    async commit() {
+      await verifyTransfer();
+      const directory = path.dirname(destination);
+      await fs.promises.mkdir(directory, { recursive: true });
+      if (move) {
+        try {
+          await publish(source, false);
+          if (!overwrite) await removeSource();
+          return;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EXDEV" && (overwrite || !hardLinkUnavailable(error))) throw error;
+        }
+      }
+
+      const stagingDir = await fs.promises.mkdtemp(path.join(directory, ".pocket-harness-"));
+      const staged = path.join(stagingDir, "file");
+      try {
+        await verifyTransfer();
+        await fs.promises.copyFile(source, staged, fs.constants.COPYFILE_EXCL);
+        await publish(staged, true);
+        if (move) await removeSource();
+      } finally {
+        await fs.promises.unlink(staged).catch(() => {});
+        await fs.promises.rmdir(stagingDir).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return;
+          const warning = `Could not remove staging directory ${JSON.stringify(stagingDir)} (${error.code ?? "unknown error"}).`;
+          result.output += `\n${warning}`;
+          if (context.config.debug) writeDebugLog(context.config.dataDir, warning, name);
+        });
+      }
+    },
+  };
 }
 
 async function toolEditFile(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
@@ -10775,10 +11099,16 @@ export async function executeTool(
       case "web_search":
         return await toolWebSearch(args, context);
       case "write_file":
+      case "delete_file":
+      case "move_file":
+      case "copy_file":
       case "edit_file":
       case "edit_batch":
       case "apply_patch": {
         const edit = await prepareEdit(name, args, context);
+        if (edit.descriptor?.explicitApproval) {
+          throw new ToolInputError("Glob deletion requires an interactive client to confirm the matched paths.");
+        }
         await edit.commit();
         return edit.result;
       }
@@ -10874,6 +11204,9 @@ export function toolKindForName(name: string): ToolKind {
     case "web_fetch":
       return "fetch";
     case "write_file":
+    case "delete_file":
+    case "move_file":
+    case "copy_file":
     case "edit_file":
     case "edit_batch":
     case "apply_patch":

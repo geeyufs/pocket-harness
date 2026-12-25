@@ -463,7 +463,7 @@ export class CliHost implements AgentHost {
     if (!this.isTty || this.rl === undefined) {
       this.ensureOutputLineClosed();
       process.stderr.write(
-        explicitApproval
+        request.name === "workspace_extensions"
           ? `  [denied: explicit approval required; add folder to trustedExtensionDirs] ${safeTitle}\n`
           : `  [denied: non-interactive] ${safeTitle}\n`,
       );
@@ -473,6 +473,13 @@ export class CliHost implements AgentHost {
       async () => {
         if (signal.aborted) return "cancelled";
         this.ensureOutputLineClosed();
+        if (request.name === "delete_file" && explicitApproval) {
+          for (const block of request.content ?? []) {
+            if (block.type === "content" && block.content.type === "text") {
+              process.stderr.write(`${sanitizeForTerminal(block.content.text)}\n`);
+            }
+          }
+        }
         let scriptLines: string[] | undefined;
         let scriptTruncated = false;
         if (

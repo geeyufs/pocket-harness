@@ -494,6 +494,7 @@ const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
   "edit_batch",
   "apply_patch",
 ]);
+const FILE_OPERATION_TOOLS = new Set(["delete_file", "move_file", "copy_file"]);
 const MAX_PARALLEL_TOOL_CALLS = 8;
 const READ_TOOL_CHECKPOINT_WINDOW_MS = 20;
 const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
@@ -6557,16 +6558,21 @@ export class HarnessCore {
 
     let descriptor: ToolDescriptor;
     let edit: Awaited<ReturnType<typeof prepareEdit>> | undefined;
+    let editPreview: ToolContent[] | undefined;
     try {
-      descriptor = describeToolCall(call.name, args, session.workspace);
-      if (session.fullAccess !== true && ["write_file", "edit_file", "edit_batch", "apply_patch"].includes(descriptor.name)) {
-        edit = await prepareEdit(descriptor.name, args, {
+      const fileOperation = FILE_OPERATION_TOOLS.has(call.name);
+      const initialDescriptor = fileOperation ? undefined : describeToolCall(call.name, args, session.workspace);
+      if (fileOperation || (session.fullAccess !== true && PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name))) {
+        edit = await prepareEdit(call.name, args, {
           workspace: session.workspace, config: this.configForSession(session), signal,
         });
-        const preview = edit.result.acpContent ?? [];
-        const missing = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+        editPreview = edit.preview ?? edit.result.acpContent;
+      }
+      descriptor = edit?.descriptor ?? initialDescriptor ?? describeToolCall(call.name, args, session.workspace);
+      if (editPreview !== undefined) {
+        const missing = editPreview.some((block) => block.type === "content" && block.content.type === "text" &&
           block.content.text.startsWith("Overwrite without diff:"));
-        const partial = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+        const partial = editPreview.some((block) => block.type === "content" && block.content.type === "text" &&
           block.content.text.startsWith("Partial preview:"));
         if (missing || partial) {
           descriptor.title = (missing ? "Overwrite existing file without original preview: " : "Partial preview, changes omitted: ") + descriptor.title;
@@ -6601,11 +6607,11 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
-      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
+      ...(editPreview === undefined ? {} : { content: editPreview }),
       ...(locations === undefined ? {} : { locations }),
     });
 
-    if (["write_file", "edit_file", "edit_batch", "apply_patch"].includes(descriptor.name) && toolMetadata?.beforeEdit !== undefined) {
+    if ((PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name)) && toolMetadata?.beforeEdit !== undefined) {
       const guidance = toolMetadata.beforeEdit(descriptor);
       if (guidance.paths.length > 0) {
         toolMetadata.loadedInstructionPaths = guidance.paths;
@@ -6692,11 +6698,14 @@ export class HarnessCore {
       title: descriptor.title,
       kind: descriptor.kind,
       rawInput: descriptor.rawInput,
-      ...(edit?.result.acpContent === undefined ? {} : { content: edit.result.acpContent }),
+      ...(editPreview === undefined ? {} : { content: editPreview }),
       ...(locations === undefined ? {} : { locations }),
+      ...(descriptor.explicitApproval ? { explicitApproval: true } : {}),
     };
+    const needsPermission = (): boolean =>
+      descriptor.requiresPermission && (descriptor.explicitApproval === true || session.fullAccess !== true);
     let explicitlyApproved = false;
-    if (descriptor.requiresPermission && session.fullAccess !== true) {
+    if (needsPermission()) {
       const denied = await this.requestToolPermission(
         permissionRequest,
         host,
@@ -6711,7 +6720,7 @@ export class HarnessCore {
       toolCallId: call.id,
       status: "in_progress",
     });
-    if (descriptor.requiresPermission && !explicitlyApproved && session.fullAccess !== true) {
+    if (!explicitlyApproved && needsPermission()) {
       const denied = await this.requestToolPermission(permissionRequest, host, signal);
       if (denied !== undefined) return denied;
     }

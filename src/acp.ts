@@ -639,23 +639,31 @@ export function makeAcpHost(
       const explicitApproval =
         request.explicitApproval === true || request.name === "workspace_extensions";
       if (explicitApproval) {
+        const globDelete = request.name === "delete_file";
         if (!options.supportsElicitationForm) {
           debugLog(
             config,
-            `Skipped "${request.name}" because the client does not support form elicitation for explicit approval; add the folder to trustedExtensionDirs to allow it.`,
+            `Skipped "${request.name}" because the client does not support form elicitation for explicit approval${globDelete ? "." : "; add the folder to trustedExtensionDirs to allow it."}`,
           );
           return "deny";
         }
+        const deletePreview = request.content?.[0];
+        const deleteMessage = deletePreview?.type === "content" && deletePreview.content.type === "text"
+          ? deletePreview.content.text
+          : undefined;
+        if (globDelete && deleteMessage === undefined) return "deny";
         const response = await host.elicit!(
           {
             mode: "form",
-            message: `${request.title}. Workspace extensions run inside the Pocket Harness process with access to environment variables and files. Allow only if you trust this workspace, or add the folder to trustedExtensionDirs.`,
+            message: globDelete
+              ? deleteMessage!
+              : `${request.title}. Workspace extensions run inside the Pocket Harness process with access to environment variables and files. Allow only if you trust this workspace, or add the folder to trustedExtensionDirs.`,
             requestedSchema: {
               type: "object",
               properties: {
                 allow: {
                   type: "boolean",
-                  title: "Allow untrusted workspace extensions to load",
+                  title: globDelete ? "Permanently delete the listed files" : "Allow untrusted workspace extensions to load",
                   default: false,
                 },
               },

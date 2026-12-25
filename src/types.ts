@@ -99,6 +99,7 @@ export interface ToolDescriptor {
   rawInput: unknown;
   locations?: ToolLocation[];
   requiresPermission: boolean;
+  explicitApproval?: boolean;
 }
 
 export interface ToolResult {

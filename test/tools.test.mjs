@@ -47,6 +47,134 @@ function contextFor(workspace, config, signal = new AbortController().signal) {
   return { workspace, config, signal };
 }
 
+test("file operations preserve binary data and require explicit overwrite", async (t) => {
+  const root = tempDir("file-operations");
+  t.after(() => removeDir(root));
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const run = (name, args) => executeTool(name, args, context);
+  const source = "data [with spaces].bin";
+  const destination = "nested/copy.bin";
+  const bytes = Buffer.from([0, 13, 10, 255]);
+  fs.writeFileSync(path.join(root, source), bytes);
+
+  assert.equal((await run("copy_file", { source, destination })).isError, false);
+  assert.deepEqual(fs.readFileSync(path.join(root, destination)), bytes);
+  fs.writeFileSync(path.join(root, destination), "keep");
+  for (const name of ["copy_file", "move_file"]) {
+    assert.match((await run(name, { source, destination })).output, /already exists/);
+    assert.equal(fs.readFileSync(path.join(root, destination), "utf8"), "keep");
+    assert.deepEqual(fs.readFileSync(path.join(root, source)), bytes);
+  }
+  assert.equal((await run("move_file", { source, destination, overwrite: true })).isError, false);
+  assert.equal(fs.existsSync(path.join(root, source)), false);
+  assert.deepEqual(fs.readFileSync(path.join(root, destination)), bytes);
+
+  assert.equal((await run("move_file", { source: destination, destination: source })).isError, false);
+  assert.equal(fs.existsSync(path.join(root, destination)), false);
+  assert.equal((await run("delete_file", { path: source })).isError, false);
+  assert.match((await run("delete_file", { path: source })).output, /does not exist/);
+  assert.match((await run("delete_file", { path: "nested" })).output, /regular file/);
+});
+
+test("file operations reject unsafe paths and refuse incomplete or unconfirmed glob deletion", async (t) => {
+  const root = tempDir("delete-guards");
+  const outside = tempDir("delete-outside");
+  t.after(() => { removeDir(root); removeDir(outside); });
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const run = (name, args) => executeTool(name, args, context);
+  const outsideFile = path.join(outside, "keep.txt");
+  fs.writeFileSync(outsideFile, "safe");
+  fs.writeFileSync(path.join(root, "keep.txt"), "safe");
+  assert.match((await run("delete_file", { path: outsideFile })).output, /outside the workspace/);
+  assert.match((await run("move_file", { source: outsideFile, destination: "copy.txt" })).output, /outside the workspace/);
+  assert.match((await run("copy_file", { source: "keep.txt", destination: outsideFile, overwrite: true })).output, /outside the workspace/);
+  assert.match((await run("copy_file", { source: "keep.txt", destination: "./keep.txt", overwrite: true })).output, /same file/);
+  assert.match((await run("delete_file", { path: "keep.txt", pattern: "*.txt" })).output, /exactly one/);
+  for (const pattern of ["", "../*.txt", "nested\\..\\*.txt"]) {
+    assert.match((await run("delete_file", { pattern })).output, /workspace-relative/);
+  }
+  assert.match((await run("delete_file", { pattern: "*.txt" })).output, /requires an interactive client/);
+  assert.equal((await run("delete_file", { pattern: "*.missing" })).isError, false);
+  for (let index = 0; index < 101; index++) fs.writeFileSync(path.join(root, `file-${index}.tmp`), "");
+  assert.match((await run("delete_file", { pattern: "*.tmp" })).output, /complete delete list/);
+  assert.equal(fs.readdirSync(root).length, 102);
+  assert.equal(fs.readFileSync(outsideFile, "utf8"), "safe");
+});
+
+test("narrow delete glob skips unrelated unreadable directories and honors parent ignores", async (t) => {
+  const root = tempDir("delete-prefix");
+  t.after(() => removeDir(root));
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const scratch = path.join(root, "scratch");
+  const unrelated = path.join(root, "unrelated");
+  fs.mkdirSync(scratch);
+  fs.mkdirSync(unrelated);
+  fs.writeFileSync(path.join(scratch, "match.tmp"), "");
+  fs.writeFileSync(path.join(scratch, "ignore.tmp"), "");
+  fs.writeFileSync(path.join(root, ".gitignore"), "scratch/ignore.tmp\n");
+  const readdir = fs.promises.readdir;
+  const probe = t.mock.method(fs.promises, "readdir", async (directory, ...args) => {
+    if (path.relative(unrelated, directory) === "") throw Object.assign(new Error("Unreadable"), { code: "EACCES" });
+    return readdir(directory, ...args);
+  });
+
+  const result = await executeTool("delete_file", { pattern: "scratch/*.tmp" }, context);
+  assert.match(result.output, /requires an interactive client/);
+  assert.equal(probe.mock.calls.some((call) => path.relative(unrelated, call.arguments[0]) === ""), false);
+  const ignored = await executeTool("delete_file", { pattern: "scratch/ignore*.tmp" }, context);
+  assert.equal(ignored.isError, false);
+  assert.match(ignored.output, /No files matched/);
+  const broad = await executeTool("delete_file", { pattern: "**/*.tmp" }, context);
+  assert.match(broad.output, /directories or ignore rules could not be read/);
+});
+
+test("file operations fall back to exclusive copies when hard links are unsupported", async (t) => {
+  const root = tempDir("file-operations-no-links");
+  t.after(() => removeDir(root));
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const source = path.join(root, "source.bin");
+  const data = Buffer.from([0, 10, 255]);
+  fs.writeFileSync(source, data);
+  const copyFile = fs.promises.copyFile;
+  t.mock.method(fs.promises, "link", async () => {
+    throw Object.assign(new Error("Hard links unsupported"), { code: "ENOTSUP" });
+  });
+  const copy = await executeTool("copy_file", { source, destination: "copy.bin" }, context);
+  assert.equal(copy.isError, false);
+  assert.deepEqual(fs.readFileSync(path.join(root, "copy.bin")), data);
+  assert.deepEqual(fs.readFileSync(source), data);
+
+  const raced = path.join(root, "raced.bin");
+  t.mock.method(fs.promises, "copyFile", async (from, to, flags) => {
+    if (to === raced) fs.writeFileSync(raced, "concurrent file", { flag: "wx" });
+    return copyFile(from, to, flags);
+  });
+  const rejected = await executeTool("move_file", { source, destination: raced }, context);
+  assert.equal(rejected.isError, true);
+  assert.equal(fs.readFileSync(raced, "utf8"), "concurrent file");
+  assert.deepEqual(fs.readFileSync(source), data);
+
+  const move = await executeTool("move_file", { source, destination: "moved.bin" }, context);
+  assert.equal(move.isError, false);
+  assert.deepEqual(fs.readFileSync(path.join(root, "moved.bin")), data);
+  assert.equal(fs.existsSync(source), false);
+  assert.deepEqual(fs.readdirSync(root).sort(), ["copy.bin", "moved.bin", "raced.bin"]);
+});
+
+test("file operations warn when a completed transfer leaves a staging directory", async (t) => {
+  const root = tempDir("file-operations-cleanup");
+  t.after(() => removeDir(root));
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  fs.writeFileSync(path.join(root, "source.txt"), "original");
+  t.mock.method(fs.promises, "rmdir", async () => {
+    throw Object.assign(new Error("Directory locked"), { code: "EPERM" });
+  });
+  const result = await executeTool("copy_file", { source: "source.txt", destination: "copy.txt" }, context);
+  assert.equal(result.isError, false);
+  assert.equal(fs.readFileSync(path.join(root, "copy.txt"), "utf8"), "original");
+  assert.match(result.output, /Could not remove staging directory .*EPERM/);
+});
+
 test("workspace confines paths and follows extra roots and symlinks", async () => {
   const root = tempDir("ws");
   const outside = tempDir("outside");

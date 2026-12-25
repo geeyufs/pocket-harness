@@ -1245,15 +1245,23 @@ test("system prompt and shell tool descriptions direct file inspection to built-
     const workspace = new Workspace(root);
     const defaultPrompt = buildSystemPrompt(workspace);
     assert.match(defaultPrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
+    assert.match(defaultPrompt, /Batch independent read, search, and git inspection tool calls in parallel in the same turn/);
     assert.match(defaultPrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+    assert.match(defaultPrompt, /checking working-tree status \("status"\), viewing recent commit history \("log"\)/);
 
     const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base prompt." });
     assert.match(overridePrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
+    assert.match(overridePrompt, /Batch independent read, search, and git inspection tool calls in parallel in the same turn/);
     assert.match(overridePrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+    assert.match(overridePrompt, /slices \(batch-read up to 20/);
+    assert.match(overridePrompt, /compact folder-rollup summary \(summary: true/);
+    assert.match(overridePrompt, /per-file stats with totals \(include_stats: true\)/);
+    assert.match(overridePrompt, /checking working-tree status \("status"\), viewing recent commit history \("log"\)/);
 
     const withoutDisabled = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet", "inspect_git"] });
     assert.doesNotMatch(withoutDisabled, /run_snippet/);
     assert.doesNotMatch(withoutDisabled, /inspect_git/);
+    assert.match(withoutDisabled, /Batch independent read and search tool calls in parallel in the same turn/);
     assert.match(withoutDisabled, /Reserve shell for actual command execution/);
 
     const shellTool = TOOL_DEFINITIONS.find((tool) => tool.function.name === "shell");

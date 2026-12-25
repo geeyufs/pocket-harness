@@ -58,9 +58,13 @@ export const MAX_SCRIPT_CONTENT_CHARS = 512_000;
 
 export const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
 
-export const INSPECT_GIT_ACTIONS = ["show", "diff", "conflicts"] as const;
+export const INSPECT_GIT_ACTIONS = ["show", "diff", "conflicts", "status", "log"] as const;
 
 export type InspectGitAction = (typeof INSPECT_GIT_ACTIONS)[number];
+
+export const DEFAULT_GIT_LOG_LIMIT = 20;
+
+export const MAX_GIT_LOG_LIMIT = 100;
 
 export const MAX_GIT_INSPECT_BYTES = 20_000_000;
 

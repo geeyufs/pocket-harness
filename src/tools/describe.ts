@@ -187,6 +187,10 @@ export function describeToolCall(
               ? `${parsed.rev ?? "HEAD"}..${parsed.revB}`
               : parsed.rev ?? "working tree";
         title = `Git diff ${range}${display === undefined ? "" : ` (${display})`}`;
+      } else if (parsed.action === "status") {
+        title = display === undefined ? "Git status" : `Git status (${display})`;
+      } else if (parsed.action === "log") {
+        title = `Git log${parsed.rev === undefined ? "" : ` ${parsed.rev}`}${display === undefined ? "" : ` (${display})`}`;
       } else {
         title = display === undefined ? "Git list conflicts" : `Git conflicts in ${display}`;
       }
@@ -201,6 +205,7 @@ export function describeToolCall(
           ...(parsed.revB === undefined ? {} : { rev_b: parsed.revB }),
           ...(parsed.staged ? { staged: true } : {}),
           ...(parsed.statOnly ? { stat_only: true } : {}),
+          ...(parsed.action === "log" ? { limit: parsed.limit } : {}),
         },
         ...(parsed.resolvedPath === undefined ? {} : { locations: locationsFor(parsed.resolvedPath) }),
         requiresPermission: false,

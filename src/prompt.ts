@@ -247,15 +247,24 @@ export function buildSystemPrompt(
   const gitInspectionClause = disabledTools.has("inspect_git")
     ? ""
     : ", and read-only git lookups (inspect_git)";
+  const parallelBatchClause = disabledTools.has("inspect_git")
+    ? "Batch independent read and search tool calls in parallel in the same turn instead of combining them in one shell command."
+    : "Batch independent read, search, and git inspection tool calls in parallel in the same turn instead of combining them in one shell command.";
   const preferBuiltInToolsRule =
-    `Use the dedicated built-in tools for reading files (read_file), editing files, listing folders or summaries (list_dir), finding or sorting files by name/size/line count/mtime (glob), searching file contents (search_files)${gitInspectionClause}. Reserve ${shellExecutionTools} for actual command execution (builds, tests, package installs, git writes, and scripts that built-in tools cannot do).`;
+    `Use the dedicated built-in tools for reading files (read_file), editing files, listing folders or summaries (list_dir), finding or sorting files by name/size/line count/mtime (glob), searching file contents (search_files)${gitInspectionClause}. ${parallelBatchClause} Reserve ${shellExecutionTools} for actual command execution (builds, tests, package installs, git writes, and scripts that built-in tools cannot do).`;
+
+  const builtInToolCapabilities = [
+    "- read_file shows byte size alongside line counts and supports symbol (read a specific declaration's exact line span by name), slices (batch-read up to 20 targeted { path, offset, limit } slices in one call), metadata_only: true (size/line count without contents), and outline: true (structural declarations; supports offset, limit, cursor pagination, and top_level_only: true on huge files); metadata_only and outline also accept paths (up to 50 files) for one-shot batch inspection.",
+    "- list_dir lists directory entries or returns a compact folder-rollup summary (summary: true, configurable depth) aggregating file count, text line count, and byte size per subfolder while honoring .gitignore and noisy-file rules.",
+    '- glob and search_files honor .gitignore rules (pass include_ignored: true to include git-ignored files) and skip noisy/generated files by default (pass include_noisy: true to include them), support searching multiple roots (paths), and return a cursor to continue incomplete results. glob also supports matching directories (type), modification-time filters (modified_within/modified_since), byte-size and line-count filters (min_bytes/max_bytes/min_lines/max_lines), per-file stats with totals (include_stats: true), and sorting by path, newest modified ("mtime"), largest size ("size"), or most lines ("lines"). search_files also supports include and exclude glob filters and output_mode: "counts" for per-file match counts sorted highest first with totals.',
+  ];
 
   const sharedToolLines = [
     ...(!disabledTools.has("inspect_git")
       ? [
           scriptLanguages.length > 0
-            ? '- Use inspect_git for read-only git lookups: reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell (or run_snippet for multi-line/scripted commands) for git commands that modify repository state.'
-            : '- Use inspect_git for read-only git lookups: reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell for git commands that modify repository state.',
+            ? '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell (or run_snippet for multi-line/scripted commands) for git commands that modify repository state.'
+            : '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell for git commands that modify repository state.',
         ]
       : []),
     ...(!disabledTools.has("ask_user")
@@ -275,9 +284,7 @@ export function buildSystemPrompt(
     "",
     "Environment and tools:",
     `- ${preferBuiltInToolsRule}`,
-    "- read_file shows byte size alongside line counts and supports symbol (read a specific declaration's exact line span by name), slices (batch-read up to 20 targeted { path, offset, limit } slices in one call), metadata_only: true (size/line count without contents), and outline: true (structural declarations; supports offset, limit, cursor pagination, and top_level_only: true on huge files); metadata_only and outline also accept paths (up to 50 files) for one-shot batch inspection.",
-    "- list_dir lists directory entries or returns a compact folder-rollup summary (summary: true, configurable depth) aggregating file count, text line count, and byte size per subfolder while honoring .gitignore and noisy-file rules.",
-    "- glob and search_files honor .gitignore rules (pass include_ignored: true to include git-ignored files) and skip noisy/generated files by default (pass include_noisy: true to include them), support searching multiple roots (paths), and return a cursor to continue incomplete results. glob also supports matching directories (type), modification-time filters (modified_within/modified_since), byte-size and line-count filters (min_bytes/max_bytes/min_lines/max_lines), per-file stats with totals (include_stats: true), and sorting by path, newest modified (\"mtime\"), largest size (\"size\"), or most lines (\"lines\"). search_files also supports include and exclude glob filters and output_mode: \"counts\" for per-file match counts sorted highest first with totals.",
+    ...builtInToolCapabilities,
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
     `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands. Also set persistent: true only for indefinite servers and watchers (manage them with job_wait, job_output, job_kill, and job_list).`,
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
@@ -323,6 +330,7 @@ export function buildSystemPrompt(
           accessModeUpdateRule,
           untrustedContentRule,
           preferBuiltInToolsRule,
+          ...builtInToolCapabilities,
           ...sharedToolLines,
         ]
       : [...builtInLines];

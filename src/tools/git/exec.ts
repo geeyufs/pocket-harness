@@ -6,7 +6,7 @@ import { abortError, throwIfAborted } from "../../abort.js";
 import { buildChildEnv } from "../../config.js";
 import { findExecutableOnPath } from "../../shell.js";
 import type { Workspace } from "../../workspace.js";
-import { booleanArg, decodeChunk, DEFAULT_READ_LINES, INSPECT_GIT_ACTIONS, type InspectGitAction, integerArg, MAX_GIT_DIFF_BYTES, MAX_READ_LINES, requiredString, STRICT_UTF8_DECODER, stringArg, ToolInputError } from "../common.js";
+import { booleanArg, decodeChunk, DEFAULT_GIT_LOG_LIMIT, DEFAULT_READ_LINES, INSPECT_GIT_ACTIONS, type InspectGitAction, integerArg, MAX_GIT_DIFF_BYTES, MAX_GIT_LOG_LIMIT, MAX_READ_LINES, requiredString, STRICT_UTF8_DECODER, stringArg, ToolInputError } from "../common.js";
 import { mergeChildEnv, terminateProcessTree } from "../shell/process.js";
 import { getEnvCaseInsensitive, resolveRealPathOrNearestAncestor } from "../shell/script.js";
 
@@ -51,7 +51,8 @@ export function parseInspectGitArgs(args: Record<string, unknown>, workspace: Wo
   const staged = booleanArg(args, "staged") ?? false;
   const statOnly = booleanArg(args, "stat_only") ?? false;
   const offsetArg = integerArg(args, "offset", { optional: true, min: 1 });
-  const limitArg = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
+  const limitMax = action === "log" ? MAX_GIT_LOG_LIMIT : MAX_READ_LINES;
+  const limitArg = integerArg(args, "limit", { optional: true, min: 1, max: limitMax });
 
   let resolvedPath: string | undefined;
   if (rawPath !== undefined) {
@@ -82,7 +83,7 @@ export function parseInspectGitArgs(args: Record<string, unknown>, workspace: Wo
 
   if (action === "diff") {
     if (offsetArg !== undefined || limitArg !== undefined) {
-      throw new ToolInputError('Arguments "offset" and "limit" are only valid for action "show".');
+      throw new ToolInputError('Arguments "offset" and "limit" are not valid for action "diff".');
     }
     const rev = parseGitRevisionArg(rawRev, "rev", false);
     const revB = parseGitRevisionArg(rawRevB, "rev_b", false);
@@ -101,7 +102,28 @@ export function parseInspectGitArgs(args: Record<string, unknown>, workspace: Wo
     };
   }
 
-  // action === "conflicts"
+  if (action === "log") {
+    if (
+      rawRevB !== undefined ||
+      args.staged !== undefined ||
+      args.stat_only !== undefined ||
+      offsetArg !== undefined
+    ) {
+      throw new ToolInputError('Arguments "rev_b", "staged", "stat_only", and "offset" are not valid for action "log".');
+    }
+    const rev = parseGitRevisionArg(rawRev, "rev", false);
+    return {
+      action,
+      ...(resolvedPath === undefined ? {} : { resolvedPath }),
+      ...(rev === undefined ? {} : { rev }),
+      staged: false,
+      statOnly: false,
+      offset: 1,
+      limit: limitArg ?? DEFAULT_GIT_LOG_LIMIT,
+    };
+  }
+
+  // action === "conflicts" or "status"
   if (
     rawRev !== undefined ||
     rawRevB !== undefined ||
@@ -110,7 +132,7 @@ export function parseInspectGitArgs(args: Record<string, unknown>, workspace: Wo
     offsetArg !== undefined ||
     limitArg !== undefined
   ) {
-    throw new ToolInputError('Action "conflicts" only accepts an optional "path" argument.');
+    throw new ToolInputError(`Action "${action}" only accepts an optional "path" argument.`);
   }
   return {
     action,

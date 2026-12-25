@@ -281,6 +281,17 @@ test("inspect_git disables filters whose names contain '=' and ignores committed
       assert.match(directDiff.output, /-before/);
       assert.match(directDiff.output, /\+after/);
       assert.equal(fs.existsSync(marker1), false, "filter.a=b.clean must not execute during inspect_git diff");
+
+      const directStatus = await executeTool(
+        "inspect_git",
+        { action: "status", path: "data.txt" },
+        contextFor(new Workspace(directRepo)),
+      );
+      assert.equal(directStatus.isError, false, directStatus.output);
+      assert.match(directStatus.output, /data\.txt/);
+      assert.match(directStatus.output, /configured Git filters were disabled for read-only safety/);
+      assert.equal(directStatus.rawOutput.filtersDisabled, true);
+      assert.equal(fs.existsSync(marker1), false, "filter.a=b.clean must not execute during inspect_git status");
     } finally {
       if (prevGitConfigParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
       else process.env.GIT_CONFIG_PARAMETERS = prevGitConfigParams;
@@ -358,5 +369,254 @@ test("inspect_git disables filters whose names contain '=' and ignores committed
     removeDir(directRepo);
     removeDir(outerSrc);
     removeDir(outerClone);
+  }
+});
+
+test("inspect_git supports read-only status and log actions with validation, scoping, and empty-repo handling", async () => {
+  const root = tempDir("inspect-git-status-log");
+  const unborn = tempDir("inspect-git-unborn");
+  const nonRepo = tempDir("inspect-git-status-nonrepo");
+  try {
+    git(root, ["init", "-b", "main"]);
+    git(root, ["config", "user.name", "Test User"]);
+    git(root, ["config", "user.email", "test@example.com"]);
+
+    fs.mkdirSync(path.join(root, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(root, "app.txt"), "v1\n");
+    fs.writeFileSync(path.join(root, "sub", "nested.txt"), "nested v1\n");
+    git(root, ["add", "."]);
+    git(root, ["commit", "-m", "initial commit"]);
+
+    git(root, ["checkout", "-b", "feature"]);
+    fs.writeFileSync(path.join(root, "app.txt"), "feature v2\n");
+    git(root, ["add", "app.txt"]);
+    git(root, ["commit", "-m", "feature commit"]);
+
+    git(root, ["checkout", "main"]);
+    fs.writeFileSync(path.join(root, "sub", "nested.txt"), "nested v2\n");
+    git(root, ["add", "sub/nested.txt"]);
+    git(root, ["commit", "-m", "update nested"]);
+
+    const workspace = new Workspace(root);
+    const context = contextFor(workspace);
+
+    // Descriptors
+    const statusDesc = describeToolCall("inspect_git", { action: "status" }, workspace);
+    assert.equal(statusDesc.kind, "read");
+    assert.equal(statusDesc.requiresPermission, false);
+    assert.equal(statusDesc.title, "Git status");
+
+    const scopedStatusDesc = describeToolCall("inspect_git", { action: "status", path: "sub" }, workspace);
+    assert.equal(scopedStatusDesc.title, "Git status (sub)");
+
+    const logDesc = describeToolCall("inspect_git", { action: "log" }, workspace);
+    assert.equal(logDesc.kind, "read");
+    assert.equal(logDesc.requiresPermission, false);
+    assert.equal(logDesc.title, "Git log");
+    assert.equal(logDesc.rawInput.limit, 20);
+
+    const scopedLogDesc = describeToolCall(
+      "inspect_git",
+      { action: "log", rev: "feature", path: "app.txt", limit: 5 },
+      workspace,
+    );
+    assert.equal(scopedLogDesc.title, "Git log feature (app.txt)");
+    assert.equal(scopedLogDesc.rawInput.limit, 5);
+
+    // Validation errors
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "status", rev: "HEAD" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "status", limit: 5 }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", rev_b: "main" }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", staged: true }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", stat_only: true }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", offset: 2 }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", limit: 101 }, workspace),
+      ToolInputError,
+    );
+    assert.throws(
+      () => describeToolCall("inspect_git", { action: "log", rev: "--all" }, workspace),
+      ToolInputError,
+    );
+
+    // Clean status
+    const cleanStatus = await executeTool("inspect_git", { action: "status" }, context);
+    assert.equal(cleanStatus.isError, false, cleanStatus.output);
+    assert.match(cleanStatus.output, /^## main/m);
+    assert.match(cleanStatus.output, /Working tree clean\./);
+    assert.doesNotMatch(cleanStatus.output, /filters were disabled/);
+    assert.equal(cleanStatus.rawOutput.clean, true);
+    assert.equal(cleanStatus.rawOutput.filtersDisabled, undefined);
+    assert.equal(cleanStatus.rawOutput.branch, "main");
+    assert.deepEqual(cleanStatus.rawOutput.inProgress, []);
+
+    // Dirty status: staged, unstaged, untracked, and path scoping
+    fs.writeFileSync(path.join(root, "staged.txt"), "staged\n");
+    git(root, ["add", "staged.txt"]);
+    fs.writeFileSync(path.join(root, "app.txt"), "modified\n");
+    fs.writeFileSync(path.join(root, "sub", "untracked.txt"), "new\n");
+
+    // color.status=always must not leak ANSI escape codes into status output or branch metadata
+    git(root, ["config", "color.status", "always"]);
+    git(root, ["config", "color.ui", "always"]);
+
+    const dirtyStatus = await executeTool("inspect_git", { action: "status" }, context);
+    assert.equal(dirtyStatus.isError, false, dirtyStatus.output);
+    assert.equal(dirtyStatus.rawOutput.clean, false);
+    assert.equal(dirtyStatus.rawOutput.branch, "main");
+    assert.doesNotMatch(dirtyStatus.output, /\u001b\[/);
+    assert.match(dirtyStatus.output, /A\s+staged\.txt/);
+    assert.match(dirtyStatus.output, /M\s+app\.txt/);
+    assert.match(dirtyStatus.output, /\?\?\s+sub\/untracked\.txt/);
+
+    const subOnlyStatus = await executeTool("inspect_git", { action: "status", path: "sub" }, context);
+    assert.equal(subOnlyStatus.isError, false, subOnlyStatus.output);
+    assert.equal(subOnlyStatus.rawOutput.scoped, true);
+    assert.match(subOnlyStatus.output, /\?\?\s+sub\/untracked\.txt/);
+    assert.doesNotMatch(subOnlyStatus.output, /staged\.txt/);
+    assert.doesNotMatch(subOnlyStatus.output, /app\.txt/);
+
+    // Scoped clean path does not claim the whole working tree is clean
+    const cleanScopedStatus = await executeTool("inspect_git", { action: "status", path: "sub/nested.txt" }, context);
+    assert.equal(cleanScopedStatus.isError, false, cleanScopedStatus.output);
+    assert.equal(cleanScopedStatus.rawOutput.clean, true);
+    assert.equal(cleanScopedStatus.rawOutput.scoped, true);
+    assert.match(cleanScopedStatus.output, /No changes in sub[\\/]nested\.txt\./);
+    assert.doesNotMatch(cleanScopedStatus.output, /Working tree clean\./);
+
+    // Workspace restricted to a subfolder only reports changes in that subfolder
+    const subWorkspace = new Workspace(path.join(root, "sub"));
+    const subWorkspaceStatus = await executeTool("inspect_git", { action: "status" }, contextFor(subWorkspace));
+    assert.equal(subWorkspaceStatus.isError, false, subWorkspaceStatus.output);
+    assert.match(subWorkspaceStatus.output, /\?\?\s+sub\/untracked\.txt/);
+    assert.doesNotMatch(subWorkspaceStatus.output, /staged\.txt/);
+    assert.doesNotMatch(subWorkspaceStatus.output, /app\.txt/);
+
+    // Clean workspace subfolder scope reports "No changes in workspace scope." when outside files are dirty
+    fs.rmSync(path.join(root, "sub", "untracked.txt"));
+    const cleanSubWorkspaceStatus = await executeTool("inspect_git", { action: "status" }, contextFor(subWorkspace));
+    assert.equal(cleanSubWorkspaceStatus.isError, false, cleanSubWorkspaceStatus.output);
+    assert.equal(cleanSubWorkspaceStatus.rawOutput.clean, true);
+    assert.equal(cleanSubWorkspaceStatus.rawOutput.scoped, true);
+    assert.match(cleanSubWorkspaceStatus.output, /No changes in workspace scope\./);
+    assert.doesNotMatch(cleanSubWorkspaceStatus.output, /Working tree clean\./);
+
+    // Dirty submodule is reported instead of claiming Working tree clean
+    const submodSrc = tempDir("inspect-git-submod-src");
+    const superRepo = tempDir("inspect-git-super");
+    try {
+      git(submodSrc, ["init", "-b", "main"]);
+      git(submodSrc, ["config", "user.name", "Test User"]);
+      git(submodSrc, ["config", "user.email", "test@example.com"]);
+      fs.writeFileSync(path.join(submodSrc, "lib.txt"), "sub v1\n");
+      git(submodSrc, ["add", "."]);
+      git(submodSrc, ["commit", "-m", "sub initial"]);
+
+      git(superRepo, ["init", "-b", "main"]);
+      git(superRepo, ["config", "user.name", "Test User"]);
+      git(superRepo, ["config", "user.email", "test@example.com"]);
+      git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", submodSrc, "deps/lib"]);
+      git(superRepo, ["commit", "-m", "add submodule"]);
+
+      fs.writeFileSync(path.join(superRepo, "deps", "lib", "lib.txt"), "sub dirty\n");
+      const dirtySubmodStatus = await executeTool(
+        "inspect_git",
+        { action: "status" },
+        contextFor(new Workspace(superRepo)),
+      );
+      assert.equal(dirtySubmodStatus.isError, false, dirtySubmodStatus.output);
+      assert.equal(dirtySubmodStatus.rawOutput.clean, false);
+      assert.match(dirtySubmodStatus.output, /[Mm]\s+deps\/lib/);
+      assert.doesNotMatch(dirtySubmodStatus.output, /Working tree clean\./);
+    } finally {
+      removeDir(submodSrc);
+      removeDir(superRepo);
+    }
+
+    // Log: default, limit, rev, range, path filter, empty range, bad rev
+    const defaultLog = await executeTool("inspect_git", { action: "log" }, context);
+    assert.equal(defaultLog.isError, false, defaultLog.output);
+    assert.equal(defaultLog.rawOutput.count, 2);
+    assert.match(defaultLog.output, /update nested/);
+    assert.match(defaultLog.output, /initial commit/);
+    assert.doesNotMatch(defaultLog.output, /feature commit/);
+
+    const limitedLog = await executeTool("inspect_git", { action: "log", limit: 1 }, context);
+    assert.equal(limitedLog.isError, false, limitedLog.output);
+    assert.equal(limitedLog.rawOutput.count, 1);
+    assert.match(limitedLog.output, /update nested/);
+    assert.doesNotMatch(limitedLog.output, /initial commit/);
+
+    const featureLog = await executeTool("inspect_git", { action: "log", rev: "feature" }, context);
+    assert.equal(featureLog.isError, false, featureLog.output);
+    assert.equal(featureLog.rawOutput.count, 2);
+    assert.match(featureLog.output, /feature commit/);
+    assert.match(featureLog.output, /initial commit/);
+
+    const rangeLog = await executeTool("inspect_git", { action: "log", rev: "main..feature" }, context);
+    assert.equal(rangeLog.isError, false, rangeLog.output);
+    assert.equal(rangeLog.rawOutput.count, 1);
+    assert.match(rangeLog.output, /feature commit/);
+    assert.doesNotMatch(rangeLog.output, /initial commit/);
+
+    const pathLog = await executeTool("inspect_git", { action: "log", path: "app.txt" }, context);
+    assert.equal(pathLog.isError, false, pathLog.output);
+    assert.equal(pathLog.rawOutput.count, 1);
+    assert.match(pathLog.output, /initial commit/);
+    assert.doesNotMatch(pathLog.output, /update nested/);
+
+    const emptyRangeLog = await executeTool("inspect_git", { action: "log", rev: "HEAD..HEAD" }, context);
+    assert.equal(emptyRangeLog.isError, false, emptyRangeLog.output);
+    assert.equal(emptyRangeLog.rawOutput.count, 0);
+    assert.equal(emptyRangeLog.rawOutput.empty, true);
+    assert.match(emptyRangeLog.output, /No commits found\./);
+
+    const badRevLog = await executeTool("inspect_git", { action: "log", rev: "no-such-ref-xyz" }, context);
+    assert.equal(badRevLog.isError, true);
+
+    // Unborn repo (no commits yet) handles both status and log cleanly
+    git(unborn, ["init", "-b", "main"]);
+    const unbornCtx = contextFor(new Workspace(unborn));
+    const unbornStatus = await executeTool("inspect_git", { action: "status" }, unbornCtx);
+    assert.equal(unbornStatus.isError, false, unbornStatus.output);
+    assert.match(unbornStatus.output, /No commits yet on main/);
+    assert.equal(unbornStatus.rawOutput.clean, true);
+
+    const unbornLog = await executeTool("inspect_git", { action: "log" }, unbornCtx);
+    assert.equal(unbornLog.isError, false, unbornLog.output);
+    assert.equal(unbornLog.rawOutput.count, 0);
+    assert.equal(unbornLog.rawOutput.empty, true);
+    assert.match(unbornLog.output, /No commits yet\./);
+
+    // Non-repo returns clean errors
+    const nonRepoCtx = contextFor(new Workspace(nonRepo));
+    const nonRepoStatus = await executeTool("inspect_git", { action: "status" }, nonRepoCtx);
+    assert.equal(nonRepoStatus.isError, true);
+    assert.match(nonRepoStatus.output, /not a git repository/i);
+    const nonRepoLog = await executeTool("inspect_git", { action: "log" }, nonRepoCtx);
+    assert.equal(nonRepoLog.isError, true);
+    assert.match(nonRepoLog.output, /not a git repository/i);
+  } finally {
+    removeDir(root);
+    removeDir(unborn);
+    removeDir(nonRepo);
   }
 });

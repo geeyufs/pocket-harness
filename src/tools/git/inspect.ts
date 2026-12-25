@@ -200,6 +200,195 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
     };
   }
 
+  if (parsed.action === "status") {
+    const filterOverrides = await disableGitFilterOverrides(repoRoot, context.signal, timeoutMs);
+    const gitArgs = [
+      "-c",
+      "core.quotepath=false",
+      "-c",
+      "color.ui=never",
+      "-c",
+      "color.status=never",
+      "-c",
+      "status.submoduleSummary=false",
+      "--literal-pathspecs",
+      "status",
+      "--short",
+      "--branch",
+      "--untracked-files=normal",
+    ];
+    let scopedTargetLabel: string | undefined;
+    if (parsed.resolvedPath !== undefined) {
+      const repoRel = toGitRepoRelativePath(repoRoot, parsed.resolvedPath);
+      if (repoRel !== ".") {
+        gitArgs.push("--", repoRel);
+        scopedTargetLabel = context.workspace.display(parsed.resolvedPath);
+      } else {
+        gitArgs.push("--");
+      }
+    } else {
+      const scopePaths = workspaceScopePathsForRepo(context.workspace, repoRoot);
+      if (scopePaths !== undefined && scopePaths.length > 0) {
+        gitArgs.push("--", ...scopePaths);
+        scopedTargetLabel = "workspace scope";
+      } else {
+        gitArgs.push("--");
+      }
+    }
+    const statusRes = await runGitCommand(gitArgs, repoRoot, context.signal, {
+      timeoutMs,
+      maxStdoutBytes: MAX_GIT_DIFF_BYTES,
+      extraEnv: gitConfigEnv(filterOverrides, buildChildEnv(process.env)),
+    });
+    if (statusRes.exitCode !== 0) {
+      throw new Error(statusRes.stderr || "git status failed.");
+    }
+    const inProgress = detectGitInProgressOperations(gitDir);
+    const rawLines = statusRes.stdout
+      .toString("utf8")
+      .split(/\r?\n/u)
+      .filter((line) => line.length > 0);
+    const branchLine = rawLines[0]?.startsWith("## ") ? rawLines[0] : undefined;
+    const entryLines = branchLine === undefined ? rawLines : rawLines.slice(1);
+    const clean = entryLines.length === 0 && !statusRes.stdoutTruncated;
+    const hasTrackedChanges = entryLines.some(
+      (line) => !line.startsWith("?? ") && !line.startsWith("!! "),
+    );
+    const showFiltersDisabledNote = filterOverrides.length > 0 && hasTrackedChanges;
+    const outputLines: string[] = [];
+    if (branchLine !== undefined) outputLines.push(branchLine);
+    if (inProgress.length > 0) outputLines.push(`In progress: ${inProgress.join(", ")}`);
+    if (clean) {
+      outputLines.push(
+        scopedTargetLabel === undefined
+          ? "Working tree clean."
+          : `No changes in ${scopedTargetLabel}.`,
+      );
+    } else {
+      outputLines.push(...entryLines);
+    }
+    if (showFiltersDisabledNote) {
+      outputLines.push(
+        "Note: configured Git filters were disabled for read-only safety, so filtered files may appear modified.",
+      );
+    }
+    if (statusRes.stdoutTruncated) {
+      outputLines.push("...(status output truncated at byte limit; narrow with path)");
+    }
+    const fullText = outputLines.join("\n");
+    const truncated = statusRes.stdoutTruncated || fullText.length > MAX_MODEL_OUTPUT_CHARS;
+    const statusOutput = truncateMiddle(fullText, MAX_MODEL_OUTPUT_CHARS);
+    return {
+      output: statusOutput,
+      isError: false,
+      rawOutput: {
+        action: "status",
+        ...(branchLine === undefined ? {} : { branch: branchLine.slice(3) }),
+        clean,
+        ...(scopedTargetLabel === undefined ? {} : { scoped: true }),
+        ...(showFiltersDisabledNote ? { filtersDisabled: true } : {}),
+        inProgress,
+        ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+        ...(truncated ? { truncated: true } : {}),
+        type: "text",
+        text: boundRawOutputText(statusOutput),
+      },
+    };
+  }
+
+  if (parsed.action === "log") {
+    const gitArgs = [
+      "-c",
+      "core.quotepath=false",
+      "--literal-pathspecs",
+      "log",
+      "--no-color",
+      `--max-count=${parsed.limit}`,
+      "--date=short",
+      "--format=%h %ad %an%d %s",
+    ];
+    if (parsed.rev !== undefined) {
+      gitArgs.push(parsed.rev);
+    }
+    if (parsed.resolvedPath !== undefined) {
+      const repoRel = toGitRepoRelativePath(repoRoot, parsed.resolvedPath);
+      if (repoRel !== ".") {
+        gitArgs.push("--", repoRel);
+      } else {
+        gitArgs.push("--");
+      }
+    } else {
+      const scopePaths = workspaceScopePathsForRepo(context.workspace, repoRoot);
+      if (scopePaths !== undefined && scopePaths.length > 0) {
+        gitArgs.push("--", ...scopePaths);
+      } else {
+        gitArgs.push("--");
+      }
+    }
+    const logged = await runGitCommand(gitArgs, repoRoot, context.signal, {
+      timeoutMs,
+      maxStdoutBytes: MAX_GIT_DIFF_BYTES,
+    });
+    if (logged.exitCode !== 0) {
+      if (parsed.rev === undefined && /does not have any commits yet/i.test(logged.stderr)) {
+        const output = "No commits yet.";
+        return {
+          output,
+          isError: false,
+          rawOutput: {
+            action: "log",
+            count: 0,
+            empty: true,
+            limit: parsed.limit,
+            ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+            type: "text",
+            text: output,
+          },
+        };
+      }
+      throw new Error(logged.stderr || "git log failed.");
+    }
+    const text = logged.stdout.toString("utf8").trimEnd();
+    if (text.length === 0) {
+      const output = "No commits found.";
+      return {
+        output,
+        isError: false,
+        rawOutput: {
+          action: "log",
+          count: 0,
+          empty: true,
+          limit: parsed.limit,
+          ...(parsed.rev === undefined ? {} : { rev: parsed.rev }),
+          ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+          type: "text",
+          text: output,
+        },
+      };
+    }
+    const lines = text.split(/\r?\n/u);
+    const suffix = logged.stdoutTruncated
+      ? "\n...(log output truncated at byte limit; lower limit or narrow with path)"
+      : "";
+    const fullText = `${text}${suffix}`;
+    const truncated = logged.stdoutTruncated || fullText.length > MAX_MODEL_OUTPUT_CHARS;
+    const logOutput = truncateMiddle(fullText, MAX_MODEL_OUTPUT_CHARS);
+    return {
+      output: logOutput,
+      isError: false,
+      rawOutput: {
+        action: "log",
+        count: lines.length,
+        limit: parsed.limit,
+        ...(parsed.rev === undefined ? {} : { rev: parsed.rev }),
+        ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+        ...(truncated ? { truncated: true } : {}),
+        type: "text",
+        text: boundRawOutputText(logOutput),
+      },
+    };
+  }
+
   // action === "conflicts"
   const inProgress = detectGitInProgressOperations(gitDir);
   let conflictsListDir: string | undefined;

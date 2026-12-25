@@ -122,6 +122,7 @@ export interface ToolContext {
   shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
+  commitFileEdit?: (paths: readonly string[], commit: () => Promise<void>) => Promise<void>;
   searchTimeBudgetMs?: number;
   searchMaxVisitedFiles?: number;
 }

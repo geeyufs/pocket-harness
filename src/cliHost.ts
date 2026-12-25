@@ -473,7 +473,7 @@ export class CliHost implements AgentHost {
       async () => {
         if (signal.aborted) return "cancelled";
         this.ensureOutputLineClosed();
-        if (request.name === "delete_file" && explicitApproval) {
+        if (explicitApproval && request.name !== "workspace_extensions") {
           for (const block of request.content ?? []) {
             if (block.type === "content" && block.content.type === "text") {
               process.stderr.write(`${sanitizeForTerminal(block.content.text)}\n`);

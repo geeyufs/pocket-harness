@@ -61,6 +61,7 @@ import type {
   ToolResult,
 } from "./types.js";
 import type { Workspace } from "./workspace.js";
+import { readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "./turnFiles.js";
 
 export const MAX_MODEL_OUTPUT_CHARS = 48_000;
 export const MAX_ACP_TEXT_CHARS = 24_000;
@@ -381,6 +382,34 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           },
         },
         required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "diff_turn",
+      description: "Show built-in file changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Use path and offset to page through one file.",
+      parameters: {
+        type: "object",
+        properties: {
+          turn_id: { type: "string" },
+          path: { type: "string" },
+          offset: { type: "integer", minimum: 0, description: "Character offset into both snapshots, in UTF-16 code units. Requires path. Use the next_offset from the previous result." },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "restore_turn",
+      description: "After explicit user confirmation, revert changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Pass path to restore one file. Refuses stale or incomplete checkpoints and preserves the Git index.",
+      parameters: {
+        type: "object",
+        properties: { turn_id: { type: "string" }, path: { type: "string" } },
         additionalProperties: false,
       },
     },
@@ -6143,7 +6172,7 @@ export async function renameWithWindowsRetry(
   }
 }
 
-class PartialRollbackError extends Error {
+export class PartialRollbackError extends Error {
   override readonly name = "PartialRollbackError";
 }
 
@@ -6599,11 +6628,172 @@ interface PreparedEdit {
   commit: () => Promise<void>;
   descriptor?: ToolDescriptor;
   preview?: ToolContent[];
+  paths?: readonly string[];
+}
+
+const TURN_FILE_SCOPE = "Covers this session's built-in file mutations within workspace roots, including restores. Checkpoints hold up to 200 paths, 8 MiB per file, and 32 MiB per turn.";
+
+function turnFileText(state: TurnFileState): string | null {
+  if (state === null) return "";
+  const bytes = Buffer.from(state.bytes, "base64");
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export async function prepareTurnFileTool(
+  name: "diff_turn" | "restore_turn",
+  args: Record<string, unknown>,
+  context: ToolContext,
+  load: (id: string | undefined) => Promise<TurnFileCheckpoint | undefined>,
+): Promise<PreparedEdit> {
+  const { workspace, signal } = context;
+  const turnId = stringArg(args, "turn_id", { optional: true });
+  const inputPath = stringArg(args, "path", { optional: true });
+  const offset = name === "diff_turn" ? integerArg(args, "offset", { optional: true, min: 0, max: Number.MAX_SAFE_INTEGER }) : undefined;
+  if (offset !== undefined && inputPath === undefined) throw new ToolInputError("offset requires path.");
+  const selectedPath = inputPath === undefined ? undefined : workspace.resolve(inputPath, name === "restore_turn" ? "write" : "read");
+  const checkpoint = await load(turnId);
+  throwIfAborted(signal);
+  if (checkpoint !== undefined && path.relative(checkpoint.cwd, workspace.cwd) !== "") {
+    throw new ToolInputError("This checkpoint belongs to a different working directory.");
+  }
+  if (checkpoint === undefined && turnId !== undefined) throw new ToolInputError("Turn file checkpoint not found.");
+  const restore = name === "restore_turn";
+  const descriptor: ToolDescriptor = {
+    name,
+    kind: restore ? "edit" : "read",
+    title: restore ? "Restore turn files" : "Compare turn files",
+    rawInput: { turn_id: checkpoint?.id, ...(selectedPath === undefined ? {} : { path: selectedPath }), ...(offset === undefined ? {} : { offset }) },
+    requiresPermission: false,
+  };
+  const noMutation = (output: string, acpContent?: ToolContent[]): PreparedEdit => ({
+    descriptor,
+    result: { output, isError: false, ...(acpContent === undefined ? {} : { acpContent }) },
+    async commit() {},
+  });
+  if (checkpoint === undefined) return noMutation(`No previous turn file checkpoint. ${TURN_FILE_SCOPE}`);
+
+  const files = checkpoint.files.filter((file) => selectedPath === undefined || path.relative(selectedPath, file.path) === "");
+  const incomplete = checkpoint.incomplete || checkpoint.files.some((file) =>
+    file.issue !== undefined || file.before === undefined || file.after === undefined);
+  const header = [`Turn ${checkpoint.id}`, TURN_FILE_SCOPE];
+  if (incomplete) header.push("This checkpoint is incomplete and cannot be restored.");
+  if (!restore) {
+    const lines = [...header];
+    const diffs: ToolContent[] = [];
+    let previewChars = 0;
+    for (const file of files) {
+      const display = JSON.stringify(workspace.display(file.path));
+      if (file.issue !== undefined || file.before === undefined || file.after === undefined) {
+        lines.push(`- ${display}: unavailable (${file.issue ?? "capture did not complete"})`);
+        continue;
+      }
+      try {
+        validateTurnFilePath(workspace, file.path);
+      } catch {
+        lines.push(`- ${display}: unavailable (path is outside checkpoint scope or now resolves elsewhere)`);
+        continue;
+      }
+      lines.push(`- ${display}: ${file.before === null ? "created" : file.after === null ? "deleted" : "modified"}`);
+      const before = turnFileText(file.before);
+      const after = turnFileText(file.after);
+      if (before === null || after === null) {
+        lines.push("  Binary or non-UTF-8 content.");
+        continue;
+      }
+      if (offset === undefined && previewChars + before.length + after.length <= 120_000) {
+        diffs.push(...makeDiffContent(file.path, file.before === null ? null : before, after));
+        previewChars += before.length + after.length;
+      }
+      if (selectedPath !== undefined || files.length === 1) {
+        let start = 0;
+        if (offset === undefined) {
+          while (start < Math.min(before.length, after.length) && before[start] === after[start]) start++;
+          start = start === 0 ? 0 : before.lastIndexOf("\n", start - 1) + 1;
+        } else {
+          start = offset;
+        }
+        if (before !== after && start < Math.max(before.length, after.length)) {
+          const end = start + 4_000;
+          lines.push(
+            `  Before (offset ${start}):\n${before.slice(start, end)}`,
+            `  After (offset ${start}):\n${after.slice(start, end)}`,
+          );
+          if (end < Math.max(before.length, after.length)) {
+            lines.push(`  next_offset: ${end}. Pass path and offset to continue.`);
+          }
+        } else if (offset !== undefined) {
+          lines.push("  No changed text at this offset.");
+        }
+      }
+    }
+    if (files.length === 0) lines.push("No recorded file changes match.");
+    if (selectedPath === undefined && files.length > 1) lines.push("Pass path to see the before and after text for one file.");
+    const output = truncateMiddle(lines.join("\n"), MAX_ACP_TEXT_CHARS);
+    return noMutation(output, [...textContent(output), ...diffs]);
+  }
+
+  if (incomplete) throw new ToolInputError(`Turn ${checkpoint.id} is incomplete. Use diff_turn to inspect it.`);
+  const pending: PendingFileWrite[] = [];
+  const expected = new Map<string, TurnFileState>();
+  for (const file of files) {
+    throwIfAborted(signal);
+    const before = file.before!;
+    const after = file.after!;
+    const current = await readTurnFileState(workspace, file.path);
+    if (sameTurnFileState(current, before)) continue;
+    if (!sameTurnFileState(current, after)) {
+      throw new ToolInputError(`Restore conflict: ${JSON.stringify(workspace.display(file.path))} changed after this turn.`);
+    }
+    expected.set(file.path, current);
+    pending.push({
+      filePath: file.path,
+      original: "",
+      originalBytes: after === null ? undefined : Buffer.from(after.bytes, "base64"),
+      existed: after !== null,
+      deleted: before === null,
+      text: "",
+      bytes: before === null ? undefined : Buffer.from(before.bytes, "base64"),
+      mode: before !== null && process.platform !== "win32" ? before.mode : undefined,
+      replacements: 0,
+    });
+  }
+  if (pending.length === 0) return noMutation(`Turn ${checkpoint.id} has no recorded changes left to restore.`);
+  const paths = pending.map((file) => file.filePath);
+  const list = pending.map((file) =>
+    `- ${file.deleted ? "Delete" : file.existed ? "Replace" : "Recreate"} ${JSON.stringify(workspace.display(file.filePath))}`);
+  const preview = [...header, "", "Apply these changes?", ...list].join("\n");
+  if (preview.length > MAX_DELETE_PREVIEW_CHARS) throw new ToolInputError("The restore list is too long to confirm. Pass path to restore one file.");
+  descriptor.title = `Restore ${paths.length} file(s) from turn ${checkpoint.id}`;
+  descriptor.locations = paths.flatMap(locationsFor);
+  descriptor.rawInput = { turn_id: checkpoint.id, paths };
+  descriptor.requiresPermission = true;
+  descriptor.explicitApproval = true;
+  return {
+    descriptor,
+    paths,
+    preview: textContent(preview),
+    result: { output: `Restored ${paths.length} file(s) from turn ${checkpoint.id}.`, isError: false, rawOutput: { paths } },
+    async commit() {
+      for (const [filePath, state] of expected) {
+        throwIfAborted(signal);
+        if (!sameTurnFileState(await readTurnFileState(workspace, filePath), state)) {
+          throw new Error(`Restore conflict: ${JSON.stringify(workspace.display(filePath))} changed while awaiting confirmation.`);
+        }
+      }
+      await commitPendingWrites(pending, signal, (filePath) => validateTurnFilePath(workspace, filePath));
+    },
+  };
 }
 
 function preparedEdit(context: ToolContext, paths: string[], write: () => Promise<void>, result: ToolResult): PreparedEdit {
   return {
     result,
+    paths,
     async commit() {
       throwIfAborted(context.signal);
       for (const target of paths) {
@@ -6821,6 +7011,7 @@ async function prepareFileDeletion(args: Record<string, unknown>, context: ToolC
   }
   return {
     descriptor,
+    paths,
     ...(descriptor.explicitApproval && preview !== undefined ? { preview: textContent(preview) } : {}),
     result: {
       output: paths.length === 0 ? "No files matched. Nothing deleted." : `Deleted ${paths.length} file(s).\n${list}`,
@@ -6911,6 +7102,7 @@ async function prepareFileTransfer(
   };
   return {
     descriptor,
+    paths: move ? [source, destination] : [destination],
     result,
     async commit() {
       await verifyTransfer();
@@ -7430,6 +7622,8 @@ interface PendingFileWrite {
   convertedFrom?: string;
   existed: boolean;
   text: string;
+  bytes?: Buffer;
+  mode?: number;
   deleted: boolean;
   replacements: number;
 }
@@ -7489,6 +7683,7 @@ function buildBatchResult(
 async function commitPendingWrites(
   pending: readonly PendingFileWrite[],
   signal?: AbortSignal,
+  checkPath?: (filePath: string) => void,
 ): Promise<void> {
   interface StagedWrite {
     file: PendingFileWrite;
@@ -7507,6 +7702,7 @@ async function commitPendingWrites(
   };
   try {
     for (const file of pending) {
+      checkPath?.(file.filePath);
       const entry: StagedWrite = { file };
       staged.push(entry);
       const directory = path.dirname(file.filePath);
@@ -7517,10 +7713,10 @@ async function commitPendingWrites(
           directory,
           `.${path.basename(file.filePath)}.${token}.tmp`,
         );
-        const existingMode = file.existed && process.platform !== "win32"
+        const existingMode = file.mode ?? (file.existed && process.platform !== "win32"
           ? (await fs.promises.stat(file.filePath)).mode & 0o7777
-          : undefined;
-        await fs.promises.writeFile(entry.tempPath, file.text, {
+          : undefined);
+        await fs.promises.writeFile(entry.tempPath, file.bytes ?? file.text, {
           encoding: "utf8",
           ...(existingMode === undefined ? {} : { mode: existingMode }),
         });
@@ -7535,6 +7731,8 @@ async function commitPendingWrites(
       }
     }
     for (const entry of staged) {
+      if (signal !== undefined) throwIfAborted(signal);
+      checkPath?.(entry.file.filePath);
       if (entry.file.deleted) {
         await verifyTargetUnchanged(entry.file.filePath, entry.file.originalBytes ?? entry.file.original);
         try {
@@ -7549,7 +7747,10 @@ async function commitPendingWrites(
         await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
           verifyBeforeFirstAttempt: true,
           signal,
-          verifyUnchanged: () => verifyTargetUnchanged(entry.file.filePath, expectedOriginal),
+          verifyUnchanged: () => {
+            checkPath?.(entry.file.filePath);
+            return verifyTargetUnchanged(entry.file.filePath, expectedOriginal);
+          },
         });
         entry.tempPath = undefined;
       }
@@ -7572,9 +7773,11 @@ async function commitPendingWrites(
       if (entry.file.existed) {
         const backupPath = entry.backupPath;
         if (backupPath !== undefined) {
-          const expectedDuringRollback = entry.file.deleted ? null : entry.file.text;
-          const verifyRollbackTarget = () =>
-            verifyTargetUnchanged(entry.file.filePath, expectedDuringRollback);
+          const expectedDuringRollback = entry.file.deleted ? null : (entry.file.bytes ?? entry.file.text);
+          const verifyRollbackTarget = () => {
+            checkPath?.(entry.file.filePath);
+            return verifyTargetUnchanged(entry.file.filePath, expectedDuringRollback);
+          };
           try {
             await renameWithWindowsRetry(backupPath, entry.file.filePath, {
               verifyUnchanged: verifyRollbackTarget,
@@ -7608,6 +7811,7 @@ async function commitPendingWrites(
         try {
           await renameWithWindowsRetry(entry.file.filePath, entry.file.filePath, {
             verifyUnchanged: async () => {
+              checkPath?.(entry.file.filePath);
               let current: Buffer;
               try {
                 current = await fs.promises.readFile(entry.file.filePath);
@@ -7615,7 +7819,7 @@ async function commitPendingWrites(
                 if ((readErr as NodeJS.ErrnoException).code === "ENOENT") return;
                 throw readErr;
               }
-              if (!current.equals(Buffer.from(entry.file.text, "utf8"))) {
+              if (!current.equals(entry.file.bytes ?? Buffer.from(entry.file.text, "utf8"))) {
                 throw new Error(
                   `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
                 );
@@ -11109,7 +11313,11 @@ export async function executeTool(
         if (edit.descriptor?.explicitApproval) {
           throw new ToolInputError("Glob deletion requires an interactive client to confirm the matched paths.");
         }
-        await edit.commit();
+        if (context.commitFileEdit !== undefined && edit.paths !== undefined) {
+          await context.commitFileEdit(edit.paths, edit.commit);
+        } else {
+          await edit.commit();
+        }
         return edit.result;
       }
       case "shell":
@@ -11168,6 +11376,9 @@ export async function executeTool(
         throw new ToolInputError("update_todos is handled by the agent loop.");
       case "ask_user":
         throw new ToolInputError("ask_user requires an interactive client host.");
+      case "diff_turn":
+      case "restore_turn":
+        throw new ToolInputError(`${name} requires an active session.`);
       default:
         throw new ToolInputError(`Unknown tool "${name}".`);
     }
@@ -11195,6 +11406,7 @@ export function toolKindForName(name: string): ToolKind {
   switch (name) {
     case "read_file":
     case "inspect_git":
+    case "diff_turn":
       return "read";
     case "list_dir":
     case "search_files":
@@ -11210,6 +11422,7 @@ export function toolKindForName(name: string): ToolKind {
     case "edit_file":
     case "edit_batch":
     case "apply_patch":
+    case "restore_turn":
       return "edit";
     case "shell":
     case "run_snippet":

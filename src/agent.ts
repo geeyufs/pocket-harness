@@ -100,6 +100,8 @@ import {
   describeToolCall,
   executeTool,
   prepareEdit,
+  prepareTurnFileTool,
+  PartialRollbackError,
   parseAskUserArgs,
   parseToolArguments,
   runHookCommand,
@@ -107,6 +109,7 @@ import {
   toolResultForAcp,
   truncateMiddle,
 } from "./tools.js";
+import { TurnFileRecorder } from "./turnFiles.js";
 import type {
   AgentEvent,
   AgentHost,
@@ -224,7 +227,7 @@ function attachmentPart(item: ToolAttachment): WireContentPart {
 }
 
 const PLAN_TOOLS = new Set([
-  "read_file", "list_dir", "search_files", "glob", "inspect_git", "web_search", "web_fetch", "ask_user",
+  "read_file", "list_dir", "search_files", "glob", "inspect_git", "diff_turn", "web_search", "web_fetch", "ask_user",
   "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "skill",
 ]);
 
@@ -234,6 +237,7 @@ interface ToolCallMetadata {
   loadedInstructionPaths?: string[];
   skillOutputLength?: number;
   beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] };
+  turnFiles?: TurnFileRecorder;
 }
 
 interface ToolCallOutcome {
@@ -474,6 +478,7 @@ function expandDisabledTools(disabledTools: readonly string[] | undefined): stri
 }
 
 const PARALLEL_READ_BUILTIN_TOOLS = new Set([
+  "diff_turn",
   "read_file",
   "list_dir",
   "glob",
@@ -1819,6 +1824,7 @@ export class HarnessCore {
             ]
           : undefined;
     const userEntry = transcriptEntry("user", userText, effectiveParts);
+    const turnFiles = new TurnFileRecorder(session.workspace, (id, text) => this.store.saveTurnFiles(session.id, id, text));
     if (textOnly && session.messages.some((message) =>
       Array.isArray(message.content) && message.content.some((part) => part.type === "image"))) {
       await host.emit({
@@ -2513,6 +2519,7 @@ export class HarnessCore {
           try {
             const toolMetadata: ToolCallMetadata = {
               beforeEdit: (descriptor) => collectInstructions((descriptor.locations ?? []).map((location) => location.path), true),
+              turnFiles,
             };
             const output = await this.runToolCall(
               session,
@@ -2754,6 +2761,10 @@ export class HarnessCore {
           }
           await Promise.all(cancellationSaves);
           await cancellationNotice;
+        }
+        if (turnFiles.hasCheckpoint && !session.deleted) {
+          await this.store.pruneTurnFiles(session.id).catch((error) =>
+            host.debug?.(`Could not prune turn checkpoints: ${errorMessage(error)}`));
         }
         await this.persistSessionAsync(session, host);
       }
@@ -6561,13 +6572,16 @@ export class HarnessCore {
     let editPreview: ToolContent[] | undefined;
     try {
       const fileOperation = FILE_OPERATION_TOOLS.has(call.name);
-      const initialDescriptor = fileOperation ? undefined : describeToolCall(call.name, args, session.workspace);
-      if (fileOperation || (session.fullAccess !== true && PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name))) {
-        edit = await prepareEdit(call.name, args, {
-          workspace: session.workspace, config: this.configForSession(session), signal,
-        });
-        editPreview = edit.preview ?? edit.result.acpContent;
+      const checkpointTool = call.name === "diff_turn" || call.name === "restore_turn";
+      const initialDescriptor = fileOperation || checkpointTool ? undefined : describeToolCall(call.name, args, session.workspace);
+      const context = { workspace: session.workspace, config: this.configForSession(session), signal };
+      if (call.name === "diff_turn" || call.name === "restore_turn") {
+        edit = await prepareTurnFileTool(call.name, args, context, (id) =>
+          this.store.loadTurnFiles(session.id, id, toolMetadata?.turnFiles?.id));
+      } else if (fileOperation || (session.fullAccess !== true && PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name))) {
+        edit = await prepareEdit(call.name, args, context);
       }
+      editPreview = edit?.preview ?? (checkpointTool ? undefined : edit?.result.acpContent);
       descriptor = edit?.descriptor ?? initialDescriptor ?? describeToolCall(call.name, args, session.workspace);
       if (editPreview !== undefined) {
         const missing = editPreview.some((block) => block.type === "content" && block.content.type === "text" &&
@@ -6611,7 +6625,8 @@ export class HarnessCore {
       ...(locations === undefined ? {} : { locations }),
     });
 
-    if ((PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name)) && toolMetadata?.beforeEdit !== undefined) {
+    if ((PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name) ||
+      descriptor.name === "restore_turn") && toolMetadata?.beforeEdit !== undefined) {
       const guidance = toolMetadata.beforeEdit(descriptor);
       if (guidance.paths.length > 0) {
         toolMetadata.loadedInstructionPaths = guidance.paths;
@@ -6726,6 +6741,7 @@ export class HarnessCore {
     }
 
     let pendingOutput: Promise<void> = Promise.resolve();
+    let checkpointWarning: string | undefined;
     // Clients replace a tool call's content on every update, so each one carries the recent output
     // so far. They are grouped because PowerShell writes one line at a time.
     let recentOutput = "";
@@ -6774,7 +6790,19 @@ export class HarnessCore {
         }
         executionArgs = { ...args, path: approvedPath };
       }
-      if (edit !== undefined) await edit.commit();
+      const recorder = toolMetadata?.turnFiles;
+      const commitFileEdit = recorder === undefined ? undefined :
+        (paths: readonly string[], commit: () => Promise<void>) => recorder.record(paths, signal, commit, (warning) => {
+          checkpointWarning = warning;
+          host.debug?.(warning);
+        });
+      if (edit !== undefined) {
+        if (edit.paths !== undefined && commitFileEdit !== undefined) {
+          await commitFileEdit(edit.paths, edit.commit);
+        } else {
+          await edit.commit();
+        }
+      }
       const usesSavedShellOutput = descriptor.name === "shell" || descriptor.name === "run_snippet" || descriptor.name === "shell_output";
       const requestConfig = this.sessionConfig(session);
       let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
@@ -6782,6 +6810,7 @@ export class HarnessCore {
         config: this.configForSession(session),
         supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),
         signal,
+        commitFileEdit,
         jobs: session.shellJobs,
         shellOutputDirectory: usesSavedShellOutput ? this.store.shellOutputDirectory(session.id) : undefined,
         loadedSkills: session.loadedSkills ?? [],
@@ -6801,7 +6830,7 @@ export class HarnessCore {
         { tool_name: descriptor.name, tool_input: args, tool_output: result.output },
         signal,
       );
-      const extras = [beforeHook.output, afterHook.output || afterHook.reason || ""]
+      const extras = [beforeHook.output, afterHook.output || afterHook.reason || "", checkpointWarning ?? ""]
         .filter((entry) => entry.trim().length > 0)
         .join("\n\n");
       if (extras.length > 0) {
@@ -6888,7 +6917,8 @@ export class HarnessCore {
       await pendingOutput;
       if (signal.aborted) {
         const detailedAbort =
-          isAbortError(error) && error.message.length > 0 && error.message !== "Aborted";
+          error instanceof PartialRollbackError ||
+          (isAbortError(error) && error.message.length > 0 && error.message !== "Aborted");
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
@@ -6897,7 +6927,7 @@ export class HarnessCore {
         });
         throw abortError(detailedAbort ? error.message : "Aborted");
       }
-      const message = errorMessage(error);
+      const message = [errorMessage(error), checkpointWarning].filter(Boolean).join("\n\n");
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,

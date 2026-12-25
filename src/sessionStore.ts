@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import type { CompactionMetadata, LoadedSkillRef } from "./context.js";
+import { MAX_TURN_FILE_CHECKPOINT_BYTES, TURN_FILE_HISTORY_LIMIT, TURN_FILE_ID, parseTurnFileCheckpoint, type TurnFileCheckpoint } from "./turnFiles.js";
 import { acquireBakeryLock } from "./fileLock.js";
 import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "./shellOutput.js";
 import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentPart, WireImage, WireMessage } from "./types.js";
@@ -1256,13 +1257,14 @@ async function writeSnapshotAtomicAsync(
   text: string,
   fsync: boolean,
   ensureDir = true,
+  mode?: number,
 ): Promise<void> {
   if (ensureDir) await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
   let renamed = false;
   try {
     if (fsync) {
-      const handle = await fs.promises.open(tempPath, "w");
+      const handle = await fs.promises.open(tempPath, "w", mode);
       try {
         await handle.writeFile(text, "utf8");
         await handle.sync();
@@ -1270,7 +1272,7 @@ async function writeSnapshotAtomicAsync(
         await handle.close();
       }
     } else {
-      await fs.promises.writeFile(tempPath, text, "utf8");
+      await fs.promises.writeFile(tempPath, text, { encoding: "utf8", mode });
     }
     await retryWhileLockedAsync(() => fs.promises.rename(tempPath, filePath));
     renamed = true;
@@ -1520,6 +1522,69 @@ export class SessionStore {
   shellOutputDirectory(id: string): string {
     if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
     return path.join(this.sessionsDir, `${id}.shell-output`);
+  }
+
+  private turnFileDirectory(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.sessionsDir, `${id}.turn-files`);
+  }
+
+  private async turnFileIds(id: string): Promise<string[]> {
+    try {
+      const names = await fs.promises.readdir(this.turnFileDirectory(id));
+      return names.filter((name) => name.endsWith(".json") && TURN_FILE_ID.test(name.slice(0, -5)))
+        .map((name) => name.slice(0, -5)).sort().reverse();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  async saveTurnFiles(id: string, turnId: string, text: string | undefined): Promise<void> {
+    const directory = this.turnFileDirectory(id);
+    if (!TURN_FILE_ID.test(turnId) || (text !== undefined && Buffer.byteLength(text) > MAX_TURN_FILE_CHECKPOINT_BYTES)) {
+      throw new Error("Invalid turn file checkpoint.");
+    }
+    const file = path.join(directory, `${turnId}.json`);
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      if (!this.exists(id)) throw new SessionNotFoundError(id);
+      if (text === undefined) {
+        await fs.promises.unlink(file).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      } else {
+        await writeSnapshotAtomicAsync(file, text, this.snapshotFsync, true, 0o600);
+      }
+      if (this.snapshotFsync) await syncParentDirAsync(file);
+    }));
+  }
+
+  async pruneTurnFiles(id: string): Promise<void> {
+    const directory = this.turnFileDirectory(id);
+    await this.enqueueSessionOp(id, () => this.withLockAsync(id, async () => {
+      for (const expired of (await this.turnFileIds(id)).slice(TURN_FILE_HISTORY_LIMIT)) {
+        await fs.promises.unlink(path.join(directory, `${expired}.json`)).catch(() => {});
+      }
+    }));
+  }
+
+  async loadTurnFiles(id: string, turnId: string | undefined, activeTurnId: string | undefined): Promise<TurnFileCheckpoint | undefined> {
+    if (turnId !== undefined && !TURN_FILE_ID.test(turnId)) throw new Error("Invalid turn_id.");
+    if (turnId !== undefined && turnId === activeTurnId) throw new Error("The current turn is still in progress.");
+    const candidates = turnId === undefined ? (await this.turnFileIds(id)).filter((candidate) => candidate !== activeTurnId) : [turnId];
+    for (const selected of candidates) {
+      const file = path.join(this.turnFileDirectory(id), `${selected}.json`);
+      try {
+        if ((await fs.promises.stat(file)).size > MAX_TURN_FILE_CHECKPOINT_BYTES) {
+          throw new Error("Turn file checkpoint exceeds its storage limit.");
+        }
+        const checkpoint = parseTurnFileCheckpoint(await fs.promises.readFile(file, "utf8"), selected);
+        if (turnId !== undefined || checkpoint.incomplete || checkpoint.files.length > 0) return checkpoint;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    return undefined;
   }
 
   async copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
@@ -2463,6 +2528,7 @@ export class SessionStore {
           fs.promises.rm(this.cursorChunkDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.attachmentDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.shellOutputDirectory(id), { recursive: true, force: true }),
+          fs.promises.rm(this.turnFileDirectory(id), { recursive: true, force: true }),
         ]);
         this.cache.delete(id);
         this.largeStrings.clear();

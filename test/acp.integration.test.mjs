@@ -5,7 +5,7 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { SessionStore } from "../dist/sessionStore.js";
 import { createAcpApp, makeAcpHost } from "../dist/acp.js";
@@ -3549,7 +3549,7 @@ async function issueSession(t, mcpServers = []) {
     return client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
   };
   const set = (configId, value) => client.request("session/set_config_option", { sessionId, configId, value });
-  return { workspace, root, client, model, prompt, set, sessionId, configOptions };
+  return { workspace, root, client, model, prompt, set, sessionId, configOptions, requests };
 }
 
 test("T3 Plan blocks direct tool calls in full access and Build restores edits", async (t) => {
@@ -3632,6 +3632,86 @@ test("ACP literal file operations use the edit permission flow", async (t) => {
   assert.equal(fs.existsSync(copied), false);
   assert.equal(fs.readFileSync(moved, "utf8"), "original");
   assert.deepEqual(requests().map((request) => request.params.toolCall.kind), ["edit", "edit", "edit"]);
+});
+
+test("ACP turn checkpoints survive a restart and restore working files without changing the Git index", async (t) => {
+  const { workspace, root, client, model, prompt, sessionId, requests, set } = await issueSession(t);
+  const git = (...args) => execFileSync("git", ["-C", workspace, ...args], { encoding: "utf8" });
+  git("init", "-q");
+  const tracked = path.join(workspace, "tracked.txt");
+  const binary = path.join(workspace, "bytes.bin");
+  const moved = path.join(workspace, "moved.bin");
+  const created = path.join(workspace, "created.txt");
+  const outside = path.join(root, "outside.txt");
+  const bytes = Buffer.from([0, 255, 10]);
+  fs.writeFileSync(tracked, "staged\n");
+  git("add", "tracked.txt");
+  const index = fs.readFileSync(path.join(workspace, ".git", "index"));
+  fs.writeFileSync(tracked, "unstaged before turn\n");
+  fs.writeFileSync(binary, bytes);
+  await set("access_mode", "full_access");
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "allow-once" } });
+  await prompt("Change workspace files", [
+    ["write_file", { path: "tracked.txt", content: "intermediate version\n" }],
+    ["move_file", { source: "bytes.bin", destination: "moved.bin" }],
+    ["write_file", { path: "created.txt", content: "" }],
+    ["edit_file", { path: "tracked.txt", old_string: "intermediate version", new_string: "changed by turn" }],
+    ["write_file", { path: outside, content: "outside change" }],
+  ]);
+  assert.equal(fs.readFileSync(tracked, "utf8"), "changed by turn\n");
+  assert.equal(fs.existsSync(created), true);
+  assert.deepEqual(fs.readFileSync(moved), bytes);
+  await client.close();
+
+  const restarted = new AcpClient(serverEnvironment(model.baseUrl, path.join(root, "data")));
+  t.after(() => restarted.close());
+  await restarted.request("initialize", t3InitializeParams());
+  await restarted.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+  await restarted.request("session/set_config_option", { sessionId, configId: "access_mode", value: "full_access" });
+  const run = async (text, name, args = {}) => {
+    requests.set(text, [[name, args]]);
+    await restarted.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  };
+  const diff = await run("Show the previous turn", "diff_turn", { path: "tracked.txt" });
+  assert.match(diff, /unstaged before turn/);
+  assert.match(diff, /changed by turn/);
+  const turnId = /^Turn (\S+)/u.exec(diff)[1];
+  assert.match(await run("Reject invalid checkpoint ID", "diff_turn", { turn_id: "../another-session" }), /Invalid turn_id/);
+
+  restarted.elicitationHandler = () => {
+    fs.writeFileSync(tracked, "external edit\n");
+    return { action: "accept", content: { allow: true } };
+  };
+  assert.match(await run("Restore stale preview", "restore_turn", { turn_id: turnId }), /changed while awaiting confirmation/);
+  assert.equal(fs.readFileSync(tracked, "utf8"), "external edit\n");
+  assert.equal(fs.existsSync(created), true);
+  assert.equal(fs.existsSync(binary), false);
+
+  fs.writeFileSync(tracked, "changed by turn\n");
+  restarted.elicitationHandler = () => ({ action: "accept", content: { allow: true } });
+  assert.match(await run("Restore confirmed turn", "restore_turn", { turn_id: turnId }), /Restored 4 file/);
+  assert.equal(fs.readFileSync(tracked, "utf8"), "unstaged before turn\n");
+  assert.deepEqual(fs.readFileSync(binary), bytes);
+  assert.equal(fs.existsSync(moved), false);
+  assert.equal(fs.existsSync(created), false);
+  assert.deepEqual(fs.readFileSync(path.join(workspace, ".git", "index")), index);
+  assert.equal(fs.readFileSync(outside, "utf8"), "outside change");
+
+  await run("Write the same version", "write_file", { path: "tracked.txt", content: "unstaged before turn\n" });
+  const restoreDiff = await run("Inspect the restore turn", "diff_turn", { path: "tracked.txt" });
+  assert.match(restoreDiff, /Before \(offset 0\):\nchanged by turn/);
+  assert.match(restoreDiff, /After \(offset 0\):\nunstaged before turn/);
+  assert.match(await run("Undo the restore of one path", "restore_turn", { path: "tracked.txt" }), /Restored 1 file/);
+  assert.equal(fs.readFileSync(tracked, "utf8"), "changed by turn\n");
+  assert.deepEqual(fs.readFileSync(binary), bytes);
+
+  const large = path.join(workspace, "large.bin");
+  fs.closeSync(fs.openSync(large, "wx"));
+  fs.truncateSync(large, 8 * 1024 * 1024 + 1);
+  assert.match(await run("Delete beyond the checkpoint limit", "delete_file", { path: "large.bin" }), /Deleted 1 file/);
+  assert.match(await run("Refuse an incomplete checkpoint", "restore_turn"), /incomplete/);
+  assert.equal(fs.existsSync(large), false);
 });
 
 test("T3 wrapped requests supply titles and read attached PDFs without exposing neighboring files", async (t) => {

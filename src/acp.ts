@@ -639,31 +639,31 @@ export function makeAcpHost(
       const explicitApproval =
         request.explicitApproval === true || request.name === "workspace_extensions";
       if (explicitApproval) {
-        const globDelete = request.name === "delete_file";
+        const workspaceExtensions = request.name === "workspace_extensions";
         if (!options.supportsElicitationForm) {
           debugLog(
             config,
-            `Skipped "${request.name}" because the client does not support form elicitation for explicit approval${globDelete ? "." : "; add the folder to trustedExtensionDirs to allow it."}`,
+            `Skipped "${request.name}" because the client does not support form elicitation for explicit approval${workspaceExtensions ? "; add the folder to trustedExtensionDirs to allow it." : "."}`,
           );
           return "deny";
         }
-        const deletePreview = request.content?.[0];
-        const deleteMessage = deletePreview?.type === "content" && deletePreview.content.type === "text"
-          ? deletePreview.content.text
-          : undefined;
-        if (globDelete && deleteMessage === undefined) return "deny";
+        const preview = request.content?.[0];
+        const message = workspaceExtensions
+          ? `${request.title}. Workspace extensions run inside the Pocket Harness process with access to environment variables and files. Allow only if you trust this workspace, or add the folder to trustedExtensionDirs.`
+          : preview?.type === "content" && preview.content.type === "text" ? preview.content.text : undefined;
+        if (message === undefined) return "deny";
         const response = await host.elicit!(
           {
             mode: "form",
-            message: globDelete
-              ? deleteMessage!
-              : `${request.title}. Workspace extensions run inside the Pocket Harness process with access to environment variables and files. Allow only if you trust this workspace, or add the folder to trustedExtensionDirs.`,
+            message,
             requestedSchema: {
               type: "object",
               properties: {
                 allow: {
                   type: "boolean",
-                  title: globDelete ? "Permanently delete the listed files" : "Allow untrusted workspace extensions to load",
+                  title: workspaceExtensions ? "Allow untrusted workspace extensions to load" :
+                    request.name === "delete_file" ? "Permanently delete the listed files" :
+                    request.name === "restore_turn" ? "Restore the listed files" : "Allow this action",
                   default: false,
                 },
               },

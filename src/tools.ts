@@ -131,7 +131,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           outline: {
             type: "boolean",
             description:
-              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Cannot be combined with offset, limit, or cursor.",
+              "Set to true to list structural declarations (functions, classes, headings, top-level keys) with line numbers instead of file contents. Cannot be combined with offset, limit, cursor, or metadata_only.",
+          },
+          metadata_only: {
+            type: "boolean",
+            description:
+              "Set to true to return file size in bytes and text line count without reading file contents, helping decide whether to read the whole file or request a slice. Cannot be combined with offset, limit, cursor, or outline.",
           },
         },
         required: ["path"],
@@ -205,6 +210,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             type: "boolean",
             description: "Include noisy/generated files (lock files, minified bundles, source maps, and single-line minified files) that are skipped by default. Defaults to false.",
           },
+          include_ignored: {
+            type: "boolean",
+            description: "Include files and directories ignored by .gitignore and nested ignore files (still skips .git). Independent of include_noisy. Defaults to false.",
+          },
           cursor: {
             type: "string",
             description: "Continue a previous search_files call that stopped early due to time, file, result, or output limits.",
@@ -271,6 +280,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           include_noisy: {
             type: "boolean",
             description: "Include noisy/generated files (lock files, minified bundles, and source maps) that are skipped by default in directory lookups. Defaults to false.",
+          },
+          include_ignored: {
+            type: "boolean",
+            description: "Include files and directories ignored by .gitignore and nested ignore files (still skips .git). Independent of include_noisy. Defaults to false.",
           },
           cursor: {
             type: "string",
@@ -570,7 +583,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "shell",
       description:
-        "Run a non-interactive command in the workspace cwd. Returns exit code, stdout, and stderr. Long commands should pass timeout_ms.",
+        "Run a non-interactive command in the workspace cwd. Streams live stdout/stderr, supports per-call cancellation by ID, and returns status (completed, failed, timed_out, or cancelled), exit code, stdout, and stderr. Long commands should pass timeout_ms.",
       parameters: {
         type: "object",
         properties: {
@@ -1079,21 +1092,24 @@ export function describeToolCall(
     case "read_file": {
       const inputPath = requiredString(args, "path");
       const outline = booleanArg(args, "outline") === true;
+      const metadataOnly = booleanArg(args, "metadata_only") === true;
       const offset = integerArg(args, "offset", { optional: true, min: 1 });
       const limit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
       const filePath = workspace.resolveReadableFile(inputPath);
       const display = workspace.display(filePath);
       return {
         name,
-        title: outline ? `Outline ${display}` : `Read ${display}`,
+        title: metadataOnly ? `Inspect ${display}` : outline ? `Outline ${display}` : `Read ${display}`,
         kind: "read",
-        rawInput: outline
-          ? { path: filePath, outline: true }
-          : {
-              path: filePath,
-              ...(offset === undefined ? {} : { offset }),
-              ...(limit === undefined ? {} : { limit }),
-            },
+        rawInput: metadataOnly
+          ? { path: filePath, metadata_only: true }
+          : outline
+            ? { path: filePath, outline: true }
+            : {
+                path: filePath,
+                ...(offset === undefined ? {} : { offset }),
+                ...(limit === undefined ? {} : { limit }),
+              },
         locations: locationsFor(filePath),
         requiresPermission: false,
       };
@@ -1166,6 +1182,7 @@ export function describeToolCall(
           ...(parsed.multiline ? { multiline: true } : {}),
           ...(parsed.include === undefined ? {} : { include: parsed.include }),
           ...(parsed.includeNoisy ? { include_noisy: true } : {}),
+          ...(parsed.includeIgnored ? { include_ignored: true } : {}),
           ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
           ...(parsed.outputMode !== "content" ? { output_mode: parsed.outputMode } : {}),
         },
@@ -1220,6 +1237,7 @@ export function describeToolCall(
           ...(parsed.sort !== "path" ? { sort: parsed.sort } : {}),
           ...(parsed.explicitLimit === undefined ? {} : { limit: parsed.explicitLimit }),
           ...(parsed.includeNoisy ? { include_noisy: true } : {}),
+          ...(parsed.includeIgnored ? { include_ignored: true } : {}),
           ...(parsed.cursor === undefined ? {} : { cursor: parsed.cursor }),
         },
         locations: resolvedPaths.flatMap((p) => locationsFor(p)),
@@ -2065,7 +2083,7 @@ async function buildFileOutlineResult(
       output,
       isError: false,
       instructionTargets: [display],
-      rawOutput: { path: filePath, outline: true, supported: false, language: null, symbols: 0, type: "text", text: output },
+      rawOutput: { path: filePath, bytes: fileSize, outline: true, supported: false, language: null, symbols: 0, type: "text", text: output },
     };
   }
   const makeTooLargeResult = (sizeBytes: number): ToolResult => {
@@ -2076,6 +2094,7 @@ async function buildFileOutlineResult(
       instructionTargets: [display],
       rawOutput: {
         path: filePath,
+        bytes: sizeBytes,
         outline: true,
         supported: true,
         language,
@@ -2115,6 +2134,7 @@ async function buildFileOutlineResult(
       instructionTargets: [display],
       rawOutput: {
         path: filePath,
+        bytes: fileSize,
         outline: true,
         supported: true,
         language: outlineResult.language,
@@ -2143,6 +2163,7 @@ async function buildFileOutlineResult(
       instructionTargets: [display],
       rawOutput: {
         path: filePath,
+        bytes: fileSize,
         outline: true,
         supported: true,
         language: outlineResult.language,
@@ -2177,6 +2198,7 @@ async function buildFileOutlineResult(
     instructionTargets: [display],
     rawOutput: {
       path: filePath,
+      bytes: fileSize,
       outline: true,
       supported: true,
       language: outlineResult.language,
@@ -2237,12 +2259,14 @@ async function readWholeDecodedFile(
   }
 
   const allLines = fullText.length === 0 ? [] : splitSearchLines(fullText);
+  const fileBytes = fullBuffer.byteLength;
   if (allLines.length === 0) {
     return {
-      output: `${display}: empty file (0 lines${encodingNote})`,
+      output: `${display}: empty file (0 lines, ${fileBytes} bytes${encodingNote})`,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: fileBytes,
         lines: 0,
         ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
         type: "text",
@@ -2251,12 +2275,13 @@ async function readWholeDecodedFile(
     };
   }
   if (offset > allLines.length) {
-    const output = `${display} has ${allLines.length} lines${encodingNote}; offset ${offset} is past the end.`;
+    const output = `${display} has ${allLines.length} lines (${fileBytes} bytes${encodingNote}); offset ${offset} is past the end.`;
     return {
       output,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: fileBytes,
         lines: allLines.length,
         ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
         type: "text",
@@ -2296,12 +2321,13 @@ async function readWholeDecodedFile(
       fullBuffer.byteLength <= MAX_LINE_COUNT_FILE_BYTES &&
       languageForFile(filePath) !== null;
     const outlineHint = canOutline ? "; use outline: true to list declarations" : "";
-    const output = `${headerPath}: output limit reached before displaying line ${offset}${encodingNote}${outlineHint}.`;
+    const output = `${headerPath} (${fileBytes} bytes): output limit reached before displaying line ${offset}${encodingNote}${outlineHint}.`;
     return {
       output,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: fileBytes,
         lines: allLines.length,
         linesTruncated: true,
         stopReason: "output_limit",
@@ -2327,8 +2353,8 @@ async function readWholeDecodedFile(
     (outputLimitReached || (selected.length < allLines.length && allLines.length >= 300));
   const outlineHint = showOutlineHint ? "; use outline: true to list declarations" : "";
   const header = outputLimitReached
-    ? `${headerPath} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}; ${reason}${outlineHint}).`
-    : `${display} (lines ${offset}-${lastShown} of ${allLines.length}${encodingNote}${outlineHint})`;
+    ? `${headerPath} (lines ${offset}-${lastShown} of ${allLines.length}, ${fileBytes} bytes${encodingNote}; ${reason}${outlineHint}).`
+    : `${display} (lines ${offset}-${lastShown} of ${allLines.length}, ${fileBytes} bytes${encodingNote}${outlineHint})`;
   const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
   const t3FileField = isTruncated
     ? { text: formatT3FileExcerptText(filePath, offset, excerptLines, `lines ${offset}-${lastShown} of ${allLines.length}; ${reason}`) }
@@ -2346,6 +2372,7 @@ async function readWholeDecodedFile(
     isError: false,
     rawOutput: {
       path: filePath,
+      bytes: fileBytes,
       lines: allLines.length,
       ...(outputLimitReached ? { linesTruncated: true, stopReason: "output_limit" } : {}),
       ...(encodingLabel === undefined ? {} : { encoding: encodingLabel }),
@@ -2401,12 +2428,319 @@ function detectImageMimeType(head: Buffer): string | undefined {
   return undefined;
 }
 
+function formatMetadataReadAdvice(totalLines: number, bytes: number, canOutline: boolean): string {
+  const outlineSuffix = canOutline ? " or use outline: true" : "";
+  if (totalLines <= DEFAULT_READ_LINES && bytes <= MAX_MODEL_OUTPUT_CHARS) {
+    return "Fits in a single read_file call.";
+  }
+  if (totalLines > DEFAULT_READ_LINES) {
+    return `Exceeds default ${DEFAULT_READ_LINES}-line read window; read a slice with offset/limit${outlineSuffix}.`;
+  }
+  return `Exceeds single-read output limit; read a slice with offset/limit (and cursor if needed)${outlineSuffix}.`;
+}
+
+async function buildFileMetadataResult(
+  filePath: string,
+  display: string,
+  stat: fs.Stats,
+  headSlice: Buffer | undefined,
+  signal: AbortSignal,
+): Promise<ToolResult> {
+  throwIfAborted(signal);
+  const bytes = stat.size;
+  if (!stat.isFile()) {
+    const output = `${display}: ${bytes} bytes, line count unavailable (not a regular file).`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        metadataOnly: true,
+        bytes,
+        isBinary: false,
+        lines: null,
+        lineCountStatus: "unavailable",
+        type: "text",
+        text: output,
+      },
+    };
+  }
+  if (bytes === 0) {
+    const output = `${display}: 0 bytes, 0 lines (empty text file).`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        metadataOnly: true,
+        bytes: 0,
+        isBinary: false,
+        lines: 0,
+        lineCountStatus: "exact",
+        type: "text",
+        text: output,
+      },
+    };
+  }
+
+  const binaryResult = (reason: string, mimeType?: string): ToolResult => {
+    const output = `${display}: ${bytes} bytes, line count unavailable (${reason}).`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        metadataOnly: true,
+        bytes,
+        isBinary: true,
+        lines: null,
+        lineCountStatus: "unavailable",
+        ...(mimeType === undefined ? {} : { mimeType }),
+        type: "text",
+        text: output,
+      },
+    };
+  };
+
+  if (headSlice !== undefined) {
+    if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-") {
+      return binaryResult("binary: application/pdf", "application/pdf");
+    }
+    const imageMime = detectImageMimeType(headSlice);
+    if (imageMime !== undefined) {
+      return binaryResult(`binary image: ${imageMime}`, imageMime);
+    }
+    const utf16Encoding = detectUtf16Bom(headSlice.subarray(0, Math.min(4, headSlice.length)));
+    if (utf16Encoding !== undefined) {
+      if (bytes <= MAX_LINE_COUNT_FILE_BYTES) {
+        throwIfAborted(signal);
+        const fullBuffer = await fs.promises.readFile(filePath);
+        let decodedText: string;
+        try {
+          decodedText = decodeTextBuffer(fullBuffer, display, "read").text;
+        } catch (error) {
+          if (error instanceof Error && error.message.endsWith("looks like a binary file.")) {
+            return binaryResult("binary file");
+          }
+          const output = `${display}: ${bytes} bytes, line count unavailable (${utf16Encoding} could not be decoded).`;
+          return {
+            output,
+            isError: false,
+            rawOutput: {
+              path: filePath,
+              metadataOnly: true,
+              bytes,
+              isBinary: false,
+              lines: null,
+              lineCountStatus: "unavailable",
+              encoding: utf16Encoding,
+              type: "text",
+              text: output,
+            },
+          };
+        }
+        const totalLines = decodedText.length === 0 ? 0 : splitSearchLines(decodedText).length;
+        const canOutline = languageForFile(filePath) !== null;
+        const advice = formatMetadataReadAdvice(totalLines, bytes, canOutline);
+        const output = `${display}: ${bytes} bytes, ${totalLines} ${totalLines === 1 ? "line" : "lines"} (text; ${utf16Encoding}). ${advice}`;
+        return {
+          output,
+          isError: false,
+          rawOutput: {
+            path: filePath,
+            metadataOnly: true,
+            bytes,
+            isBinary: false,
+            lines: totalLines,
+            lineCountStatus: "exact",
+            encoding: utf16Encoding,
+            ...(canOutline ? { outlineSupported: true } : {}),
+            type: "text",
+            text: output,
+          },
+        };
+      }
+      // UTF-16 file larger than the line-count scan limit: scan a bounded prefix.
+      if (bytes % 2 !== 0) return binaryResult("binary file");
+      const scanLimit = MAX_LINE_COUNT_FILE_BYTES - (MAX_LINE_COUNT_FILE_BYTES % 2);
+      const handle = await fs.promises.open(filePath, "r");
+      let sample: Buffer;
+      try {
+        const buf = Buffer.allocUnsafe(scanLimit);
+        let filled = 0;
+        while (filled < scanLimit) {
+          throwIfAborted(signal);
+          const { bytesRead } = await handle.read(buf, filled, scanLimit - filled, filled);
+          if (bytesRead <= 0) break;
+          filled += bytesRead;
+        }
+        sample = buf.subarray(0, filled - (filled % 2));
+      } finally {
+        await handle.close();
+      }
+      const payload = sample.subarray(2);
+      const leBytes = utf16Encoding === "utf-16be" ? Buffer.from(payload).swap16() : payload;
+      const text = leBytes.toString("utf16le");
+      if (text.includes("\0") || hasDisallowedTextControlChar(text)) return binaryResult("binary file");
+      const minLines = text.length === 0 ? 0 : splitSearchLines(text).length;
+      const output = `${display}: ${bytes} bytes, line count bounded (at least ${minLines} ${minLines === 1 ? "line" : "lines"} in first ${sample.length} bytes; scan limit ${MAX_LINE_COUNT_FILE_BYTES} bytes; ${utf16Encoding}). Large file; read a slice with offset/limit (and cursor if needed).`;
+      return {
+        output,
+        isError: false,
+        rawOutput: {
+          path: filePath,
+          metadataOnly: true,
+          bytes,
+          isBinary: false,
+          lines: null,
+          lineCountStatus: "bounded",
+          minLines,
+          bytesScanned: sample.length,
+          scanLimitBytes: MAX_LINE_COUNT_FILE_BYTES,
+          encoding: utf16Encoding,
+          type: "text",
+          text: output,
+        },
+      };
+    }
+  }
+
+  let totalLines = 0;
+  let lineHasChars = false;
+  let pendingCR = false;
+  let bytesScanned = 0;
+  let position = 0;
+  let sawInvalidUtf8 = false;
+  let sawBinaryControlByte = false;
+  let utf8Carry: Buffer = Buffer.alloc(0);
+  const handle = await fs.promises.open(filePath, "r");
+  const buffer = Buffer.alloc(64 * 1024);
+  try {
+    while (bytesScanned < MAX_LINE_COUNT_FILE_BYTES && position < bytes) {
+      throwIfAborted(signal);
+      const toRead = Math.min(buffer.length, MAX_LINE_COUNT_FILE_BYTES - bytesScanned);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, position);
+      if (bytesRead <= 0) break;
+      const slice = buffer.subarray(0, bytesRead);
+      if (slice.indexOf(0) >= 0) {
+        return binaryResult("binary file");
+      }
+      if (!sawBinaryControlByte && hasDisallowedBinaryControlByte(slice)) {
+        sawBinaryControlByte = true;
+      }
+      if (!sawInvalidUtf8) {
+        const combined = utf8Carry.length > 0 ? Buffer.concat([utf8Carry, slice]) : slice;
+        const suffixLen = position + slice.length < bytes ? incompleteUtf8SuffixLength(combined) : 0;
+        const validCheckEnd = combined.length - suffixLen;
+        if (validCheckEnd > 0 && !isChunkValidUtf8(combined.subarray(0, validCheckEnd))) {
+          sawInvalidUtf8 = true;
+          utf8Carry = Buffer.alloc(0);
+        } else {
+          utf8Carry = suffixLen > 0 ? Buffer.from(combined.subarray(validCheckEnd)) : Buffer.alloc(0);
+        }
+      }
+      if (sawInvalidUtf8 && sawBinaryControlByte) {
+        return binaryResult("binary file");
+      }
+      bytesScanned += bytesRead;
+      position += bytesRead;
+      let index = 0;
+      let nextLF = slice.indexOf(10);
+      let nextCR = slice.indexOf(13);
+      while (index < slice.length) {
+        if (pendingCR) {
+          pendingCR = false;
+          if (slice[index] === 10) {
+            index++;
+            if (nextLF < index) nextLF = slice.indexOf(10, index);
+            continue;
+          }
+        }
+        const lineEnd = Math.min(nextLF < 0 ? slice.length : nextLF, nextCR < 0 ? slice.length : nextCR);
+        if (lineEnd === index) {
+          totalLines++;
+          lineHasChars = false;
+          const wasCR = slice[index] === 13;
+          index++;
+          if (wasCR) {
+            pendingCR = true;
+            nextCR = slice.indexOf(13, index);
+          } else {
+            nextLF = slice.indexOf(10, index);
+          }
+          continue;
+        }
+        lineHasChars = true;
+        index = lineEnd;
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+
+  const scanLimitReached = position < bytes;
+  if (!scanLimitReached && utf8Carry.length > 0) {
+    sawInvalidUtf8 = true;
+  }
+  if (sawInvalidUtf8 && sawBinaryControlByte) {
+    return binaryResult("binary file");
+  }
+  const encodingNote = sawInvalidUtf8 ? "; contains non-UTF-8 bytes" : "";
+  if (scanLimitReached) {
+    const minLines = totalLines + (lineHasChars ? 1 : 0);
+    const output = `${display}: ${bytes} bytes, line count bounded (at least ${minLines} ${minLines === 1 ? "line" : "lines"} in first ${bytesScanned} bytes; scan limit ${MAX_LINE_COUNT_FILE_BYTES} bytes${encodingNote}). Large file; read a slice with offset/limit (and cursor if needed).`;
+    return {
+      output,
+      isError: false,
+      rawOutput: {
+        path: filePath,
+        metadataOnly: true,
+        bytes,
+        isBinary: false,
+        lines: null,
+        lineCountStatus: "bounded",
+        minLines,
+        bytesScanned,
+        scanLimitBytes: MAX_LINE_COUNT_FILE_BYTES,
+        ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
+        type: "text",
+        text: output,
+      },
+    };
+  }
+
+  if (lineHasChars) totalLines++;
+  const canOutline = !sawInvalidUtf8 && bytes <= MAX_LINE_COUNT_FILE_BYTES && languageForFile(filePath) !== null;
+  const advice = formatMetadataReadAdvice(totalLines, bytes, canOutline);
+  const output = `${display}: ${bytes} bytes, ${totalLines} ${totalLines === 1 ? "line" : "lines"} (text${encodingNote}). ${advice}`;
+  return {
+    output,
+    isError: false,
+    rawOutput: {
+      path: filePath,
+      metadataOnly: true,
+      bytes,
+      isBinary: false,
+      lines: totalLines,
+      lineCountStatus: "exact",
+      ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
+      ...(canOutline ? { outlineSupported: true } : {}),
+      type: "text",
+      text: output,
+    },
+  };
+}
+
 async function toolReadFile(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const inputPath = requiredString(args, "path");
   const outline = booleanArg(args, "outline") === true;
+  const metadataOnly = booleanArg(args, "metadata_only") === true;
   const requestedOffset = integerArg(args, "offset", { optional: true, min: 1 });
   const requestedLimit = integerArg(args, "limit", { optional: true, min: 1, max: MAX_READ_LINES });
   const cursorArg = stringArg(args, "cursor", { optional: true });
+  if (metadataOnly && (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
+    throw new ToolInputError('Argument "metadata_only" cannot be combined with "offset", "limit", "cursor", or "outline".');
+  }
   if (outline && (requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined)) {
     throw new ToolInputError('Argument "outline" cannot be combined with "offset", "limit", or "cursor".');
   }
@@ -2431,6 +2765,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       await peekHandle.close();
     }
     headSlice = head.subarray(0, headBytes);
+    if (metadataOnly) {
+      return buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
+    }
     if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" && context.workspace.isT3Attachment(filePath)) {
       if (outline || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
         throw new ToolInputError("PDF attachments must be read as a whole.");
@@ -2504,6 +2841,9 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     }
   }
 
+  if (metadataOnly) {
+    return buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
+  }
   if (outline) {
     if (!stat.isFile()) {
       throw new Error(`${display} is not a regular file and cannot be outlined.`);
@@ -2800,12 +3140,13 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
       stat.size <= MAX_LINE_COUNT_FILE_BYTES &&
       languageForFile(filePath) !== null;
     const outlineHint = canOutline ? "; use outline: true to list declarations" : "";
-    const output = `${headerPath}: ${reason}${location}${encodingNote}${outlineHint}.${continuation}`;
+    const output = `${headerPath} (${stat.size} bytes): ${reason}${location}${encodingNote}${outlineHint}.${continuation}`;
     return {
       output,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: stat.size,
         lines: null,
         offset,
         ...extra,
@@ -2817,10 +3158,11 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
   }
   if (totalLines === 0 && selected.length === 0) {
     return {
-      output: `${display}: empty file (0 lines)`,
+      output: `${display}: empty file (0 lines, ${stat.size} bytes)`,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: stat.size,
         lines: 0,
         type: "text",
         file: { filePath, content: "", startLine: 1, numLines: 0, totalLines: 0 },
@@ -2828,12 +3170,13 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     };
   }
   if (offset > totalLines && selected.length === 0) {
-    const output = `${display} has ${totalLines} lines${encodingNote}; offset ${target} is past the end.`;
+    const output = `${display} has ${totalLines} lines (${stat.size} bytes${encodingNote}); offset ${target} is past the end.`;
     return {
       output,
       isError: false,
       rawOutput: {
         path: filePath,
+        bytes: stat.size,
         lines: totalLines,
         ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
         type: "text",
@@ -2857,10 +3200,10 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     (hasMore || (selected.length < totalLines && totalLines >= 300));
   const outlineHint = showOutlineHint ? "; use outline: true to list declarations" : "";
   const header = hasMore
-    ? `${headerPath} (lines ${offset}-${lastShown}+${resume}${encodingNote}; ${reason}${outlineHint}).${continuation}`
+    ? `${headerPath} (lines ${offset}-${lastShown}+, ${stat.size} bytes${resume}${encodingNote}; ${reason}${outlineHint}).${continuation}`
     : stoppedEarly
-      ? `${display} (lines ${offset}-${lastShown}+${resume}${encodingNote}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
-      : `${display} (lines ${offset}-${lastShown} of ${totalLines}${resume}${encodingNote}${outlineHint})`;
+      ? `${display} (lines ${offset}-${lastShown}+, ${stat.size} bytes${resume}${encodingNote}; file exceeds ${Math.round(MAX_LINE_COUNT_FILE_BYTES / (1024 * 1024))} MB, stopped early)`
+      : `${display} (lines ${offset}-${lastShown} of ${totalLines}, ${stat.size} bytes${resume}${encodingNote}${outlineHint})`;
   const anyClipped = selected.some((line) => line.clipped);
   const isTruncatedRead = hasMore || stoppedEarly || anyClipped || continuedLine;
   const excerptLines = selected.map((line) => (line.clipped ? `${line.text} …` : line.text));
@@ -2887,6 +3230,7 @@ async function toolReadFile(args: Record<string, unknown>, context: ToolContext)
     isError: false,
     rawOutput: {
       path: filePath,
+      bytes: stat.size,
       lines: hasMore || stoppedEarly ? null : totalLines,
       ...extra,
       ...(sawInvalidUtf8 ? { encoding: "unknown" } : {}),
@@ -2974,6 +3318,7 @@ interface ParsedSearchFilesArgs {
   multiline: boolean;
   include?: string;
   includeNoisy: boolean;
+  includeIgnored: boolean;
   cursor?: string;
   outputMode: SearchOutputMode;
 }
@@ -3020,6 +3365,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     include = trimmed;
   }
   const includeNoisy = booleanArg(args, "include_noisy") ?? false;
+  const includeIgnored = booleanArg(args, "include_ignored") ?? false;
   const rawCursor = stringArg(args, "cursor", { optional: true });
   let cursor: string | undefined;
   if (rawCursor !== undefined) {
@@ -3040,6 +3386,7 @@ function parseSearchFilesArgs(args: Record<string, unknown>): ParsedSearchFilesA
     multiline,
     ...(include === undefined ? {} : { include }),
     includeNoisy,
+    includeIgnored,
     ...(cursor === undefined ? {} : { cursor }),
     outputMode: rawOutputMode,
   };
@@ -4132,6 +4479,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     multiline,
     include,
     includeNoisy,
+    includeIgnored,
     cursor,
     outputMode,
   } = parseSearchFilesArgs(args);
@@ -4165,6 +4513,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
     literal,
     include: include ?? null,
     includeNoisy,
+    includeIgnored,
     outputMode,
     ...(multiline ? { multiline } : {}),
   });
@@ -4633,6 +4982,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
       for await (const _entry of walkGitIgnoredFiles(resolvedFile, {
         root: workspaceRoot,
         maxFiles: 1,
+        includeIgnored,
         signal: context.signal,
       })) {
         visibleUnderIgnore = true;
@@ -4675,6 +5025,7 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
         root: workspaceRoot,
         maxFiles: maxVisitedFiles,
         deadlineMs,
+        includeIgnored,
         ...(startAfter === undefined ? {} : { startAfter }),
         ...(startAfterLine === undefined ? {} : { startInclusive: true }),
         ...(walkFileFilter === undefined ? {} : { fileFilter: walkFileFilter }),
@@ -4753,15 +5104,17 @@ async function toolSearchFiles(args: Record<string, unknown>, context: ToolConte
   const walkFileLimitHit = !stoppedEarly && walkState.truncated && !timedOut;
   const walkTruncated = timedOut || walkFileLimitHit;
   let ignoredTargetPath: string | undefined =
+    !includeIgnored &&
     walkState.startIgnored === true &&
     walkState.ignoredRootPath !== undefined &&
     isPathAtOrAbove(walkState.ignoredRootPath, narrowedSearch.walkPath)
       ? walkState.ignoredRootPath
       : undefined;
-  if (ignoredTargetPath === undefined && shouldRunMainWalk && narrowedSearch.missing && stat.isDirectory()) {
+  if (!includeIgnored && ignoredTargetPath === undefined && shouldRunMainWalk && narrowedSearch.missing && stat.isDirectory()) {
     ignoredTargetPath = await findIgnoredAncestorPath(narrowedSearch.attemptedPath, workspaceRoot);
   }
   if (
+    !includeIgnored &&
     ignoredTargetPath === undefined &&
     shouldRunMainWalk &&
     searchedFiles === 0 &&
@@ -5343,6 +5696,7 @@ interface ParsedGlobArgs {
   limit: number;
   explicitLimit?: number;
   includeNoisy: boolean;
+  includeIgnored: boolean;
   cursor?: string;
 }
 
@@ -5411,6 +5765,7 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
   const explicitLimit = integerArg(args, "limit", { optional: true, min: 1, max: 1000 });
   const limit = explicitLimit ?? DEFAULT_GLOB_LIMIT;
   const includeNoisy = booleanArg(args, "include_noisy") ?? false;
+  const includeIgnored = booleanArg(args, "include_ignored") ?? false;
   const rawCursor = stringArg(args, "cursor", { optional: true });
   let cursor: string | undefined;
   if (rawCursor !== undefined) {
@@ -5433,6 +5788,7 @@ function parseGlobArgs(args: Record<string, unknown>): ParsedGlobArgs {
     limit,
     ...(explicitLimit === undefined ? {} : { explicitLimit }),
     includeNoisy,
+    includeIgnored,
     ...(cursor === undefined ? {} : { cursor }),
   };
 }
@@ -5458,6 +5814,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     sort,
     limit,
     includeNoisy,
+    includeIgnored,
     cursor,
   } = parseGlobArgs(args);
 
@@ -5483,6 +5840,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     modifiedSince: modifiedSince ?? null,
     sort,
     includeNoisy,
+    includeIgnored,
   });
   const decodedCursor =
     cursor !== undefined
@@ -5673,6 +6031,7 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
         root: workspaceRoot,
         maxFiles: remainingBudgetFiles,
         deadlineMs,
+        includeIgnored,
         ...(rootStartAfter === undefined ? {} : { startAfter: rootStartAfter }),
         entryTypes: entryType,
         fileFilter: globFileFilter,
@@ -5719,16 +6078,17 @@ async function toolGlob(args: Record<string, unknown>, context: ToolContext): Pr
     totalVisitedFiles += walkState.visitedFiles ?? 0;
     totalSkippedUnreadableDirs += walkState.unreadableDirs ?? 0;
     let ignoredForRoot: string | undefined =
+      !includeIgnored &&
       walkState.startIgnored === true &&
       walkState.ignoredRootPath !== undefined &&
       isPathAtOrAbove(walkState.ignoredRootPath, narrowedGlob.walkPath)
         ? walkState.ignoredRootPath
         : undefined;
-    if (ignoredForRoot === undefined && narrowedGlob.missing && stat.isDirectory()) {
+    if (!includeIgnored && ignoredForRoot === undefined && narrowedGlob.missing && stat.isDirectory()) {
       ignoredForRoot = await findIgnoredAncestorPath(narrowedGlob.attemptedPath, workspaceRoot);
     }
     const matchedInRoot = matchedItems.length - matchedBeforeRoot;
-    if (ignoredForRoot === undefined && stat.isDirectory() && matchedInRoot === 0) {
+    if (!includeIgnored && ignoredForRoot === undefined && stat.isDirectory() && matchedInRoot === 0) {
       if (entryType !== "files") {
         const prefix = extractGlobDirectoryPrefix(pattern);
         if (prefix !== undefined) {
@@ -8138,23 +8498,26 @@ function wrapPowerShellCommand(command: string): string {
   ].join("\n");
 }
 
-function terminateProcessTree(pid: number | undefined): void {
-  if (pid === undefined) return;
+function terminateProcessTree(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
   if (process.platform === "win32") {
-    spawnSync(windowsSystem32Path("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
+    const res = spawnSync(windowsSystem32Path("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
       env: buildChildEnv(process.env),
       stdio: "ignore",
       windowsHide: true,
     });
-    return;
+    return res.status === 0;
   }
   try {
     process.kill(-pid, "SIGKILL");
+    return true;
   } catch {
     try {
       process.kill(pid, "SIGKILL");
+      return true;
     } catch {
       // The process already exited.
+      return false;
     }
   }
 }
@@ -8251,6 +8614,13 @@ export async function runHookCommand(
 }
 
 export type ShellJobStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
+export type ForegroundCommandStatus = "completed" | "failed" | "timed_out" | "cancelled";
+
+export interface ForegroundCancelResult {
+  cancelled: boolean;
+  commandId: string;
+  status: ForegroundCommandStatus | "cancelling" | "not_found";
+}
 
 export interface ShellJobSnapshot {
   persistent?: boolean;
@@ -8301,7 +8671,42 @@ const MAX_BACKGROUND_JOB_TIMEOUT_MS = 86_400_000;
 
 export class ShellJobManager {
   private readonly jobs = new Map<string, ManagedShellJob>();
+  private readonly foregroundCommands = new Map<string, () => ForegroundCancelResult>();
+  private readonly finishedForegroundStatuses = new Map<string, ForegroundCommandStatus>();
   private nextId = 1;
+
+  registerForeground(id: string, cancel: () => ForegroundCancelResult): void {
+    this.finishedForegroundStatuses.delete(id);
+    this.foregroundCommands.set(id, cancel);
+  }
+
+  unregisterForeground(id: string): void {
+    this.foregroundCommands.delete(id);
+  }
+
+  finishForeground(id: string, status: ForegroundCommandStatus): void {
+    this.foregroundCommands.delete(id);
+    this.finishedForegroundStatuses.delete(id);
+    this.finishedForegroundStatuses.set(id, status);
+    if (this.finishedForegroundStatuses.size > 100) {
+      const oldest = this.finishedForegroundStatuses.keys().next().value;
+      if (oldest !== undefined) this.finishedForegroundStatuses.delete(oldest);
+    }
+  }
+
+  cancelForeground(id: string): ForegroundCancelResult {
+    const cancel = this.foregroundCommands.get(id);
+    if (cancel !== undefined) return cancel();
+    const finished = this.finishedForegroundStatuses.get(id);
+    if (finished !== undefined) {
+      return { cancelled: false, commandId: id, status: finished };
+    }
+    return { cancelled: false, commandId: id, status: "not_found" };
+  }
+
+  listForegroundIds(): string[] {
+    return [...this.foregroundCommands.keys()];
+  }
 
   private isDirectChildAlive(job: ManagedShellJob): boolean {
     return job.pid !== undefined && job.child.exitCode === null && job.child.signalCode === null;
@@ -8631,6 +9036,30 @@ async function runChildProcess(
 ): Promise<{ result: ToolResult; timedOut: boolean }> {
   const maxStreamChars = 200_000;
   const shutdownGraceMs = 2000;
+  const commandId = context.commandId ?? `cmd_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+  if (context.commandSignal?.aborted) {
+    context.jobs?.finishForeground(commandId, "cancelled");
+    const output = "Error: Command cancelled before execution started.\nstatus: cancelled";
+    return {
+      timedOut: false,
+      result: {
+        output,
+        isError: true,
+        rawOutput: {
+          commandId,
+          status: "cancelled",
+          cancelled: true,
+          exitCode: null,
+          timedOut: false,
+          stdout: "",
+          stderr: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stderrNonEmpty: false,
+        },
+      },
+    };
+  }
   const capture = context.shellOutputDirectory === undefined ? undefined : new ShellOutputCapture(context.shellOutputDirectory);
 
   return await new Promise((resolve) => {
@@ -8638,6 +9067,9 @@ async function runChildProcess(
     let completing = false;
     let timedOut = false;
     let aborted = false;
+    let commandCancelled = false;
+    let killSucceeded = false;
+    let finalStatus: ForegroundCommandStatus | undefined;
     let stdout = "";
     let stderr = "";
     let stdoutBytes = 0;
@@ -8662,13 +9094,24 @@ async function runChildProcess(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    const isCancelled = (): boolean => aborted || commandCancelled;
+
+    const computeStatus = (exitCode: number | null): ForegroundCommandStatus => {
+      if (timedOut) return "timed_out";
+      if (isCancelled()) return "cancelled";
+      if (spawnError !== undefined || exitCode !== 0) return "failed";
+      return "completed";
+    };
+
     const buildResult = (
       code: number | null,
       closeSignal: NodeJS.Signals | null,
       terminationUnconfirmed = false,
       saved?: Awaited<ReturnType<ShellOutputCapture["finish"]>>,
-    ): ToolResult => {
+    ): { result: ToolResult; status: ForegroundCommandStatus } => {
       const exitCode = code ?? (closeSignal ? 128 : null);
+      const cancelled = isCancelled();
+      const status = computeStatus(exitCode);
       const cleanStdout = stripAnsi(stdout);
       const cleanStderr = stripAnsi(stderr);
       const stdoutText = stdoutTruncated ? cleanStdout.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStdout, SHELL_PREVIEW_STREAM_CHARS);
@@ -8683,13 +9126,18 @@ async function runChildProcess(
             ? `Error: Command timed out after ${timeoutMs} ms; termination could not be confirmed because output streams remained open.`
             : `Error: Command timed out after ${timeoutMs} ms and was terminated.`,
         );
-      } else if (aborted) {
-        lines.push("Error: Command cancelled and was terminated.");
+      } else if (cancelled) {
+        lines.push(
+          terminationUnconfirmed
+            ? "Error: Command cancelled; termination could not be confirmed because output streams remained open."
+            : "Error: Command cancelled and was terminated.",
+        );
       } else if (spawnError !== undefined) {
         lines.push(`Error: Could not start ${processLabel}: ${spawnError.message}`);
       }
       const stdoutRawTruncated = stdoutTruncated || cleanStdout.length > 10_000;
       const stderrRawTruncated = stderrTruncated || cleanStderr.length > 10_000;
+      lines.push(`status: ${status}`);
       lines.push(`exit code: ${exitCode === null ? "unknown" : exitCode}`);
       lines.push(
         `streams: stdout ${stdoutBytes} bytes${stdoutDisplayTruncated ? " (truncated)" : ""}, stderr ${stderrBytes} bytes${stderrDisplayTruncated ? " (truncated)" : ""}`,
@@ -8704,40 +9152,49 @@ async function runChildProcess(
         ? `\nSaved output ID: ${saved.id}. Use shell_output with this output_id to search or read stdout or stderr.${savedTruncation}`
         : capture !== undefined && clipped && !aborted ? "\nThe clipped shell output could not be saved." : "";
       const output = `${truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS - note.length)}${note}`;
-      const isError = timedOut || aborted || spawnError !== undefined || exitCode !== 0;
+      const isError = status !== "completed";
       return {
-        output,
-        isError,
-        rawOutput: {
-          exitCode,
-          timedOut,
-          ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
-          stdout: stdoutTruncated ? cleanStdout.slice(-10_000) : truncateMiddle(cleanStdout, 10_000),
-          stderr: stderrTruncated ? cleanStderr.slice(-10_000) : truncateMiddle(cleanStderr, 10_000),
-          stdoutBytes,
-          stderrBytes,
-          stderrNonEmpty: stderrBytes > 0,
-          ...(saved === undefined ? {} : { output_id: saved.id }),
-          ...(truncatedStreams.length === 0 ? {} : { savedOutputTruncatedStreams: truncatedStreams }),
-          ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
-          ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
-          ...(spawnError === undefined ? {} : { error: spawnError.message }),
+        status,
+        result: {
+          output,
+          isError,
+          rawOutput: {
+            commandId,
+            status,
+            exitCode,
+            timedOut,
+            ...(cancelled ? { cancelled: true } : {}),
+            ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+            stdout: stdoutTruncated ? cleanStdout.slice(-10_000) : truncateMiddle(cleanStdout, 10_000),
+            stderr: stderrTruncated ? cleanStderr.slice(-10_000) : truncateMiddle(cleanStderr, 10_000),
+            stdoutBytes,
+            stderrBytes,
+            stderrNonEmpty: stderrBytes > 0,
+            ...(saved === undefined ? {} : { output_id: saved.id }),
+            ...(truncatedStreams.length === 0 ? {} : { savedOutputTruncatedStreams: truncatedStreams }),
+            ...(stdoutRawTruncated ? { stdoutTruncated: true } : {}),
+            ...(stderrRawTruncated ? { stderrTruncated: true } : {}),
+            ...(spawnError === undefined ? {} : { error: spawnError.message }),
+          },
         },
       };
     };
 
-    const finish = (result: ToolResult) => {
+    const finish = (result: ToolResult, status: ForegroundCommandStatus) => {
       if (settled) return;
       settled = true;
+      finalStatus = status;
       clearTimeout(timer);
       if (abortFallback !== undefined) clearTimeout(abortFallback);
       if (timeoutFallback !== undefined) clearTimeout(timeoutFallback);
       if (captureFallback !== undefined) clearTimeout(captureFallback);
       context.signal.removeEventListener("abort", onAbort);
+      context.jobs?.finishForeground(commandId, status);
       resolve({ result, timedOut });
     };
 
     const timer = setTimeout(() => {
+      if (settled || completing || isCancelled()) return;
       timedOut = true;
       terminateProcessTree(child.pid);
       timeoutFallback = setTimeout(() => {
@@ -8748,35 +9205,98 @@ async function runChildProcess(
     }, timeoutMs);
 
     const onAbort = () => {
+      if (completing || settled) return;
       aborted = true;
-      if (!completing) {
-        void capture?.discard();
+      clearTimeout(timer);
+      void capture?.discard();
+      if (child.exitCode === null && child.signalCode === null) {
+        terminateProcessTree(child.pid);
+      } else if (process.platform !== "win32") {
         terminateProcessTree(child.pid);
       }
-      abortFallback = setTimeout(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        finish({
-          output: "Error: Command cancelled.",
-          isError: true,
-          rawOutput: { cancelled: true },
-        });
-      }, shutdownGraceMs);
-      abortFallback.unref?.();
+      if (abortFallback === undefined) {
+        abortFallback = setTimeout(() => {
+          if (giveUpCapture !== undefined) giveUpCapture();
+          else void complete(child.exitCode, child.signalCode, true);
+        }, shutdownGraceMs);
+        abortFallback.unref?.();
+      }
     };
+
+    const drainBufferedPipes = (): void => {
+      for (const [pipe, stream, decoder] of [
+        [child.stdout, "stdout", stdoutDecoder] as const,
+        [child.stderr, "stderr", stderrDecoder] as const,
+      ]) {
+        if (pipe === null) continue;
+        for (let chunk: Buffer | string | null; (chunk = pipe.read()) !== null;) {
+          const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
+          if (stream === "stdout") stdoutBytes += bytes;
+          else stderrBytes += bytes;
+          appendOutput(stream, decodeChunk(decoder, chunk));
+        }
+      }
+    };
+
+    const cancelCommand = (): ForegroundCancelResult => {
+      if (settled) {
+        return { cancelled: false, commandId, status: finalStatus ?? "completed" };
+      }
+      if (completing) {
+        const exitStatus = timedOut
+          ? "timed_out"
+          : isCancelled()
+            ? "cancelled"
+            : spawnError === undefined && child.exitCode === 0
+              ? "completed"
+              : "failed";
+        return { cancelled: false, commandId, status: exitStatus };
+      }
+      if (isCancelled()) {
+        return { cancelled: false, commandId, status: "cancelling" };
+      }
+      if (timedOut) {
+        return { cancelled: false, commandId, status: "timed_out" };
+      }
+      // Preserve any output already buffered in the pipes before stopping reads.
+      drainBufferedPipes();
+      commandCancelled = true;
+      clearTimeout(timer);
+      if (child.exitCode === null && child.signalCode === null) {
+        killSucceeded = terminateProcessTree(child.pid);
+      } else if (process.platform !== "win32") {
+        // Parent exited while a descendant still holds pipes open; signal its process group.
+        killSucceeded = terminateProcessTree(child.pid);
+      } else {
+        // On Windows, do not signal an already-exited parent PID (PID reuse risk);
+        // the fallback timer below will close lingering pipes and settle as cancelled
+        // if close does not arrive naturally.
+        killSucceeded = false;
+      }
+      if (abortFallback === undefined) {
+        abortFallback = setTimeout(() => {
+          if (giveUpCapture !== undefined) giveUpCapture();
+          else void complete(child.exitCode, child.signalCode, true);
+        }, shutdownGraceMs);
+        abortFallback.unref?.();
+      }
+      return { cancelled: true, commandId, status: "cancelling" };
+    };
+
+    context.jobs?.registerForeground(commandId, cancelCommand);
 
     const appendClean = (stream: "stdout" | "stderr", clean: string): Promise<void> | undefined => {
       if (settled || clean.length === 0) return;
       const write = !aborted ? capture?.append(stream, clean) : undefined;
       if (stream === "stdout") {
-        if (!aborted && !timedOut) context.onOutput?.("stdout", clean);
+        if (!isCancelled() && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
         if (stdout.length > maxStreamChars) {
           stdout = stdout.slice(-maxStreamChars);
           stdoutTruncated = true;
         }
       } else {
-        if (!aborted && !timedOut) context.onOutput?.("stderr", clean);
+        if (!isCancelled() && !timedOut) context.onOutput?.("stderr", clean);
         stderr += clean;
         if (stderr.length > maxStreamChars) {
           stderr = stderr.slice(-maxStreamChars);
@@ -8798,28 +9318,46 @@ async function runChildProcess(
       if (settled || completing) return;
       completing = true;
       clearTimeout(timer);
+      // If cancellation raced with natural process exit and termination did not kill a live process,
+      // preserve the natural completion outcome.
+      if (
+        commandCancelled &&
+        !aborted &&
+        !killSucceeded &&
+        !terminationUnconfirmed &&
+        closeSignal === null &&
+        code !== null
+      ) {
+        commandCancelled = false;
+      }
       appendClean("stdout", stdoutAnsi.push(stdoutDecoder.end()) + stdoutAnsi.end());
       appendClean("stderr", stderrAnsi.push(stderrDecoder.end()) + stderrAnsi.end());
       if (terminationUnconfirmed) {
         child.stdout?.destroy();
         child.stderr?.destroy();
-        void capture?.discard();
       }
-      if (terminationUnconfirmed || capture === undefined) {
-        finish(buildResult(code, closeSignal, terminationUnconfirmed));
+      const preserveCaptureOnUnconfirmedCancel = terminationUnconfirmed && commandCancelled && !aborted && capture !== undefined;
+      if ((terminationUnconfirmed && !preserveCaptureOnUnconfirmedCancel) || capture === undefined) {
+        if (terminationUnconfirmed) void capture?.discard();
+        const built = buildResult(code, closeSignal, terminationUnconfirmed);
+        finish(built.result, built.status);
         return;
       }
       const captureDeadline = new AbortController();
       giveUpCapture = () => {
         captureDeadline.abort();
-        finish(buildResult(code, closeSignal));
+        const built = buildResult(code, closeSignal, terminationUnconfirmed);
+        finish(built.result, built.status);
       };
-      captureFallback = setTimeout(giveUpCapture, shutdownGraceMs);
+      captureFallback = setTimeout(giveUpCapture, preserveCaptureOnUnconfirmedCancel ? 500 : shutdownGraceMs);
       const clipped = stdoutTruncated || stderrTruncated ||
         stripAnsi(stdout).length > SHELL_PREVIEW_STREAM_CHARS ||
         stripAnsi(stderr).length > SHELL_PREVIEW_STREAM_CHARS;
       const saved = await capture.finish(clipped, AbortSignal.any([context.signal, captureDeadline.signal]));
-      if (!settled) finish(buildResult(code, closeSignal, false, saved));
+      if (!settled) {
+        const built = buildResult(code, closeSignal, terminationUnconfirmed, saved);
+        finish(built.result, built.status);
+      }
     };
     const readPipe = (
       pipe: NonNullable<typeof child.stdout>,
@@ -8831,7 +9369,7 @@ async function runChildProcess(
         if (writing || settled || completing) return;
         for (let chunk: Buffer | string | null; (chunk = pipe.read()) !== null;) {
           // A detached child can keep writing after cancellation or timeout.
-          if (aborted || timedOut) continue;
+          if (isCancelled() || timedOut) continue;
           const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
           if (stream === "stdout") stdoutBytes += bytes;
           else stderrBytes += bytes;

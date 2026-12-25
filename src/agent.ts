@@ -108,6 +108,7 @@ import {
   toolKindForName,
   toolResultForAcp,
   truncateMiddle,
+  type ForegroundCancelResult,
 } from "./tools.js";
 import { TurnFileRecorder } from "./turnFiles.js";
 import type {
@@ -1180,6 +1181,16 @@ export class HarnessCore {
     };
     this.repairSessionHistory(session);
     return session;
+  }
+
+  cancelForegroundCommand(session: AgentSession, commandId: string): ForegroundCancelResult {
+    const direct = session.shellJobs.cancelForeground(commandId);
+    if (direct.status !== "not_found") return direct;
+    for (const subagent of session.subagents?.values() ?? []) {
+      const nested = this.cancelForegroundCommand(subagent.session, commandId);
+      if (nested.status !== "not_found") return nested;
+    }
+    return direct;
   }
 
   async loadSessionAsync(
@@ -4864,18 +4875,21 @@ export class HarnessCore {
     request: PermissionRequest,
     host: AgentHost,
     signal: AbortSignal,
+    options?: { suppressCancelUpdate?: () => boolean },
   ): Promise<string | undefined> {
     let outcome: PermissionOutcome;
     try {
       outcome = await host.requestPermission(request, signal);
     } catch (error) {
       if (signal.aborted) {
-        await host.emit({
-          type: "tool_call_update",
-          toolCallId: request.toolCallId,
-          status: "failed",
-          content: textUpdate("Cancelled."),
-        });
+        if (!options?.suppressCancelUpdate?.()) {
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: request.toolCallId,
+            status: "failed",
+            content: textUpdate("Cancelled."),
+          });
+        }
         throw abortError();
       }
       const message = `Permission request failed: ${errorMessage(error)}`;
@@ -4888,12 +4902,14 @@ export class HarnessCore {
       return `Error: ${message}`;
     }
     if (outcome === "cancelled" || signal.aborted) {
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: request.toolCallId,
-        status: "failed",
-        content: textUpdate("Permission request cancelled."),
-      });
+      if (!options?.suppressCancelUpdate?.()) {
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: request.toolCallId,
+          status: "failed",
+          content: textUpdate("Permission request cancelled."),
+        });
+      }
       throw new CancelledWithOutputError("Error: Cancelled by the user before this tool ran.");
     }
     if (outcome !== "allow") {
@@ -6707,6 +6723,47 @@ export class HarnessCore {
       return finalOutput;
     }
 
+    const isForegroundCommand =
+      (descriptor.name === "shell" && args.background !== true) ||
+      descriptor.name === "run_snippet";
+    let preSpawnCancelled = false;
+    const preSpawnAbort = isForegroundCommand ? new AbortController() : undefined;
+    if (isForegroundCommand) {
+      session.shellJobs.registerForeground(call.id, () => {
+        if (preSpawnCancelled) {
+          return { cancelled: false, commandId: call.id, status: "cancelling" };
+        }
+        preSpawnCancelled = true;
+        preSpawnAbort!.abort();
+        return { cancelled: true, commandId: call.id, status: "cancelling" };
+      });
+    }
+    const finishPreSpawnCancel = async (): Promise<string> => {
+      session.shellJobs.finishForeground(call.id, "cancelled");
+      const output = "Error: Command cancelled before execution started.\nstatus: cancelled";
+      await host.emit({
+        type: "tool_call_update",
+        toolCallId: call.id,
+        status: "failed",
+        content: textUpdate(output),
+        rawOutput: {
+          commandId: call.id,
+          status: "cancelled",
+          cancelled: true,
+          exitCode: null,
+          timedOut: false,
+          stdout: "",
+          stderr: "",
+          stdoutBytes: 0,
+          stderrBytes: 0,
+          stderrNonEmpty: false,
+        },
+      });
+      return output;
+    };
+
+    const permissionSignal =
+      preSpawnAbort === undefined ? signal : AbortSignal.any([signal, preSpawnAbort.signal]);
     const permissionRequest: PermissionRequest = {
       toolCallId: call.id,
       name: descriptor.name,
@@ -6717,28 +6774,53 @@ export class HarnessCore {
       ...(locations === undefined ? {} : { locations }),
       ...(descriptor.explicitApproval ? { explicitApproval: true } : {}),
     };
+    const requestPermissionWithPreSpawn = async (): Promise<string | undefined> => {
+      try {
+        const denied = await this.requestToolPermission(
+          permissionRequest,
+          host,
+          permissionSignal,
+          { suppressCancelUpdate: () => preSpawnCancelled && !signal.aborted },
+        );
+        if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
+        if (denied !== undefined && isForegroundCommand) {
+          session.shellJobs.unregisterForeground(call.id);
+        }
+        return denied;
+      } catch (error) {
+        if (
+          preSpawnCancelled &&
+          !signal.aborted &&
+          (isAbortError(error) || error instanceof CancelledWithOutputError)
+        ) {
+          return await finishPreSpawnCancel();
+        }
+        if (isForegroundCommand) {
+          session.shellJobs.unregisterForeground(call.id);
+        }
+        throw error;
+      }
+    };
     const needsPermission = (): boolean =>
       descriptor.requiresPermission && (descriptor.explicitApproval === true || session.fullAccess !== true);
     let explicitlyApproved = false;
     if (needsPermission()) {
-      const denied = await this.requestToolPermission(
-        permissionRequest,
-        host,
-        signal,
-      );
+      const denied = await requestPermissionWithPreSpawn();
       if (denied !== undefined) return denied;
       explicitlyApproved = true;
     }
 
+    if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,
       status: "in_progress",
     });
     if (!explicitlyApproved && needsPermission()) {
-      const denied = await this.requestToolPermission(permissionRequest, host, signal);
+      const denied = await requestPermissionWithPreSpawn();
       if (denied !== undefined) return denied;
     }
+    if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
 
     let pendingOutput: Promise<void> = Promise.resolve();
     let checkpointWarning: string | undefined;
@@ -6746,14 +6828,20 @@ export class HarnessCore {
     // so far. They are grouped because PowerShell writes one line at a time.
     let recentOutput = "";
     let unsentOutput = "";
+    let unsentStdout = "";
+    let unsentStderr = "";
     let outputTimer: NodeJS.Timeout | undefined;
     const sendOutput = (): void => {
       clearTimeout(outputTimer);
       outputTimer = undefined;
-      if (unsentOutput.length === 0) return;
+      if (unsentOutput.length === 0 && unsentStdout.length === 0 && unsentStderr.length === 0) return;
       const content = textUpdate(recentOutput);
       const delta = unsentOutput;
+      const stdoutDelta = unsentStdout;
+      const stderrDelta = unsentStderr;
       unsentOutput = "";
+      unsentStdout = "";
+      unsentStderr = "";
       pendingOutput = pendingOutput
         .then(() =>
           host.emit({
@@ -6761,7 +6849,12 @@ export class HarnessCore {
             toolCallId: call.id,
             status: "in_progress",
             content,
-            rawOutput: { delta },
+            rawOutput: {
+              commandId: call.id,
+              delta,
+              ...(stdoutDelta.length > 0 ? { stdoutDelta } : {}),
+              ...(stderrDelta.length > 0 ? { stderrDelta } : {}),
+            },
           }),
         )
         .catch(() => {
@@ -6812,12 +6905,30 @@ export class HarnessCore {
         signal,
         commitFileEdit,
         jobs: session.shellJobs,
+        commandId: call.id,
+        ...(preSpawnAbort === undefined ? {} : { commandSignal: preSpawnAbort.signal }),
         shellOutputDirectory: usesSavedShellOutput ? this.store.shellOutputDirectory(session.id) : undefined,
         loadedSkills: session.loadedSkills ?? [],
-        onOutput: (_stream, text) => {
-          recentOutput = sliceTailChars(recentOutput + text, LIVE_OUTPUT_CHARS);
-          unsentOutput = sliceTailChars(unsentOutput + text, LIVE_OUTPUT_DELTA_CHARS);
-          outputTimer ??= setTimeout(sendOutput, LIVE_OUTPUT_INTERVAL_MS);
+        onOutput: (stream, text) => {
+          let offset = 0;
+          while (offset < text.length) {
+            const remaining = LIVE_OUTPUT_DELTA_CHARS - unsentOutput.length;
+            if (remaining <= 0) {
+              sendOutput();
+              continue;
+            }
+            const piece = text.slice(offset, offset + remaining);
+            offset += piece.length;
+            recentOutput = sliceTailChars(recentOutput + piece, LIVE_OUTPUT_CHARS);
+            unsentOutput += piece;
+            if (stream === "stdout") unsentStdout += piece;
+            else unsentStderr += piece;
+            if (unsentOutput.length >= LIVE_OUTPUT_DELTA_CHARS) {
+              sendOutput();
+            } else {
+              outputTimer ??= setTimeout(sendOutput, LIVE_OUTPUT_INTERVAL_MS);
+            }
+          }
         },
       });
       sendOutput();
@@ -6915,6 +7026,9 @@ export class HarnessCore {
     } catch (error) {
       sendOutput();
       await pendingOutput;
+      if (isForegroundCommand && session.shellJobs.listForegroundIds().includes(call.id)) {
+        session.shellJobs.finishForeground(call.id, signal.aborted ? "cancelled" : "failed");
+      }
       if (signal.aborted) {
         const detailedAbort =
           error instanceof PartialRollbackError ||

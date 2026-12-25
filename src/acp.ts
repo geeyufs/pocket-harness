@@ -1790,6 +1790,9 @@ export function createAcpApp(
           additionalDirectories: {},
           systemPrompt: { mode: { override: {} } },
         },
+        _meta: {
+          "pocket-harness:cancelCommand": true,
+        },
       } as unknown as acp.AgentCapabilities;
       debugLog(config, `Performance: ACP initialize handler duration_ms=${Math.round(performance.now() - started)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`);
       return {
@@ -2547,6 +2550,33 @@ export function createAcpApp(
       const session = sessions.get(sessionId);
       if (session !== undefined) core.cancelPrecompute(session);
       await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
+    })
+    .onRequest("_session/cancel_command", (params: unknown) => params, async (context) => {
+      const raw = context.params;
+      if (!isRecord(raw) || typeof raw.sessionId !== "string") {
+        throw acp.RequestError.invalidParams(
+          raw,
+          "_session/cancel_command requires sessionId and commandId (or toolCallId).",
+        );
+      }
+      const commandId =
+        typeof raw.commandId === "string" && raw.commandId.trim().length > 0
+          ? raw.commandId.trim()
+          : typeof raw.toolCallId === "string" && raw.toolCallId.trim().length > 0
+            ? raw.toolCallId.trim()
+            : undefined;
+      if (commandId === undefined) {
+        throw acp.RequestError.invalidParams(
+          raw,
+          "_session/cancel_command requires a non-empty commandId or toolCallId.",
+        );
+      }
+      const session = sessions.get(raw.sessionId) ?? activePrompts.get(raw.sessionId)?.session;
+      if (session === undefined) {
+        throw acp.RequestError.sessionNotFound(raw.sessionId);
+      }
+      debugLog(config, `_session/cancel_command session=${raw.sessionId} command=${commandId}`);
+      return core.cancelForegroundCommand(session, commandId);
     })
     .onRequest("session/rewind", (params: unknown) => params, async (context) => {
       if (!clientSupportsStandardRewind) throw new acp.RequestError(-32601, "Method not found.");

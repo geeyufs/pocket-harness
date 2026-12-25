@@ -119,6 +119,8 @@ export interface ToolContext {
   signal: AbortSignal;
   supportsImages?: boolean;
   jobs?: ShellJobManager;
+  commandId?: string;
+  commandSignal?: AbortSignal;
   shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;

@@ -18,6 +18,7 @@ export interface GitIgnoreWalkOptions {
   startAfter?: string;
   startInclusive?: boolean;
   entryTypes?: "files" | "dirs" | "all";
+  includeIgnored?: boolean;
   fileFilter?: (entry: WorkspaceFileEntry) => boolean;
   signal?: AbortSignal;
   state?: GitIgnoreWalkState;
@@ -503,6 +504,8 @@ export async function* walkGitIgnoredFiles(
   const start = path.resolve(startPath);
   const relativeStart = path.relative(root, start);
   if (relativeStart === ".." || relativeStart.startsWith(`..${path.sep}`) || path.isAbsolute(relativeStart)) return;
+  const startPathSegments = relativeStart.length === 0 ? [] : relativeStart.split(path.sep).filter(Boolean);
+  if (startPathSegments.includes(".git")) return;
   const stats = await fs.promises.stat(start);
   const startIsDirectory = stats.isDirectory();
   const startDirectory = startIsDirectory ? start : path.dirname(start);
@@ -523,37 +526,41 @@ export async function* walkGitIgnoredFiles(
     }
   };
 
-  const [gitExclude, rootIgnore] = await Promise.all([
-    readIgnoreFile(path.join(root, ".git", "info", "exclude"), ""),
-    readRulesForDirectory(root, ""),
-  ]);
-  if (gitExclude.unreadable || rootIgnore.unreadable) {
-    recordUnreadable();
-    return;
-  }
-
-  let rules: IgnoreRule[] = [...gitExclude.rules, ...rootIgnore.rules];
-  let currentDirectory = root;
-  for (const segment of segments) {
-    const nextDirectory = path.join(currentDirectory, segment);
-    const relativeDirectory =
-      currentDirectory === root
-        ? segment
-        : toPosix(path.relative(root, nextDirectory));
-    if (isIgnored(rules, relativeDirectory, true)) {
-      if (options.state !== undefined) {
-        options.state.startIgnored = true;
-        options.state.ignoredRootPath = nextDirectory;
-      }
-      return;
-    }
-    currentDirectory = nextDirectory;
-    const segmentIgnore = await readRulesForDirectory(currentDirectory, relativeDirectory);
-    if (segmentIgnore.unreadable) {
+  const includeIgnored = options.includeIgnored === true;
+  let rules: IgnoreRule[] = [];
+  if (!includeIgnored) {
+    const [gitExclude, rootIgnore] = await Promise.all([
+      readIgnoreFile(path.join(root, ".git", "info", "exclude"), ""),
+      readRulesForDirectory(root, ""),
+    ]);
+    if (gitExclude.unreadable || rootIgnore.unreadable) {
       recordUnreadable();
       return;
     }
-    rules = [...rules, ...segmentIgnore.rules];
+
+    rules = [...gitExclude.rules, ...rootIgnore.rules];
+    let currentDirectory = root;
+    for (const segment of segments) {
+      const nextDirectory = path.join(currentDirectory, segment);
+      const relativeDirectory =
+        currentDirectory === root
+          ? segment
+          : toPosix(path.relative(root, nextDirectory));
+      if (isIgnored(rules, relativeDirectory, true)) {
+        if (options.state !== undefined) {
+          options.state.startIgnored = true;
+          options.state.ignoredRootPath = nextDirectory;
+        }
+        return;
+      }
+      currentDirectory = nextDirectory;
+      const segmentIgnore = await readRulesForDirectory(currentDirectory, relativeDirectory);
+      if (segmentIgnore.unreadable) {
+        recordUnreadable();
+        return;
+      }
+      rules = [...rules, ...segmentIgnore.rules];
+    }
   }
 
   const maxFiles = options.maxFiles ?? Number.POSITIVE_INFINITY;
@@ -605,7 +612,7 @@ export async function* walkGitIgnoredFiles(
     }
     if (signal?.aborted || stopped) return { kind: "aborted" };
     let addedRules: IgnoreRule[] = [];
-    const hasDirIgnore = loadDirIgnore && entries.some((entry) =>
+    const hasDirIgnore = !includeIgnored && loadDirIgnore && entries.some((entry) =>
       isCaseInsensitiveFs ? entry.name.toLowerCase() === ".gitignore" : entry.name === ".gitignore",
     );
     if (hasDirIgnore) {
@@ -673,7 +680,7 @@ export async function* walkGitIgnoredFiles(
         }
       }
       const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
-      if (isIgnored(dirRules, relativePath, true)) continue;
+      if (!includeIgnored && isIgnored(dirRules, relativePath, true)) continue;
       childDirPosByEntryIndex.set(i, pendingChildDirs.length);
       pendingChildDirs.push({
         entryIndex: i,
@@ -765,6 +772,7 @@ export async function* walkGitIgnoredFiles(
           child.childOnResumePath,
         );
       } else if (entry.isFile()) {
+        if (entry.name === ".git") continue;
         scanned += 1;
         if ((scanned & 63) === 0 && checkDeadline()) return;
         const relativePath = relativeDirectory.length === 0 ? entry.name : `${relativeDirectory}/${entry.name}`;
@@ -772,7 +780,7 @@ export async function* walkGitIgnoredFiles(
           if (options.state !== undefined) options.state.lastRelativePath = relativePath;
           continue;
         }
-        if (isIgnored(dirRules, relativePath, false)) continue;
+        if (!includeIgnored && isIgnored(dirRules, relativePath, false)) continue;
         const absolutePath = path.join(directory, entry.name);
         const fileEntry: WorkspaceFileEntry = { absolutePath, relativePath, kind: "file" };
         if (fileFilter !== undefined && !fileFilter(fileEntry)) {
@@ -827,7 +835,7 @@ export async function* walkGitIgnoredFiles(
     if (cmp === 0) cmp = fileSegments.length - startAfterSegments.length;
     if (startInclusive ? cmp < 0 : cmp <= 0) return;
   }
-  if (isIgnored(rules, relativeFile, false)) {
+  if (!includeIgnored && isIgnored(rules, relativeFile, false)) {
     if (options.state !== undefined) {
       options.state.startIgnored = true;
       options.state.ignoredRootPath = start;

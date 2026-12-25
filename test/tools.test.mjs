@@ -325,18 +325,18 @@ test("read, write, edit, list, and search tools handle normal and error paths", 
     const displayName = path.join("nested", "hello.txt");
     const readResult = await executeTool("read_file", { path: displayName, offset: 2, limit: 2 }, context);
     assert.equal(readResult.isError, false);
-    assert.equal(readResult.output.split("\n")[0], `${displayName} (lines 2-3 of 3)`);
+    assert.equal(readResult.output.split("\n")[0], `${displayName} (lines 2-3 of 3, 6 bytes)`);
     assert.match(readResult.output, /\n2 \| b\n3 \| c$/);
     assert.doesNotMatch(readResult.output, /\n1 \| a/);
 
     const pastEnd = await executeTool("read_file", { path: displayName, offset: 99 }, context);
     assert.equal(pastEnd.isError, false);
-    assert.match(pastEnd.output, /has 3 lines; offset 99 is past the end/);
+    assert.match(pastEnd.output, /has 3 lines \(6 bytes\); offset 99 is past the end/);
 
     fs.writeFileSync(path.join(root, "empty.txt"), "");
     const empty = await executeTool("read_file", { path: "empty.txt" }, context);
     assert.equal(empty.isError, false);
-    assert.match(empty.output, /empty file \(0 lines\)/);
+    assert.match(empty.output, /empty file \(0 lines, 0 bytes\)/);
 
     fs.writeFileSync(path.join(root, "binary.bin"), Buffer.from([0, 1, 2, 3]));
     const binary = await executeTool("read_file", { path: "binary.bin" }, context);

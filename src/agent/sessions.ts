@@ -161,6 +161,10 @@ export class SessionManager {
       configGeneration: options?.configGeneration ?? this.rt.configReloadGeneration,
       fullAccess,
       planMode: stored.planMode === true,
+      approvedWebSites:
+        stored.approvedWebSites !== undefined && stored.approvedWebSites.length > 0
+          ? new Set(stored.approvedWebSites)
+          : undefined,
       ...(efficientModeOverride === undefined ? { efficientMode: undefined } : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(effectiveConfig.contextWindow === undefined
@@ -287,6 +291,9 @@ export class SessionManager {
       supportedEfforts: source.supportedEfforts,
       fullAccess,
       planMode: source.planMode === true,
+      ...(source.approvedWebSites !== undefined && source.approvedWebSites.size > 0
+        ? { approvedWebSites: new Set(source.approvedWebSites) }
+        : {}),
       ...(efficientModeOverride === undefined ? {} : { efficientMode: efficientModeOverride }),
       efficientModeInjected: effectiveEfficientMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),

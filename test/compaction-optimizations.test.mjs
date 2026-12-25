@@ -658,7 +658,7 @@ test("continue recovers from context overflow using the token ratio learned from
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
     const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
-      contextWindow: 50_000, autoCompact: false, keepRecentTokens: 45_000, requestRetries: 0,
+      contextWindow: 55_000, autoCompact: false, keepRecentTokens: 50_000, requestRetries: 0,
     });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(workspace);
@@ -680,7 +680,9 @@ test("continue recovers from context overflow using the token ratio learned from
     assert.equal(await core.prompt(session, { text: "Continue" }, host, signal), "end_turn");
     assert.equal(continueCalls.length, 2);
     assert.ok(continueCalls[0].messages.some((message) => message.content === toolOutputs[1]));
-    assert.ok(continueCalls[1].messages.some((message) => message.role === "tool" && message.content.startsWith("[Earlier tool output omitted")));
+    const prunedMessage = continueCalls[1].messages.find((message) => message.role === "tool" && message.content.startsWith("[Earlier tool output omitted"));
+    assert.ok(prunedMessage);
+    assert.match(prunedMessage.content, /Re-read the file or re-run the command before relying on exact details from it\./);
     assert.ok(continueCalls[1].messages.some((message) => message.content === toolOutputs[2]));
     assert.ok(session.archivedMessages.some((message) => message.content === toolOutputs[1]));
   } finally {

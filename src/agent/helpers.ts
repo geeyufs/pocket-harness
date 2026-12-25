@@ -4,7 +4,7 @@ import { isAbortError } from "../abort.js";
 import { hookMatchesTool } from "../extensibility.js";
 import { addTokenUsage, hasVisibleWireContent, toTokenUsage, type LlmResult, type LlmToolCall } from "../llm.js";
 import type { StoredSession, TranscriptEntry } from "../sessionStore.js";
-import { MAX_ACP_TEXT_CHARS, TOOL_DEFINITIONS, describeToolCall, parseToolArguments, truncateMiddle } from "../tools.js";
+import { MAX_ACP_TEXT_CHARS, TOOL_DEFINITIONS, describeToolCall, parseToolArguments, parseWebFetchArgs, truncateMiddle, webFetchSiteKey } from "../tools.js";
 import type { AgentEvent, AgentHost, McpToolBinding, StopReason, ToolContent, WireContent, WireContentPart, WireMessage } from "../types.js";
 import { type AgentSession, PARALLEL_EDIT_BUILTIN_TOOLS, PARALLEL_READ_BUILTIN_TOOLS, SUBAGENT_TOOL_NAMES, type ToolBatchKind, errorMessage } from "./types.js";
 export { errorMessage };
@@ -166,6 +166,17 @@ export function toolBatchInfo(
       return { kind: "sequential" };
     }
   }
+  if (call.name === "web_fetch") {
+    if (session.fullAccess === true) return { kind: "read" };
+    try {
+      const input = parseWebFetchArgs(parseToolArguments(call.arguments));
+      return {
+        kind: session.approvedWebSites?.has(webFetchSiteKey(input.url)) ? "read" : "sequential",
+      };
+    } catch {
+      return { kind: "sequential" };
+    }
+  }
   const isBuiltinTool = TOOL_DEFINITIONS.some((tool) => tool.function.name === call.name);
   const binding = isBuiltinTool
     ? undefined
@@ -276,6 +287,9 @@ export function toStoredSession(session: AgentSession): StoredSession {
     ...(session.planMode ? { planMode: true } : {}),
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
+    ...(session.approvedWebSites !== undefined && session.approvedWebSites.size > 0
+      ? { approvedWebSites: [...session.approvedWebSites] }
+      : {}),
     ...(session.historySummary === undefined
       ? {}
       : { historySummary: session.historySummary }),

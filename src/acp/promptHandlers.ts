@@ -29,6 +29,9 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
       await ensureNotSubagentAsync(sessionId);
       ensureNoSessionTransition(sessionId);
       const session = await getSession(sessionId);
+      if (configId === "access_mode" && value === "default") {
+        core.setSessionFullAccess(session, false);
+      }
       const models = await modelsForSession(session, { maxWaitMs: STARTUP_CATALOG_GRACE_MS });
       const existingPending = pendingConfigChanges.get(sessionId);
       const currentModel = existingPending?.model ?? session.model;
@@ -92,6 +95,25 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
         );
       }
       if (isPromptActive(sessionId)) {
+        if (nextFullAccess === false) {
+          core.setSessionFullAccess(session, false);
+          const pending: PendingConfigChanges = {
+            ...(existingPending ?? { models }),
+            models,
+            fullAccess: false,
+          };
+          pendingConfigChanges.set(sessionId, pending);
+          try {
+            await core.persistSessionAsync(session, undefined, { requireExisting: true });
+          } catch (error) {
+            if (error instanceof SessionNotFoundError) {
+              throw acp.RequestError.sessionNotFound(sessionId);
+            }
+            throw toInternalError(error);
+          }
+          debugLog(config, `session/set_config_option ${sessionId} ${configId}=${String(value)} (revoked immediately)`);
+          return { configOptions: configOptionsForSession(models, session, pending) };
+        }
         const pending: PendingConfigChanges = {
           ...(existingPending ?? { models }),
           models,

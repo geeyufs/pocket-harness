@@ -11,7 +11,7 @@ import { parseUnifiedPatch } from "./edit/patch.js";
 import { parseScriptLanguageArg } from "./shell/process.js";
 import { parseShellOutputArgs } from "./shell/jobs.js";
 import { parseInspectGitArgs } from "./git/exec.js";
-import { parseWebFetchArgs, parseWebSearchArgs } from "./web/html.js";
+import { parseWebFetchArgs, parseWebSearchArgs, webFetchSiteKey } from "./web/html.js";
 
 export function describeToolCall(
   name: string,
@@ -245,16 +245,17 @@ export function describeToolCall(
     }
     case "web_fetch": {
       const input = parseWebFetchArgs(args);
+      const site = webFetchSiteKey(input.url);
       return {
         name,
-        title: `Fetch ${quotedPreview(input.url, 80)}`,
+        title: `Fetch ${input.url} (approves ${site} for this conversation)`,
         kind: "fetch",
         rawInput: {
           url: input.url,
           ...(input.format === undefined ? {} : { format: input.format }),
           ...(input.timeoutMs === undefined ? {} : { timeout_ms: input.timeoutMs }),
         },
-        requiresPermission: false,
+        requiresPermission: true,
       };
     }
     case "web_search": {

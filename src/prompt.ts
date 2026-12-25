@@ -296,11 +296,11 @@ export function buildSystemPrompt(
     ...(fullAccess
       ? [
           `- File tools have full access outside the workspace roots (default roots: ${roots}). Paths are absolute or relative to ${workspace.cwd}.`,
-          "- Full access mode is active: harness permission prompts are disabled for mutating file calls, shell calls, script runs, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting.",
+          "- Full access mode is active: harness permission prompts are disabled for mutating file calls, shell calls, script runs, web fetches, MCP tools, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting.",
         ]
       : [
           `- File tools can only access these workspace roots: ${roots}. Paths are absolute or relative to ${workspace.cwd}.`,
-          "- Mutating file calls, shell calls, script runs, and plugin tools that require approval request permission. If permission is denied, do not retry the same action.",
+          "- Mutating file calls, shell calls, script runs, web fetches, non-read-only MCP tools, and plugin tools that require approval request permission. If permission is denied, do not retry the same action.",
         ]),
     `- ${accessModeUpdateRule}`,
     `- ${untrustedContentRule}`,

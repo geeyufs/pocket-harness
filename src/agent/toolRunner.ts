@@ -1,7 +1,7 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import { sentRequestModel, type LlmToolCall } from "../llm.js";
-import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, executeTool, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle } from "../tools.js";
+import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, executeTool, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
@@ -280,6 +280,13 @@ export class ToolRunnerManager {
       return output;
     };
 
+    const webFetchSite =
+      descriptor.name === "web_fetch" &&
+      descriptor.rawInput !== null &&
+      typeof descriptor.rawInput === "object" &&
+      typeof (descriptor.rawInput as { url?: unknown }).url === "string"
+        ? webFetchSiteKey((descriptor.rawInput as { url: string }).url)
+        : undefined;
     const permissionSignal =
       preSpawnAbort === undefined ? signal : AbortSignal.any([signal, preSpawnAbort.signal]);
     const permissionRequest: PermissionRequest = {
@@ -291,9 +298,31 @@ export class ToolRunnerManager {
       ...(editPreview === undefined ? {} : { content: editPreview }),
       ...(locations === undefined ? {} : { locations }),
       ...(descriptor.explicitApproval ? { explicitApproval: true } : {}),
+      ...(webFetchSite === undefined ? {} : { webSiteScope: webFetchSite }),
+    };
+    const ensureEditPreview = async (): Promise<void> => {
+      if (edit !== undefined || !PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name)) return;
+      const prepared = await prepareEdit(descriptor.name, args, {
+        workspace: session.workspace,
+        config: this.rt.context.configForSession(session),
+        signal,
+      });
+      edit = prepared;
+      const preview = prepared.preview ?? prepared.result.acpContent;
+      if (preview !== undefined) {
+        permissionRequest.content = preview;
+        const missing = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Overwrite without diff:"));
+        const partial = preview.some((block) => block.type === "content" && block.content.type === "text" &&
+          block.content.text.startsWith("Partial preview:"));
+        if (missing || partial) {
+          permissionRequest.title = (missing ? "Overwrite existing file without original preview: " : "Partial preview, changes omitted: ") + descriptor.title;
+        }
+      }
     };
     const requestPermissionWithPreSpawn = async (): Promise<string | undefined> => {
       try {
+        await ensureEditPreview();
         const denied = await this.rt.toolPermissions.requestToolPermission(
           permissionRequest,
           host,
@@ -320,12 +349,30 @@ export class ToolRunnerManager {
       }
     };
     const needsPermission = (): boolean =>
-      descriptor.requiresPermission && (descriptor.explicitApproval === true || session.fullAccess !== true);
+      descriptor.requiresPermission &&
+      (descriptor.explicitApproval === true ||
+        (session.fullAccess !== true &&
+          !(webFetchSite !== undefined && session.approvedWebSites?.has(webFetchSite))));
+    const rememberApprovedWebSite = async (): Promise<void> => {
+      if (webFetchSite === undefined) return;
+      const owner = session.approvedWebSitesOwner ?? session;
+      owner.approvedWebSites ??= new Set();
+      session.approvedWebSites = owner.approvedWebSites;
+      if (owner.approvedWebSites.has(webFetchSite)) return;
+      owner.approvedWebSites.add(webFetchSite);
+      if (session.deleted !== true) {
+        await this.rt.core.persistSessionAsync(session, host);
+      }
+      if (owner !== session && owner.deleted !== true) {
+        await this.rt.core.persistSessionAsync(owner);
+      }
+    };
     let explicitlyApproved = false;
     if (needsPermission()) {
       const denied = await requestPermissionWithPreSpawn();
       if (denied !== undefined) return denied;
       explicitlyApproved = true;
+      await rememberApprovedWebSite();
     }
 
     if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
@@ -337,6 +384,8 @@ export class ToolRunnerManager {
     if (!explicitlyApproved && needsPermission()) {
       const denied = await requestPermissionWithPreSpawn();
       if (denied !== undefined) return denied;
+      explicitlyApproved = true;
+      await rememberApprovedWebSite();
     }
     if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
 
@@ -422,6 +471,12 @@ export class ToolRunnerManager {
         supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),
         signal,
         commitFileEdit,
+        ...(descriptor.name === "web_fetch"
+          ? {
+              isWebSiteApproved: (siteKey: string) =>
+                session.fullAccess === true || (session.approvedWebSites?.has(siteKey) ?? false),
+            }
+          : {}),
         jobs: session.shellJobs,
         commandId: call.id,
         ...(preSpawnAbort === undefined ? {} : { commandSignal: preSpawnAbort.signal }),

@@ -229,6 +229,8 @@ export interface AgentSession {
   reasoningIncludeDisabled?: boolean;
   responsesChainingDisabled?: boolean;
   fullAccessToggledMidSession?: boolean;
+  approvedWebSites?: Set<string>;
+  approvedWebSitesOwner?: AgentSession;
   lastCacheUsage?: CacheUsage;
   tokenUsage?: TokenUsage;
   activePrompts?: number;
@@ -284,7 +286,6 @@ export const PARALLEL_READ_BUILTIN_TOOLS = new Set([
   "glob",
   "search_files",
   "inspect_git",
-  "web_fetch",
   "web_search",
   "job_list",
   "job_output",

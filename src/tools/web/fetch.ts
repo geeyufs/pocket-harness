@@ -6,7 +6,7 @@ import * as zlib from "node:zlib";
 import { abortError } from "../../abort.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, errorMessage, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
-import { htmlToMarkdown, htmlToPlainText, parseJsonSearchResults, parseWebFetchArgs, parseWebSearchArgs, parseWebSearchResults, validateWebUrl } from "./html.js";
+import { htmlToMarkdown, htmlToPlainText, parseJsonSearchResults, parseWebFetchArgs, parseWebSearchArgs, parseWebSearchResults, validateWebUrl, webFetchSiteKey } from "./html.js";
 
 const MAX_WEB_RESPONSE_CHARS = 2_000_000;
 
@@ -414,6 +414,7 @@ async function fetchWebResource(
   signal: AbortSignal,
   accept: string,
   allowLocal = false,
+  isWebSiteApproved?: (siteKey: string) => boolean,
 ): Promise<{ status: number; contentType: string; finalUrl: string; text: string }> {
   if (signal.aborted) throw abortError();
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -447,6 +448,14 @@ async function fetchWebResource(
     } catch {
       throw new Error(`Web request redirected to an invalid URL: ${location}`);
     }
+    if (isWebSiteApproved !== undefined) {
+      const nextSite = webFetchSiteKey(nextUrl);
+      if (!isWebSiteApproved(nextSite)) {
+        throw new Error(
+          `Blocked redirect to unapproved website ${nextUrl}. Call web_fetch directly with that URL to request approval.`,
+        );
+      }
+    }
     target = await resolveSafeWebTarget(nextUrl, allowLocal, signal, timeoutSignal, timeoutMs);
   }
   const contentType = headerValue(response.headers, "content-type");
@@ -479,6 +488,7 @@ export async function toolWebFetch(args: Record<string, unknown>, context: ToolC
     context.signal,
     "text/markdown, text/html, text/plain, application/xhtml+xml;q=0.9, */*;q=0.5",
     context.config.allowLocalWebRequests === true,
+    context.isWebSiteApproved,
   );
   const isHtml =
     response.contentType.toLowerCase().includes("html") ||

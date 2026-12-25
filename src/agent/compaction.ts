@@ -482,7 +482,7 @@ export class CompactionManager {
         continue;
       }
       const tokens = Math.ceil(estimateTokens(content) * tokenScale);
-      const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens).]`;
+      const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens). Re-read the file or re-run the command before relying on exact details from it.]`;
       const saving = tokens - Math.ceil(estimateTokens(placeholder) * tokenScale);
       if (saving < minSavings) continue;
       this.rt.context.appendArchivedMessages(session, [message]);

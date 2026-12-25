@@ -81,6 +81,10 @@ export class SubagentStateManager {
     ];
     child.disabledTools = childDisabledTools;
     this.rt.sessions.setSessionFullAccess(child, session.fullAccess === true);
+    const owner = session.approvedWebSitesOwner ?? session;
+    owner.approvedWebSites ??= new Set();
+    child.approvedWebSites = owner.approvedWebSites;
+    child.approvedWebSitesOwner = owner;
     if (session.efficientMode !== undefined) {
       this.rt.sessions.setSessionEfficientMode(child, session.efficientMode);
     } else {
@@ -363,8 +367,8 @@ export class SubagentStateManager {
     if (session.planMode) return "Plan mode is read only. Inspect the project and propose a plan. Do not make changes, run commands, or delegate.";
     if (session.fullAccessToggledMidSession !== true) return undefined;
     return session.fullAccess === true
-      ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and automatic harness permission prompts are disabled for mutating file calls, shell calls, script runs, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting."
-      : `Access mode update (supersedes the opening system prompt): Full access mode is now off. File tools are restricted to the workspace roots (${session.workspace.roots.join(", ")}), and mutating file calls, shell calls, script runs, and plugin tools that require approval will request permission.`;
+      ? "Access mode update (supersedes the opening system prompt): Full access mode is now active. File tools can access paths outside the workspace roots, and automatic harness permission prompts are disabled for mutating file calls, shell calls, script runs, web fetches, MCP tools, and plugin tools. This only turns off automatic harness prompts and does not override user, skill, or AGENTS.md instructions that require asking before acting."
+      : `Access mode update (supersedes the opening system prompt): Full access mode is now off. File tools are restricted to the workspace roots (${session.workspace.roots.join(", ")}), and mutating file calls, shell calls, script runs, web fetches, non-read-only MCP tools, and plugin tools that require approval will request permission.`;
   }
 
   formatUnreadSubagentNotice(

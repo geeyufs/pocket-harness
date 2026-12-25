@@ -125,6 +125,7 @@ export interface ToolContext {
   loadedSkills?: readonly { id: string; path: string }[];
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
   commitFileEdit?: (paths: readonly string[], commit: () => Promise<void>) => Promise<void>;
+  isWebSiteApproved?: (siteKey: string) => boolean;
   searchTimeBudgetMs?: number;
   searchMaxVisitedFiles?: number;
 }
@@ -183,6 +184,7 @@ export interface PermissionRequest {
   locations?: ToolLocation[];
   content?: ToolContent[];
   explicitApproval?: boolean;
+  webSiteScope?: string;
 }
 
 export type PermissionOutcome = "allow" | "deny" | "cancelled";

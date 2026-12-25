@@ -262,6 +262,14 @@ export function makeAcpHost(
         return response.action === "accept" && response.content?.allow === true ? "allow" : "deny";
       }
       try {
+        const allowOption: acp.PermissionOption =
+          request.webSiteScope === undefined
+            ? { optionId: "allow-once", name: "Allow once", kind: "allow_once" }
+            : {
+                optionId: "allow-site",
+                name: `Allow ${request.webSiteScope} for this conversation`,
+                kind: "allow_once",
+              };
         const response = await measureAcp(config, `permission request session=${sessionId}`, () => client.request(
           "session/request_permission",
           {
@@ -278,14 +286,14 @@ export function makeAcpHost(
                 : { locations: asLocations(request.locations) }),
             },
             options: [
-              { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+              allowOption,
               { optionId: "reject-once", name: "Reject", kind: "reject_once" },
             ],
           },
           { cancellationSignal: signal, stopWaitingOnCancel: true },
         ));
         if (response.outcome.outcome === "cancelled") return "cancelled";
-        return response.outcome.optionId === "allow-once" ? "allow" : "deny";
+        return response.outcome.optionId === allowOption.optionId ? "allow" : "deny";
       } catch (error) {
         if (
           signal.aborted ||

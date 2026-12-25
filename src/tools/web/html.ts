@@ -25,6 +25,15 @@ export function validateWebUrl(raw: string): string {
   return trimmed;
 }
 
+export function webFetchSiteKey(rawUrl: string): string {
+  const parsed = new URL(validateWebUrl(rawUrl));
+  const protocol = parsed.protocol.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.endsWith(".") ? rawHost.slice(0, -1) : rawHost;
+  const port = parsed.port.length > 0 ? `:${parsed.port}` : "";
+  return `${protocol}//${host}${port}`;
+}
+
 export function parseWebFetchArgs(args: Record<string, unknown>): WebFetchInput {
   const url = validateWebUrl(requiredString(args, "url"));
   const rawFormat = stringArg(args, "format", { optional: true });

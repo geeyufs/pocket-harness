@@ -11,3 +11,4 @@ export type { HookCommandResult } from "./tools/shell/process.js";
 export { ShellJobManager } from "./tools/shell/jobs.js";
 export type { ShellJobStatus, ForegroundCommandStatus, ForegroundCancelResult, ShellJobSnapshot } from "./tools/shell/jobs.js";
 export { prepareEdit, executeTool, toolResultForAcp, parseToolArguments, toolKindForName } from "./tools/dispatch.js";
+export { parseWebFetchArgs, webFetchSiteKey } from "./tools/web/html.js";

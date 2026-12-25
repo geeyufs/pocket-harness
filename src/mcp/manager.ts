@@ -59,6 +59,7 @@ function buildBindings(
         title: tool.title ?? humanizeToolName(tool.name),
         kind: inferMcpToolKind(tool),
         readOnly,
+        requiresPermission: !readOnly,
         definition,
         call: (args, signal, elicit, scope, callerSessionId) =>
           connection.callTool(tool.name, args, signal, elicit, scope, callerSessionId),

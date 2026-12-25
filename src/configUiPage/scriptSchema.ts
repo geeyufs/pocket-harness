@@ -328,7 +328,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       fields: [
         { key: "dataDir", label: "Session Data Folder", type: "text", placeholder: "Default home folder", help: "Folder where saved conversations and transcripts are stored." },
         { key: "trustedExtensionDirs", label: "Trusted Extension Folders", type: "tag-list", placeholder: "Folder path (e.g. C:\\Users\\...\\repo)", addLabel: "Add folder", help: "Workspace folders whose plugins and hooks load automatically without asking." },
-        { key: "fullAccess", label: "Full Access", type: "boolean", defaultVal: false, help: "Auto-approve edits, shell, and plugin tools and allow file tools outside workspace roots. Untrusted workspace plugins and hooks still require approval." },
+        { key: "fullAccess", label: "Full Access", type: "boolean", defaultVal: false, help: "Auto-approve edits, shell, web fetches, MCP tools, and plugin tools and allow file tools outside workspace roots. Untrusted workspace plugins and hooks still require approval." },
         { key: "debug", label: "Debug Logging", type: "boolean", defaultVal: false, help: "Write app startup, model catalog, MCP, and ACP transport diagnostics to debug.log in the session data folder." },
         { key: "sessionsLog", label: "Sessions Logging", type: "boolean", defaultVal: false, help: "Write conversation activity (session setup, turns, tools, model calls, streams, and [TOKENS] cache/token lines) to sessions.log in the session data folder." },
       ],

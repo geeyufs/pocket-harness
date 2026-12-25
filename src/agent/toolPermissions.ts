@@ -7,6 +7,58 @@ import { errorMessage, isPlainRecord, textUpdate } from "./helpers.js";
 import { type AgentSession, attachmentPart, CancelledWithOutputError, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
+const MAX_MCP_APPROVAL_ARGS_CHARS = 2_000;
+const MAX_MCP_APPROVAL_VALUE_CHARS = 120;
+const MAX_MCP_APPROVAL_FINAL_CHARS = 4_000;
+
+function compactApprovalValue(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") {
+    const clean = value.replace(/\s+/gu, " ").trim();
+    if (clean.length <= MAX_MCP_APPROVAL_VALUE_CHARS) return clean;
+    const omitted = clean.length - MAX_MCP_APPROVAL_VALUE_CHARS;
+    return `${clean.slice(0, MAX_MCP_APPROVAL_VALUE_CHARS)}...(+${omitted} chars)`;
+  }
+  if (depth >= 4) return "[nested]";
+  if (Array.isArray(value)) {
+    const shown = value.slice(0, 8).map((item) => compactApprovalValue(item, depth + 1));
+    if (value.length > 8) shown.push(`...(+${value.length - 8} items)`);
+    return shown;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = compactApprovalValue(entry, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function formatMcpApprovalTitle(binding: McpToolBinding, args: Record<string, unknown>): string {
+  const target = `${binding.serverName}/${binding.mcpName}`;
+  if (Object.keys(args).length === 0) return target;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(args);
+  } catch {
+    serialized = String(args);
+  }
+  let compact = serialized.replace(/\s+/gu, " ").trim();
+  if (compact.length === 0) return target;
+  if (compact.length > MAX_MCP_APPROVAL_ARGS_CHARS) {
+    try {
+      compact = JSON.stringify(compactApprovalValue(args)).replace(/\s+/gu, " ").trim();
+    } catch {
+      // Fall back to direct bounding below.
+    }
+  }
+  const shown =
+    compact.length <= MAX_MCP_APPROVAL_FINAL_CHARS
+      ? compact
+      : `${compact.slice(0, MAX_MCP_APPROVAL_FINAL_CHARS - 16)}... (truncated)`;
+  return `${target} ${shown}`;
+}
+
 export class ToolPermissionsManager {
   constructor(private readonly rt: AgentRuntime) {}
 
@@ -121,7 +173,7 @@ export class ToolPermissionsManager {
     const permissionRequest: PermissionRequest = {
       toolCallId: call.id,
       name: binding.mcpName,
-      title: binding.title,
+      title: formatMcpApprovalTitle(binding, args),
       kind: binding.kind,
       rawInput: args,
     };

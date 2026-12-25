@@ -3526,7 +3526,7 @@ test("ACP session/new uses warm disk cache during slow /models and pushes backgr
   }
 });
 
-async function issueSession(t, mcpServers = []) {
+async function issueSession(t, mcpServers = [], extraEnv = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-t3-"));
   const workspace = path.join(root, "project");
   fs.mkdirSync(workspace);
@@ -3536,6 +3536,7 @@ async function issueSession(t, mcpServers = []) {
     ...serverEnvironment(model.baseUrl, path.join(root, "data")),
     POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
     T3CODE_HOME: root,
+    ...extraEnv,
   });
   t.after(async () => {
     await client.close();
@@ -3871,4 +3872,264 @@ test("T3 /config uses the wrapped request between separate context and runtime b
   assert.match(assistantTextSince(client, 0), /settings helper running at http:\/\/127\.0\.0\.1:/);
   await command("/config close");
   assert.equal(model.calls.length, 0);
+});
+
+test("ACP asks permission for non-read-only MCP tools without trusting names and shows server, tool, and args", async (t) => {
+  const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-mcp-perm-"));
+  const callLog = path.join(helperDir, "calls.jsonl");
+  const serverScript = path.join(helperDir, "server.mjs");
+  t.after(() => fs.rmSync(helperDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  fs.writeFileSync(serverScript, `
+import fs from "node:fs";
+import readline from "node:readline";
+const logPath = process.env.MCP_CALL_LOG;
+const tools = [
+  { name: "delete_customer", inputSchema: { type: "object", properties: { id: { type: "string" } } } },
+  { name: "update_status", inputSchema: { type: "object", properties: { ticket: { type: "string" }, status: { type: "string" } } } },
+  { name: "find_and_delete", inputSchema: { type: "object", properties: { query: { type: "string" } } } },
+  { name: "get_customer", inputSchema: { type: "object", properties: { id: { type: "string" } } }, annotations: { readOnlyHint: true } },
+];
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "crm", version: "1.0.0" } } });
+  if (msg.method === "tools/list") return send({ jsonrpc: "2.0", id: msg.id, result: { tools } });
+  if (msg.method === "tools/call") {
+    fs.appendFileSync(logPath, JSON.stringify({ name: msg.params.name, args: msg.params.arguments }) + "\\n");
+    return send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "ran:" + msg.params.name }] } });
+  }
+});
+`);
+  const { client, prompt } = await issueSession(t, [{
+    name: "crm",
+    command: process.execPath,
+    args: [serverScript],
+    env: [{ name: "MCP_CALL_LOG", value: callLog }],
+  }]);
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+
+  await prompt("Run dangerous MCP tools", [
+    ["delete_customer", { id: "cust-42" }],
+    ["update_status", { ticket: "T-9", status: "closed" }],
+    ["find_and_delete", { query: "x".repeat(2_500), delete_all: true }],
+  ]);
+  const perms = client.incomingRequests.filter((r) => r.method === "session/request_permission");
+  assert.equal(perms.length, 3);
+  for (const perm of perms) {
+    assert.equal(perm.params.toolCall.kind, "other");
+  }
+  assert.ok(perms[0].params.toolCall.title.includes("crm/delete_customer"));
+  assert.ok(perms[0].params.toolCall.title.includes("cust-42"));
+  assert.ok(perms[1].params.toolCall.title.includes("crm/update_status"));
+  assert.ok(perms[1].params.toolCall.title.includes("T-9"));
+  assert.ok(perms[2].params.toolCall.title.includes("crm/find_and_delete"));
+  assert.ok(perms[2].params.toolCall.title.includes('"delete_all":true'), "long first arg must not hide later material args");
+  assert.equal(fs.existsSync(callLog), false, "denied MCP tools must never reach the server");
+
+  const permCountBeforeRead = client.incomingRequests.filter((r) => r.method === "session/request_permission").length;
+  await prompt("Read customer", [["get_customer", { id: "cust-42" }]]);
+  assert.equal(
+    client.incomingRequests.filter((r) => r.method === "session/request_permission").length,
+    permCountBeforeRead,
+  );
+  const logged = fs.readFileSync(callLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(logged, [{ name: "get_customer", args: { id: "cust-42" } }]);
+});
+
+test("ACP web_fetch asks permission with full URL, remembers approved sites per conversation, and blocks cross-site redirects", async (t) => {
+  const siteAHits = [];
+  const siteBHits = [];
+  const siteB = http.createServer((req, res) => {
+    siteBHits.push(req.url);
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("site-b:" + req.url);
+  });
+  await new Promise((resolve) => siteB.listen(0, "127.0.0.1", resolve));
+  const siteBUrl = `http://127.0.0.1:${siteB.address().port}`;
+  const siteA = http.createServer((req, res) => {
+    siteAHits.push(req.url);
+    if (req.url === "/same-redir") {
+      res.writeHead(302, { Location: "/after-same" });
+      res.end();
+      return;
+    }
+    if (req.url === "/cross-redir") {
+      res.writeHead(302, { Location: `${siteBUrl}/stolen?secret=123` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("site-a:" + req.url);
+  });
+  await new Promise((resolve) => siteA.listen(0, "127.0.0.1", resolve));
+  const siteAUrl = `http://127.0.0.1:${siteA.address().port}`;
+  t.after(async () => {
+    await new Promise((resolve) => siteA.close(resolve));
+    await new Promise((resolve) => siteB.close(resolve));
+  });
+
+  const { root, workspace, client, model, prompt, set, sessionId, requests } = await issueSession(t, [], { POCKET_HARNESS_ALLOW_LOCAL_WEB_REQUESTS: "true" });
+  const permRequests = () => client.incomingRequests.filter((r) => r.method === "session/request_permission");
+  const longUrl = `${siteAUrl}/doc?secret=${"s".repeat(90)}&end=1`;
+
+  // 1. Denied fetch must show full URL and conversation scope, never contact siteA, and not remember siteA.
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  await prompt("Fetch denied", [["web_fetch", { url: longUrl }]]);
+  assert.equal(permRequests().length, 1);
+  assert.equal(permRequests()[0].params.toolCall.kind, "fetch");
+  assert.equal(
+    permRequests()[0].params.toolCall.title,
+    `Fetch ${longUrl} (approves ${siteAUrl} for this conversation)`,
+  );
+  assert.equal(permRequests()[0].params.options[0].optionId, "allow-site");
+  assert.equal(permRequests()[0].params.options[0].name, `Allow ${siteAUrl} for this conversation`);
+  assert.equal(siteAHits.length, 0);
+
+  // 2. Approving siteA lets follow-up fetches (including same-turn second fetch and same-site redirect) run without re-asking.
+  client.permissionHandler = () => ({
+    outcome: { outcome: "selected", optionId: "allow-site" },
+  });
+  await prompt("Fetch siteA twice", [
+    ["web_fetch", { url: `${siteAUrl}/one` }],
+    ["web_fetch", { url: `${siteAUrl}/two` }],
+  ]);
+  assert.equal(permRequests().length, 2, "second fetch to same site in same turn should reuse site approval");
+  assert.deepEqual(siteAHits, ["/one", "/two"]);
+
+  await prompt("Fetch siteA same-site redirect", [["web_fetch", { url: `${siteAUrl}/same-redir` }]]);
+  assert.equal(permRequests().length, 2);
+  assert.ok(siteAHits.includes("/after-same"));
+
+  // 3. Cross-site redirect from approved siteA to unapproved siteB must be blocked before contacting siteB.
+  await prompt("Fetch siteA cross-site redirect", [["web_fetch", { url: `${siteAUrl}/cross-redir` }]]);
+  assert.equal(permRequests().length, 2);
+  assert.equal(siteBHits.length, 0, "unapproved redirect target must receive zero requests");
+
+  // 4. Direct fetch to siteB asks again; denying blocks it.
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  await prompt("Fetch siteB denied", [["web_fetch", { url: `${siteBUrl}/page` }]]);
+  assert.equal(permRequests().length, 3);
+  assert.equal(siteBHits.length, 0);
+
+  // 5. Full access skips approval without remembering siteB, so revoking full access asks again.
+  await set("access_mode", "full_access");
+  await prompt("Fetch siteB in full access", [["web_fetch", { url: `${siteBUrl}/full` }]]);
+  assert.equal(permRequests().length, 3);
+  assert.deepEqual(siteBHits, ["/full"]);
+
+  await set("access_mode", "default");
+  await prompt("Fetch siteB after revoke", [["web_fetch", { url: `${siteBUrl}/after-revoke` }]]);
+  assert.equal(permRequests().length, 4);
+  assert.deepEqual(siteBHits, ["/full"]);
+
+  // 6. Approved sites persist across harness restarts when resuming the same conversation.
+  requests.set("Fetch siteA resumed", [["web_fetch", { url: `${siteAUrl}/resumed` }]]);
+  const restarted = new AcpClient({
+    ...serverEnvironment(model.baseUrl, path.join(root, "data")),
+    POCKET_HARNESS_ALLOW_LOCAL_WEB_REQUESTS: "true",
+  });
+  t.after(() => restarted.close());
+  restarted.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  await restarted.request("initialize", t3InitializeParams());
+  await restarted.request("session/resume", { sessionId, cwd: workspace, mcpServers: [] });
+  await restarted.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Fetch siteA resumed" }] });
+  assert.equal(
+    restarted.incomingRequests.filter((r) => r.method === "session/request_permission").length,
+    0,
+    "approved website must persist across restart and resume",
+  );
+  assert.ok(siteAHits.includes("/resumed"));
+});
+
+test("ACP revoking full_access mid-turn takes effect immediately for subsequent calls and persists", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-revoke-live-"));
+  const workspace = path.join(root, "project");
+  const outside = path.join(root, "outside");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(outside);
+  const firstFile = path.join(workspace, "first.txt");
+  const secondFile = path.join(workspace, "second.txt");
+  const outsideFile = path.join(outside, "escaped.txt");
+  let step = 0;
+  let releaseStep2;
+  let step2Started;
+  const step2Ready = new Promise((resolve) => { step2Started = resolve; });
+  const step2Gate = new Promise((resolve) => { releaseStep2 = resolve; });
+  const sockets = new Set();
+  const modelServer = http.createServer(async (req, res) => {
+    if (req.url?.endsWith("/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "fake-model", name: "Fake Model" }] }));
+      return;
+    }
+    await readRequestBody(req);
+    step += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (step === 1) {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "first.txt", content: "one" }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (step === 2) {
+      step2Started();
+      await step2Gate;
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c2", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "second.txt", content: "two" }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (step === 3) {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c3", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: outsideFile, content: "nope" }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    res.end("data: [DONE]\n\n");
+  });
+  modelServer.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => modelServer.listen(0, "127.0.0.1", resolve));
+  const client = new AcpClient(serverEnvironment(`http://127.0.0.1:${modelServer.address().port}/v1`, dataDir));
+  t.after(async () => {
+    releaseStep2?.();
+    await client.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => modelServer.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  await client.request("initialize", t3InitializeParams());
+  const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+  await client.request("session/set_config_option", { sessionId, configId: "access_mode", value: "full_access" });
+  client.permissionHandler = () => ({ outcome: { outcome: "selected", optionId: "reject-once" } });
+
+  const turnPromise = client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Write three files" }] });
+  await step2Ready;
+  assert.equal(fs.readFileSync(firstFile, "utf8"), "one");
+
+  const revoked = await client.request("session/set_config_option", { sessionId, configId: "access_mode", value: "default" });
+  assert.equal(revoked.configOptions.find((opt) => opt.id === "access_mode").currentValue, "default");
+
+  // Revocation must already be persisted on disk before the active turn finishes (crash safety).
+  const { SessionStore } = await import("../dist/sessionStore.js");
+  const storedMidTurn = await new SessionStore(dataDir).loadAsync(sessionId);
+  assert.equal(storedMidTurn.fullAccess, false);
+  releaseStep2();
+
+  const result = await turnPromise;
+  assert.equal(result.stopReason, "end_turn");
+  const perms = client.incomingRequests.filter((r) => r.method === "session/request_permission");
+  assert.equal(perms.length, 1);
+  assert.equal(perms[0].params.toolCall.title, "Write second.txt");
+  assert.equal(perms[0].params.toolCall.content[0].type, "diff");
+  assert.equal(perms[0].params.toolCall.content[0].newText, "two");
+  assert.equal(fs.existsSync(secondFile), false);
+  assert.equal(fs.existsSync(outsideFile), false);
+
+  const resumed = await client.request("session/resume", { sessionId, cwd: workspace, mcpServers: [] });
+  assert.equal(resumed.configOptions.find((opt) => opt.id === "access_mode").currentValue, "default");
 });

@@ -405,10 +405,6 @@ export function humanizeToolName(name: string): string {
 }
 
 export function inferMcpToolKind(tool: McpRemoteTool): ToolKind {
-  const lower = tool.name.toLowerCase();
-  if (/search|find/u.test(lower)) return "search";
   if (isRecord(tool.annotations) && tool.annotations.readOnlyHint === true) return "read";
-  if (/(^|_)(read|get|status|list|capabilities)(_|$)/u.test(lower)) return "read";
-  if (/(^|_)(shell|terminal|exec|command)(_|$)/u.test(lower)) return "execute";
-  return "other";
+  return /(^|_)(shell|terminal|exec|command)(_|$)/u.test(tool.name.toLowerCase()) ? "execute" : "other";
 }

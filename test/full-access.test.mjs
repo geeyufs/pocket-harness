@@ -176,7 +176,7 @@ test("Workspace and file tools honor allowOutsideRoots for read, write, search_f
     const fullPrompt = buildSystemPrompt(open, undefined, { fullAccess: true });
     assert.match(fullPrompt, /File tools have full access outside the workspace roots/);
     assert.match(fullPrompt, /Full access mode is active/);
-    assert.match(fullPrompt, /shell calls, script runs, and plugin tools/);
+    assert.match(fullPrompt, /shell calls, script runs, web fetches, MCP tools, and plugin tools/);
     assert.match(fullPrompt, /does not override user, skill, or AGENTS\.md instructions that require asking before acting/);
     const overrideFull = buildSystemPrompt(open, { mode: "override", text: "Custom." }, { fullAccess: true });
     assert.match(overrideFull, /Access mode: full access/);
@@ -576,7 +576,7 @@ test("toggling full access mid-conversation preserves opening system prompt and 
     assert.equal(afterEnable.messages[0].content, initialSystem);
     assert.equal(afterEnable.messages.at(-1).role, "system");
     assert.match(afterEnable.messages.at(-1).content, /Full access mode is now active/);
-    assert.match(afterEnable.messages.at(-1).content, /shell calls, script runs, and plugin tools/);
+    assert.match(afterEnable.messages.at(-1).content, /shell calls, script runs, web fetches, MCP tools, and plugin tools/);
     assert.match(afterEnable.messages.at(-1).content, /does not override user, skill, or AGENTS\.md instructions that require asking before acting/);
 
     // Toggle full access back OFF mid-conversation: opening system prompt still stays identical.
@@ -599,6 +599,107 @@ test("toggling full access mid-conversation preserves opening system prompt and 
     assert.match(afterTailFallback.messages.at(-1).content, /Full access mode is now active/);
   } finally {
     await model.close();
+    removeDir(cwd);
+    removeDir(dataDir);
+  }
+});
+
+test("revoking full access during tool_call emit still prepares edit diff preview before approval", async () => {
+  const cwd = tempDir("pocket-harness-revoke-preview-cwd-");
+  const dataDir = tempDir("pocket-harness-revoke-preview-data-");
+  const target = path.join(cwd, "demo.txt");
+  fs.writeFileSync(target, "before\n", "utf8");
+  let step = 0;
+  const server = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // Drain request body.
+    }
+    step += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (step === 1) {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "e1", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "demo.txt", old_string: "before", new_string: "after" }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { fullAccess: true });
+    const core = new HarnessCore(config, new SessionStore(dataDir));
+    const session = await core.newSession(cwd);
+    const permissionRequests = [];
+    const host = {
+      emit: async (event) => {
+        if (event.type === "tool_call" && event.name === "edit_file") {
+          core.setSessionFullAccess(session, false);
+        }
+      },
+      requestPermission: async (request) => {
+        permissionRequests.push(request);
+        return "deny";
+      },
+    };
+    const stop = await core.prompt(session, { text: "Edit demo" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+    assert.equal(permissionRequests.length, 1);
+    assert.equal(permissionRequests[0].content?.[0]?.type, "diff");
+    assert.equal(permissionRequests[0].content?.[0]?.oldText, "before\n");
+    assert.equal(permissionRequests[0].content?.[0]?.newText, "after\n");
+    assert.equal(fs.readFileSync(target, "utf8"), "before\n");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(cwd);
+    removeDir(dataDir);
+  }
+});
+
+test("website approved inside a subagent is persisted on the parent conversation", async () => {
+  const cwd = tempDir("pocket-harness-subagent-web-cwd-");
+  const dataDir = tempDir("pocket-harness-subagent-web-data-");
+  const webServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("subagent fetched ok");
+  });
+  await new Promise((resolve) => webServer.listen(0, "127.0.0.1", resolve));
+  const webUrl = `http://127.0.0.1:${webServer.address().port}`;
+  let callIndex = 0;
+  const modelServer = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // Drain request body.
+    }
+    callIndex += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (callIndex === 1) {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "s1", type: "function", function: { name: "subagent", arguments: JSON.stringify({ prompt: "Fetch page", title: "Fetch" }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else if (callIndex === 2) {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "w1", type: "function", function: { name: "web_fetch", arguments: JSON.stringify({ url: `${webUrl}/doc` }) } }] }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`);
+    } else {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => modelServer.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${modelServer.address().port}/v1`, dataDir, {
+      fullAccess: false,
+      allowLocalWebRequests: true,
+    });
+    const store = new SessionStore(dataDir);
+    const core = new HarnessCore(config, store);
+    const session = await core.newSession(cwd);
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    assert.equal(await core.prompt(session, { text: "Delegate fetch" }, host, new AbortController().signal), "end_turn");
+    const storedParent = await store.loadAsync(session.id);
+    assert.deepEqual(storedParent.approvedWebSites, [webUrl]);
+  } finally {
+    await new Promise((resolve) => modelServer.close(resolve));
+    await new Promise((resolve) => webServer.close(resolve));
     removeDir(cwd);
     removeDir(dataDir);
   }

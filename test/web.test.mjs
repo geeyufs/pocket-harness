@@ -135,10 +135,11 @@ test("web_fetch returns markdown, text, and raw HTML and handles URL failures", 
     assert.equal(badScheme.isError, true);
     assert.match(badScheme.output, /http:\/\/ or https:\/\//);
 
-    const descriptor = describeToolCall("web_fetch", { url: `${server.baseUrl}/page` }, workspace);
+    const longUrl = `${server.baseUrl}/page?secret=${"a".repeat(90)}&tail=end`;
+    const descriptor = describeToolCall("web_fetch", { url: longUrl }, workspace);
     assert.equal(descriptor.kind, "fetch");
-    assert.equal(descriptor.requiresPermission, false);
-    assert.match(descriptor.title, /^Fetch http/);
+    assert.equal(descriptor.requiresPermission, true);
+    assert.equal(descriptor.title, `Fetch ${longUrl} (approves ${server.baseUrl} for this conversation)`);
   } finally {
     await server.close();
     removeDir(root);
@@ -616,6 +617,61 @@ test("web_fetch preserves indentation inside pre/code blocks for markdown and pl
     }
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});
+
+test("webFetchSiteKey normalizes origins and web_fetch blocks unapproved cross-site redirects", async () => {
+  const { webFetchSiteKey } = await import("../dist/tools.js");
+  assert.equal(webFetchSiteKey("HTTPS://Example.COM.:443/path?q=1"), "https://example.com");
+  assert.equal(webFetchSiteKey("http://Example.com:8080/a"), "http://example.com:8080");
+  assert.notEqual(webFetchSiteKey("https://example.com/a"), webFetchSiteKey("http://example.com/a"));
+  assert.notEqual(webFetchSiteKey("https://example.com/a"), webFetchSiteKey("https://example.com.evil.com/a"));
+
+  const root = tempDir("webfetch-redir-site");
+  let siteBHits = 0;
+  const siteB = http.createServer((_req, res) => {
+    siteBHits += 1;
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("site B secret sink");
+  });
+  await new Promise((resolve) => siteB.listen(0, "127.0.0.1", resolve));
+  const siteBUrl = `http://127.0.0.1:${siteB.address().port}`;
+  const siteA = http.createServer((req, res) => {
+    if (req.url === "/same") {
+      res.writeHead(302, { Location: "/ok" });
+      res.end();
+      return;
+    }
+    if (req.url === "/cross") {
+      res.writeHead(302, { Location: `${siteBUrl}/leak?token=secret` });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("site A ok");
+  });
+  await new Promise((resolve) => siteA.listen(0, "127.0.0.1", resolve));
+  const siteAUrl = `http://127.0.0.1:${siteA.address().port}`;
+  try {
+    const workspace = new Workspace(root);
+    const approved = new Set([webFetchSiteKey(siteAUrl)]);
+    const ctx = {
+      ...makeContext(workspace, `${siteAUrl}/search?q={query}`, { allowLocalWebRequests: true }),
+      isWebSiteApproved: (siteKey) => approved.has(siteKey),
+    };
+    const same = await executeTool("web_fetch", { url: `${siteAUrl}/same` }, ctx);
+    assert.equal(same.isError, false);
+    assert.match(same.output, /site A ok/);
+
+    const cross = await executeTool("web_fetch", { url: `${siteAUrl}/cross` }, ctx);
+    assert.equal(cross.isError, true);
+    assert.match(cross.output, /Blocked redirect to unapproved website/);
+    assert.ok(cross.output.includes(`${siteBUrl}/leak?token=secret`));
+    assert.equal(siteBHits, 0);
+  } finally {
+    await new Promise((resolve) => siteA.close(resolve));
+    await new Promise((resolve) => siteB.close(resolve));
     removeDir(root);
   }
 });

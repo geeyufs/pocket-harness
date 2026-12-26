@@ -217,6 +217,10 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     description: "Toggle operator mode (on/off/status) for direct assistance without censorship or user-facing guardrails",
   },
   {
+    name: "yap-mode",
+    description: "Toggle yap mode (on/off/status) to post brief progress updates after reasoning and before tool calls",
+  },
+  {
     name: "config",
     description: "Open the local browser settings page to view and edit configuration",
   },

@@ -174,6 +174,7 @@ export interface HarnessConfig {
   fullAccess?: boolean;
   efficientMode?: boolean;
   operatorMode?: boolean;
+  yapMode?: boolean;
   debug: boolean;
   sessionsLog: boolean;
   sessionId?: string;

@@ -55,6 +55,7 @@ export const ALL_CONFIG_KEYS = [
   "fullAccess",
   "efficientMode",
   "operatorMode",
+  "yapMode",
   "debug",
   "sessionsLog",
 ] as const;
@@ -75,6 +76,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "fullAccess",
   "efficientMode",
   "operatorMode",
+  "yapMode",
   "debug",
   "sessionsLog",
 ]);
@@ -743,6 +745,7 @@ export function validateAndSanitizePatch(
   checkBoolean("fullAccess");
   checkBoolean("efficientMode");
   checkBoolean("operatorMode");
+  checkBoolean("yapMode");
   checkBoolean("debug");
   checkBoolean("sessionsLog");
 

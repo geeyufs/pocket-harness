@@ -1,6 +1,6 @@
 import { abortError } from "../abort.js";
 import { mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo } from "../extensibility.js";
-import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, buildSystemPrompt } from "../prompt.js";
+import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, applyYapModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import type { PersistedSubagentState, SessionSummary } from "../sessionStore.js";
 import { truncateMiddle } from "../tools.js";
 import type { StopReason } from "../types.js";
@@ -110,6 +110,20 @@ export class SubagentStateManager {
       );
       child.systemPrompt = updated.systemPrompt;
       child.operatorModeInjected = updated.injected;
+    }
+    if (session.yapMode !== undefined) {
+      this.rt.sessions.setSessionYapMode(child, session.yapMode);
+    } else {
+      child.yapMode = undefined;
+      const updated = applyYapModeToPrompt(
+        child.systemPrompt,
+        this.rt.context.effectiveYapMode(session),
+        child.yapModeInjected === true,
+        child.efficientModeInjected === true,
+        child.operatorModeInjected === true,
+      );
+      child.systemPrompt = updated.systemPrompt;
+      child.yapModeInjected = updated.injected;
     }
     const modelChanged = child.model !== session.model;
     child.model = session.model;
@@ -251,12 +265,14 @@ export class SubagentStateManager {
         this.syncChildFromParent(session, loaded);
         const effectiveEfficientMode = this.rt.context.effectiveEfficientMode(loaded);
         const effectiveOperatorMode = this.rt.context.effectiveOperatorMode(loaded);
+        const effectiveYapMode = this.rt.context.effectiveYapMode(loaded);
         const childCfg = this.rt.context.configForSession(loaded);
         loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
           disabledTools: loaded.disabledTools,
           fullAccess: loaded.fullAccess === true,
           efficientMode: effectiveEfficientMode,
           operatorMode: effectiveOperatorMode,
+          yapMode: effectiveYapMode,
           dataDir: childCfg.dataDir,
           ...(childCfg.instructions === undefined ? {} : { instructions: childCfg.instructions }),
           ...(loaded.remoteInstructionCache === undefined
@@ -281,6 +297,7 @@ export class SubagentStateManager {
         });
         loaded.efficientModeInjected = effectiveEfficientMode;
         loaded.operatorModeInjected = effectiveOperatorMode;
+        loaded.yapModeInjected = effectiveYapMode;
         const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
         const restored = this.persistedStatusFromSaved(
           loaded.subagentState,

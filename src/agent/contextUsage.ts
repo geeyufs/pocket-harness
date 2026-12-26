@@ -37,6 +37,10 @@ export class ContextUsageManager {
     return session.operatorMode ?? (this.configForSession(session).operatorMode === true);
   }
 
+  effectiveYapMode(session: AgentSession): boolean {
+    return session.yapMode ?? (this.configForSession(session).yapMode === true);
+  }
+
   sessionConfig(session: AgentSession): HarnessConfig {
     return {
       ...this.configForSession(session),

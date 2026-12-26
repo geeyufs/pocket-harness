@@ -157,6 +157,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     fullAccess: pickBoolean("fullAccess", raw, issues) ?? false,
     efficientMode: pickBoolean("efficientMode", raw, issues) ?? false,
     operatorMode: pickBoolean("operatorMode", raw, issues) ?? false,
+    yapMode: pickBoolean("yapMode", raw, issues) ?? false,
     debug: pickBoolean("debug", raw, issues) ?? false,
     sessionsLog: pickBoolean("sessionsLog", raw, issues) ?? false,
   };
@@ -273,6 +274,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `fullAccess:         ${config.fullAccess === true}`,
     `efficientMode:      ${config.efficientMode === true}`,
     `operatorMode:       ${config.operatorMode === true}`,
+    `yapMode:            ${config.yapMode === true}`,
     `debug:              ${config.debug}`,
     `sessionsLog:        ${config.sessionsLog}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,

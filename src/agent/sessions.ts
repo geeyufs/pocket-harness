@@ -3,7 +3,7 @@ import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
 import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
-import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, buildSystemPrompt } from "../prompt.js";
+import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, applyYapModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import {
   fetchConfiguredRemoteInstructions,
   isDirectoryWithinWorkspace,
@@ -106,7 +106,7 @@ export class SessionManager {
     cwd: string,
     additionalDirectories: readonly string[] = [],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; operatorMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number },
+    options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; operatorMode?: boolean; yapMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): Promise<AgentSession> {
     const effectiveConfig = options?.config ?? this.rt.config;
     const debug = this.rt.context.performanceLogger(effectiveConfig);
@@ -117,6 +117,8 @@ export class SessionManager {
     const effectiveEfficientMode = efficientModeOverride ?? (effectiveConfig.efficientMode === true);
     const operatorModeOverride = options?.operatorMode;
     const effectiveOperatorMode = operatorModeOverride ?? (effectiveConfig.operatorMode === true);
+    const yapModeOverride = options?.yapMode;
+    const effectiveYapMode = yapModeOverride ?? (effectiveConfig.yapMode === true);
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
@@ -157,6 +159,7 @@ export class SessionManager {
         fullAccess,
         efficientMode: effectiveEfficientMode,
         operatorMode: effectiveOperatorMode,
+        yapMode: effectiveYapMode,
         dataDir: effectiveConfig.dataDir,
         ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
         remoteInstructions: [...remoteInstructionCache.values()],
@@ -197,6 +200,8 @@ export class SessionManager {
       efficientModeInjected: effectiveEfficientMode,
       ...(operatorModeOverride === undefined ? {} : { operatorMode: operatorModeOverride }),
       operatorModeInjected: effectiveOperatorMode,
+      ...(yapModeOverride === undefined ? {} : { yapMode: yapModeOverride }),
+      yapModeInjected: effectiveYapMode,
       ...(effectiveConfig.contextWindow === undefined
         ? {}
         : { contextWindow: effectiveConfig.contextWindow }),
@@ -256,6 +261,8 @@ export class SessionManager {
     const effectiveEfficientMode = efficientModeOverride ?? (effectiveConfig.efficientMode === true);
     const operatorModeOverride = stored.operatorMode;
     const effectiveOperatorMode = operatorModeOverride ?? (effectiveConfig.operatorMode === true);
+    const yapModeOverride = stored.yapMode;
+    const effectiveYapMode = yapModeOverride ?? (effectiveConfig.yapMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
       canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
@@ -309,6 +316,7 @@ export class SessionManager {
       fullAccess,
       efficientMode: effectiveEfficientMode,
       operatorMode: effectiveOperatorMode,
+      yapMode: effectiveYapMode,
       dataDir: effectiveConfig.dataDir,
       ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
       remoteInstructions: [...remoteInstructionCache.values()],
@@ -371,6 +379,8 @@ export class SessionManager {
       efficientModeInjected: effectiveEfficientMode,
       ...(operatorModeOverride === undefined ? { operatorMode: undefined } : { operatorMode: operatorModeOverride }),
       operatorModeInjected: effectiveOperatorMode,
+      ...(yapModeOverride === undefined ? { yapMode: undefined } : { yapMode: yapModeOverride }),
+      yapModeInjected: effectiveYapMode,
       ...(effectiveConfig.contextWindow === undefined
         ? {}
         : { contextWindow: effectiveConfig.contextWindow }),
@@ -477,6 +487,8 @@ export class SessionManager {
     const effectiveEfficientMode = efficientModeOverride ?? (sourceCfg.efficientMode === true);
     const operatorModeOverride = source.operatorMode;
     const effectiveOperatorMode = operatorModeOverride ?? (sourceCfg.operatorMode === true);
+    const yapModeOverride = source.yapMode;
+    const effectiveYapMode = yapModeOverride ?? (sourceCfg.yapMode === true);
     const workspace = new Workspace(
       cwd ?? source.cwd,
       additionalDirectories !== undefined
@@ -557,6 +569,7 @@ export class SessionManager {
       fullAccess,
       efficientMode: effectiveEfficientMode,
       operatorMode: effectiveOperatorMode,
+      yapMode: effectiveYapMode,
       dataDir: sourceCfg.dataDir,
       ...(sourceCfg.instructions === undefined ? {} : { instructions: sourceCfg.instructions }),
       remoteInstructions: [...remoteInstructionCache.values()],
@@ -621,6 +634,8 @@ export class SessionManager {
       efficientModeInjected: effectiveEfficientMode,
       ...(operatorModeOverride === undefined ? {} : { operatorMode: operatorModeOverride }),
       operatorModeInjected: effectiveOperatorMode,
+      ...(yapModeOverride === undefined ? {} : { yapMode: yapModeOverride }),
+      yapModeInjected: effectiveYapMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
       ...(source.maxOutputTokens === undefined
         ? {}
@@ -789,12 +804,14 @@ export class SessionManager {
       session.fullAccessToggledMidSession = undefined;
       const effectiveEfficientMode = this.rt.context.effectiveEfficientMode(session);
       const effectiveOperatorMode = this.rt.context.effectiveOperatorMode(session);
+      const effectiveYapMode = this.rt.context.effectiveYapMode(session);
       const sessionCfg = this.rt.context.configForSession(session);
       session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
         ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
         fullAccess,
         efficientMode: effectiveEfficientMode,
         operatorMode: effectiveOperatorMode,
+        yapMode: effectiveYapMode,
         dataDir: sessionCfg.dataDir,
         ...(sessionCfg.instructions === undefined ? {} : { instructions: sessionCfg.instructions }),
         ...(session.remoteInstructionCache === undefined
@@ -819,6 +836,7 @@ export class SessionManager {
       });
       session.efficientModeInjected = effectiveEfficientMode;
       session.operatorModeInjected = effectiveOperatorMode;
+      session.yapModeInjected = effectiveYapMode;
     } else {
       session.fullAccessToggledMidSession = true;
     }
@@ -891,6 +909,32 @@ export class SessionManager {
     }
     for (const entry of session.subagents?.values() ?? []) {
       this.setSessionOperatorMode(entry.session, operatorMode);
+    }
+  }
+
+  setSessionYapMode(session: AgentSession, yapMode: boolean): void {
+    const updated = applyYapModeToPrompt(
+      session.systemPrompt,
+      yapMode,
+      session.yapModeInjected === true,
+      session.efficientModeInjected === true,
+      session.operatorModeInjected === true,
+    );
+    if (
+      session.yapMode === yapMode &&
+      session.systemPrompt === updated.systemPrompt &&
+      session.yapModeInjected === updated.injected
+    ) {
+      return;
+    }
+    session.yapMode = yapMode;
+    session.systemPrompt = updated.systemPrompt;
+    session.yapModeInjected = updated.injected;
+    for (const child of session.activeSubagents ?? []) {
+      this.setSessionYapMode(child, yapMode);
+    }
+    for (const entry of session.subagents?.values() ?? []) {
+      this.setSessionYapMode(entry.session, yapMode);
     }
   }
 
@@ -1043,6 +1087,36 @@ export class SessionManager {
     return {
       changed: previousOverride !== next,
       notice: `Operator mode ${next ? "enabled" : "disabled"}.`,
+    };
+  }
+
+  handleYapModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
+    const normalized = (arg ?? "").trim().toLowerCase();
+    const current = this.rt.context.effectiveYapMode(session);
+    if (normalized === "status") {
+      return {
+        changed: false,
+        notice: `Yap mode is currently ${current ? "enabled" : "disabled"}.`,
+      };
+    }
+    let next: boolean;
+    if (normalized.length === 0) {
+      next = !current;
+    } else if (normalized === "on" || normalized === "enable" || normalized === "true") {
+      next = true;
+    } else if (normalized === "off" || normalized === "disable" || normalized === "false") {
+      next = false;
+    } else {
+      return {
+        changed: false,
+        notice: "Usage: /yap-mode [on|off|status]",
+      };
+    }
+    const previousOverride = session.yapMode;
+    this.setSessionYapMode(session, next);
+    return {
+      changed: previousOverride !== next,
+      notice: `Yap mode ${next ? "enabled" : "disabled"}.`,
     };
   }
 }

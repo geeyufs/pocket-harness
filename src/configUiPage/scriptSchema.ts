@@ -46,6 +46,13 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       defaultVal: false,
       help: "Add the operator policy instruction to the system prompt (right after Efficient Mode when both are enabled) so the agent does not moralize, hedge, add disclaimers, skip, or reject work on censorship or guardrail grounds. Can also be toggled per session with /operator-mode.",
     },
+    {
+      key: "yapMode",
+      label: "Yap Mode",
+      type: "boolean",
+      defaultVal: false,
+      help: "Add a narration instruction to the system prompt (after Efficient Mode and Operator Mode when enabled) so the agent posts a brief 1-2 sentence progress update after reasoning and before calling tools. Can also be toggled per session with /yap-mode.",
+    },
   ];
 
   const MODEL_GLOBAL_FALLBACK_FIELDS = [

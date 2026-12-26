@@ -195,6 +195,8 @@ export interface AgentSession {
   efficientModeInjected?: boolean;
   operatorMode?: boolean;
   operatorModeInjected?: boolean;
+  yapMode?: boolean;
+  yapModeInjected?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;

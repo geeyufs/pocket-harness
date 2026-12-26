@@ -42,6 +42,7 @@ export class SubagentToolsManager {
           fullAccess: session.fullAccess === true,
           ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
           ...(session.operatorMode === undefined ? {} : { operatorMode: session.operatorMode }),
+          ...(session.yapMode === undefined ? {} : { yapMode: session.yapMode }),
           subagentParentSessionId: session.id,
           config: this.rt.context.configForSession(session),
           ...(session.configGeneration === undefined ? {} : { configGeneration: session.configGeneration }),

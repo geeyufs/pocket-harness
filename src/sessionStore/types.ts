@@ -50,6 +50,7 @@ export interface StoredSession {
   planMode?: boolean;
   efficientMode?: boolean;
   operatorMode?: boolean;
+  yapMode?: boolean;
   approvedWebSites?: string[];
   historySummary?: string;
   lastCompaction?: CompactionMetadata;

@@ -171,7 +171,7 @@ export class HarnessCore {
     return this.rt.checkpoints.redoSession(session, options);
   }
 
-  newSession(cwd: string, additionalDirectories: readonly string[] = [], clientSystemPrompt?: ClientSystemPrompt, options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; operatorMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number }): Promise<AgentSession> {
+  newSession(cwd: string, additionalDirectories: readonly string[] = [], clientSystemPrompt?: ClientSystemPrompt, options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; operatorMode?: boolean; yapMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number }): Promise<AgentSession> {
     return this.rt.sessions.newSession(cwd, additionalDirectories, clientSystemPrompt, options);
   }
 
@@ -219,6 +219,10 @@ export class HarnessCore {
     return this.rt.sessions.setSessionOperatorMode(session, operatorMode);
   }
 
+  setSessionYapMode(session: AgentSession, yapMode: boolean): void {
+    return this.rt.sessions.setSessionYapMode(session, yapMode);
+  }
+
   closeConfigUi(): Promise<void> {
     return this.rt.sessions.closeConfigUi();
   }
@@ -233,6 +237,10 @@ export class HarnessCore {
 
   handleOperatorModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
     return this.rt.sessions.handleOperatorModeCommand(session, arg);
+  }
+
+  handleYapModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
+    return this.rt.sessions.handleYapModeCommand(session, arg);
   }
 
   prompt(session: AgentSession, prompt: PromptContent, host: AgentHost, signal: AbortSignal): Promise<StopReason> {

@@ -212,6 +212,15 @@ export async function preparePromptTurn(
       await rt.core.persistSessionAsync(session, host);
       return { kind: "stop", stopReason: "end_turn" };
     }
+    const yapModeMatch = /^\/yap-mode(?:\s+([\s\S]*))?$/u.exec(
+      userRequest(prompt.wrappedRequestText ?? userText).trim(),
+    );
+    if (yapModeMatch !== null) {
+      const outcome = rt.sessions.handleYapModeCommand(session, yapModeMatch[1]);
+      await host.emit({ type: "message_delta", messageId: newId("msg"), text: outcome.notice });
+      await rt.core.persistSessionAsync(session, host);
+      return { kind: "stop", stopReason: "end_turn" };
+    }
   }
   const compactCommand =
     !hasAttachments

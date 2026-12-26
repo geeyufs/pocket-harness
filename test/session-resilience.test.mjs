@@ -416,14 +416,22 @@ test("a parallel read checkpoint includes nested instructions", async () => {
     }];
     turn = core.prompt(session, { text: "go" }, { emit: async () => {}, approve: async () => true }, new AbortController().signal);
     await blocked.promise;
+    let savedMessages;
     let result;
     for (let i = 0; i < 150; i++) {
-      result = (await store.loadAsync(session.id)).messages.find((m) => m.tool_call_id === "read");
+      savedMessages = (await store.loadAsync(session.id)).messages;
+      result = savedMessages.find((m) => m.tool_call_id === "read");
       if (result) break;
       await delay(20);
     }
-    assert.match(result.content, /Nested guidance for checkpoint test/);
-    assert.ok(result.loadedInstructionPaths.some((p) => p.endsWith("AGENTS.md")));
+    assert.match(result.content, /file content/);
+    assert.doesNotMatch(result.content, /Nested guidance for checkpoint test/);
+    const instructionMsg = savedMessages.find(
+      (m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.loadedInstructionPaths),
+    );
+    assert.ok(instructionMsg);
+    assert.match(instructionMsg.content, /Nested guidance for checkpoint test/);
+    assert.ok(instructionMsg.loadedInstructionPaths.some((p) => p.endsWith("AGENTS.md")));
     release.resolve(); assert.equal(await turn, "end_turn");
   } finally {
     release.resolve(); await turn?.catch(() => {}); server.closeAllConnections();

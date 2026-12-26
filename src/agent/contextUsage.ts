@@ -1,6 +1,8 @@
+import * as path from "node:path";
 import type { HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
 import { loadSkillsByPaths, type SkillInfo } from "../extensibility.js";
+import { extractLoadedNestedInstructions } from "./sessions.js";
 import { addTokenUsage } from "../llm.js";
 import { writeSessionsLog } from "../debugLog.js";
 import { TOOL_DEFINITIONS } from "../tools.js";
@@ -283,9 +285,27 @@ export class ContextUsageManager {
     session: AgentSession,
     trigger: CompactionTrigger,
     compactedMessageCount: number,
-    keptMessages: readonly WireMessage[],
+    _keptMessages: readonly WireMessage[],
   ): void {
-    const prunedToolOutputs = keptMessages.some(
+    // Never rewrite session.systemPrompt during compaction. Instead, strip any
+    // surviving ambient live-update messages and reset ambientInstructions back
+    // to openingAmbientInstructions so the next step reconciles cleanly against
+    // the unchanged opening prompt (even if a file changed and later reverted).
+    if (session.openingAmbientInstructions !== undefined) {
+      session.messages = session.messages.filter((message) => message?.instructionUpdate !== true);
+      session.ambientInstructions = session.openingAmbientInstructions.map((file) => ({ ...file }));
+      session.instructionPaths = session.ambientInstructions.map((file) => file.path);
+    }
+
+    if (session.workspace !== undefined) {
+      session.loadedNestedInstructions = extractLoadedNestedInstructions(
+        session.messages,
+        session.workspace,
+      );
+    }
+
+    const finalKept = session.messages;
+    const prunedToolOutputs = finalKept.some(
       (message) =>
         message.role === "tool" &&
         typeof message.content === "string" &&
@@ -295,8 +315,8 @@ export class ContextUsageManager {
       trigger,
       compactedAt: new Date().toISOString(),
       compactedMessageCount,
-      keptMessageCount: keptMessages.length,
-      keptTurnCount: countUserTurns(keptMessages),
+      keptMessageCount: finalKept.length,
+      keptTurnCount: countUserTurns(finalKept),
       compactionCount: (session.lastCompaction?.compactionCount ?? 0) + 1,
       ...(prunedToolOutputs ? { prunedToolOutputs: true } : {}),
     };

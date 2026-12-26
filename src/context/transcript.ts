@@ -1,4 +1,9 @@
 import * as NodeCrypto from "node:crypto";
+import {
+  classifyReadFileInstructionCall,
+  redactInstructionReadOutput,
+  type InstructionReadCallInfo,
+} from "../instructions.js";
 import { truncateMiddle } from "../tools.js";
 import type { PlanItem, ToolDefinition, WireContentPart, WireMessage } from "../types.js";
 import { type CompactBuffer, COMPACTION_SYSTEM_PROMPT, type CompactionJobSummary, type CompactionMetadata, type CompactionSkillSummary, type CompactionSubagentSummary, type CompactionTranscriptLevel, type CompactionTrigger, type ConversationSummaryContext, DEFAULT_CONTEXT_WINDOW, estimateMessageTokens, estimateTokens, MAX_ARCHIVED_IMAGE_CHARS, MAX_ARCHIVED_IMAGE_TOTAL_CHARS, type PostCompactionLiveState, TRANSCRIPT_CLIP_CHARS, TRANSCRIPT_LEVELS, wireContentImages, wireContentText } from "./compactionPolicy.js";
@@ -376,7 +381,17 @@ export function serializeTranscriptLevel(
   if (level === "omitted") return "[Earlier conversation omitted from the summary request.]";
   const parts: string[] = [];
   const toolNames = new Map<string, string>();
+  const instructionReadCalls = new Map<string, InstructionReadCallInfo>();
   for (const message of messages) {
+    if (
+      message.instructionUpdate === true ||
+      (message.role === "user" &&
+        message.origin === "tool" &&
+        (Array.isArray(message.loadedInstructionPaths) ||
+          Array.isArray(message.removedInstructionPaths)))
+    ) {
+      continue;
+    }
     const textContent = wireContentText(message.content);
     const imageCount = wireContentImages(message.content).length;
     const withImageNote =
@@ -408,6 +423,12 @@ export function serializeTranscriptLevel(
       const calls: string[] = [];
       for (const call of message.tool_calls ?? []) {
         toolNames.set(call.id, call.function.name);
+        if (call.function.name === "read_file") {
+          const info = classifyReadFileInstructionCall(call.function.arguments);
+          if (info.hasInstruction) {
+            instructionReadCalls.set(call.id, info);
+          }
+        }
         const args =
           level === "full"
             ? call.function.arguments
@@ -422,6 +443,37 @@ export function serializeTranscriptLevel(
     }
     if (message.role === "tool") {
       if (level === "user_only") continue;
+      const callInfo =
+        message.tool_call_id !== undefined ? instructionReadCalls.get(message.tool_call_id) : undefined;
+      if (callInfo !== undefined) {
+        const toolName =
+          message.tool_call_id !== undefined ? toolNames.get(message.tool_call_id) : undefined;
+        const label = toolName ? `Tool (${toolName})` : "Tool";
+        if (callInfo.allInstruction) {
+          parts.push(`${label}: [instruction file output omitted]`);
+          continue;
+        }
+        if (level === "outputs_removed") {
+          parts.push(`${label}: [tool output omitted]`);
+          continue;
+        }
+        const redacted = redactInstructionReadOutput(
+          withImageNote,
+          callInfo,
+          "[instruction file output omitted]",
+        );
+        const body =
+          level === "full" ? redacted : truncateMiddle(redacted, TRANSCRIPT_CLIP_CHARS);
+        parts.push(`${label}:\n${body}`);
+        continue;
+      }
+      if (Array.isArray(message.loadedInstructionPaths) && message.loadedInstructionPaths.length > 0) {
+        const toolName =
+          message.tool_call_id !== undefined ? toolNames.get(message.tool_call_id) : undefined;
+        const label = toolName ? `Tool (${toolName})` : "Tool";
+        parts.push(`${label}: [instruction file output omitted]`);
+        continue;
+      }
       const toolName =
         message.tool_call_id === undefined
           ? "unknown"

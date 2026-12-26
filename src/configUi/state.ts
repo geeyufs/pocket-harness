@@ -248,6 +248,9 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
     allowLocalWebRequests:
       typeof sanitized.allowLocalWebRequests === "boolean" ? sanitized.allowLocalWebRequests : false,
     dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : resolveDefaultDataDir(),
+    ...(Array.isArray(sanitized.instructions) ? { instructions: sanitized.instructions as string[] } : {}),
+    liveInstructionUpdates:
+      typeof sanitized.liveInstructionUpdates === "boolean" ? sanitized.liveInstructionUpdates : false,
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,

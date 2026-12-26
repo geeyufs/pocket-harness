@@ -1,8 +1,10 @@
+import * as path from "node:path";
 import { isAbortError } from "../abort.js";
-import { discoverNestedInstructions, instructionPathKey } from "../prompt.js";
+import { isInstructionFilename, readDirectoryInstruction } from "../instructions.js";
+import { discoverNestedInstructions, instructionPathKey, logicalPathKey } from "../prompt.js";
 import type { HarnessConfig } from "../config.js";
 import type { LlmToolCall } from "../llm.js";
-import { MAX_MODEL_OUTPUT_CHARS, parseToolArguments, truncateMiddle } from "../tools.js";
+import { parseToolArguments } from "../tools.js";
 import type { TurnFileRecorder } from "../turnFiles.js";
 import type { AgentHost, McpToolBinding, WireMessage } from "../types.js";
 import {
@@ -34,53 +36,63 @@ export class PromptToolBatchManager {
     turnSubagents: Set<string>,
   ): Promise<boolean> {
     // Only suppress instructions that are still present in model-visible history.
-    // A later access reloads them after compaction removes the original result.
-    const seenInstructions = new Set((session.instructionPaths ?? []).map(instructionPathKey));
+    // A later access reloads them after compaction, revert, or live removal clears them.
+    const seenInstructions = new Set((session.instructionPaths ?? []).map(logicalPathKey));
+    const startupCanonicalKeys = new Set((session.instructionPaths ?? []).map(instructionPathKey));
     for (const message of session.messages) {
-      if (message.role !== "tool") continue;
-      if (!Array.isArray(message.loadedInstructionPaths)) continue;
-      for (const instruction of message.loadedInstructionPaths) {
-        if (typeof instruction === "string") seenInstructions.add(instructionPathKey(instruction));
-      }
-    }
-    const collectInstructions = (targets: readonly string[], includeTarget = false): { text: string; paths: string[] } => {
-      const sections: string[] = [];
-      const paths: string[] = [];
-      const candidates: Array<{ path: string; text: string }> = [];
-      const pending = new Set(seenInstructions);
-      let remaining = 24_000;
-      for (const target of targets) {
-        for (const item of discoverNestedInstructions(session.workspace, target, true, includeTarget, pending)) {
-          const key = instructionPathKey(item.path);
-          if (pending.has(key)) continue;
-          pending.add(key);
-          candidates.push(item);
+      if (Array.isArray(message.removedInstructionPaths)) {
+        for (const removed of message.removedInstructionPaths) {
+          if (typeof removed === "string") seenInstructions.delete(logicalPathKey(removed));
         }
       }
-      for (const item of candidates) {
-        const heading = `Instructions from ${item.path}:\n`;
-        const available = remaining - heading.length - 2;
-        if (item.text.length > available) continue;
-        sections.push(`${heading}${item.text}`);
-        remaining -= heading.length + item.text.length + 2;
-        paths.push(item.path);
-        seenInstructions.add(instructionPathKey(item.path));
+      if (!Array.isArray(message.loadedInstructionPaths)) continue;
+      for (const instruction of message.loadedInstructionPaths) {
+        if (typeof instruction === "string") seenInstructions.add(logicalPathKey(instruction));
       }
-      // A single oversized instruction cannot fit in any future result; show a
-      // bounded prefix rather than repeatedly deferring the same operation.
-      if (sections.length === 0 && candidates.length > 0) {
-        const item = candidates[0]!;
-        const heading = `Instructions from ${item.path}:\n`;
-        const note = "\n...(instructions truncated to fit the context budget)";
-        const available = Math.max(0, remaining - heading.length - note.length - 2);
-        sections.push(`${heading}${item.text.slice(0, available)}${note}`);
-        paths.push(item.path);
-        seenInstructions.add(instructionPathKey(item.path));
+    }
+    const collectInstructions = (
+      targets: readonly string[],
+      includeTarget = false,
+    ): Array<{ path: string; directory: string; text: string; content: string }> => {
+      const discovered: Array<{ path: string; directory: string; text: string; content: string }> = [];
+      for (const target of targets) {
+        for (const item of discoverNestedInstructions(
+          session.workspace,
+          target,
+          true,
+          includeTarget,
+          seenInstructions,
+          undefined,
+          startupCanonicalKeys,
+        )) {
+          const key = logicalPathKey(item.path);
+          if (seenInstructions.has(key)) continue;
+          seenInstructions.add(key);
+          discovered.push({
+            path: item.path,
+            directory: item.directory,
+            text: `Instructions from: ${item.path}\n${item.text}`,
+            content: item.text,
+          });
+        }
       }
-      return { text: sections.join("\n\n"), paths };
+      return discovered;
     };
     let cancelledDuringTools = false;
     const returnedImages: Array<{ toolName: string; images: ToolAttachment[] }> = [];
+    const returnedInstructions: Array<{ path: string; directory: string; text: string; content: string }> = [];
+    const directlyReadInstructions: Array<{ path: string; directory: string; content: string }> = [];
+    const instructionMessage = (
+      entries: readonly { path: string; text: string }[],
+    ): WireMessage | undefined => {
+      if (entries.length === 0) return undefined;
+      return {
+        role: "user",
+        origin: "tool",
+        content: entries.map((entry) => entry.text).join("\n\n"),
+        loadedInstructionPaths: entries.map((entry) => entry.path),
+      };
+    };
     const imageMessage = (entries: Array<{ toolName: string; images: ToolAttachment[] }>): WireMessage | undefined => {
       const allImages = entries.flatMap((entry) => entry.images);
       if (allImages.length === 0) return undefined;
@@ -95,15 +107,81 @@ export class PromptToolBatchManager {
     const enrichOutcome = (call: LlmToolCall, outcome: ToolCallOutcome) => {
       if (enrichedOutcomes.has(outcome)) return;
       enrichedOutcomes.add(outcome);
-      if (!outcome.cancelled && outcome.instructionTargets !== undefined && ["read_file", "list_dir"].includes(call.name)) {
+      if (
+        !outcome.cancelled &&
+        outcome.instructionTargets !== undefined &&
+        ["read_file", "list_dir", "glob", "search_files"].includes(call.name)
+      ) {
         try {
-          const args = parseToolArguments(call.arguments);
-          const target = typeof args.path === "string" ? args.path : ".";
-          const guidance = collectInstructions([target, ...outcome.instructionTargets]);
-          if (guidance.paths.length > 0) {
-            const budget = Math.max(0, MAX_MODEL_OUTPUT_CHARS - guidance.text.length - 2);
-            outcome.output = `${truncateMiddle(outcome.output, budget)}\n\n${guidance.text}`;
-            outcome.loadedInstructionPaths = guidance.paths;
+          const targets: string[] = [];
+          let readArgs: Record<string, unknown> | undefined;
+          let directPath: string | undefined;
+          let isFullReadRequested = false;
+          let isFullReadOutput = false;
+          if (call.name === "read_file" || call.name === "list_dir") {
+            readArgs = parseToolArguments(call.arguments);
+            directPath = typeof readArgs.path === "string" ? readArgs.path : undefined;
+            targets.push(directPath ?? ".");
+          }
+          if (call.name === "read_file" && readArgs !== undefined) {
+            isFullReadRequested =
+              readArgs.cursor === undefined &&
+              readArgs.metadata_only !== true &&
+              readArgs.outline !== true &&
+              readArgs.symbol === undefined &&
+              readArgs.slices === undefined &&
+              readArgs.paths === undefined &&
+              (readArgs.offset === undefined ||
+                (typeof readArgs.offset === "number" && readArgs.offset <= 1)) &&
+              readArgs.limit === undefined;
+            const firstLine = outcome.output.split("\n", 1)[0] ?? "";
+            isFullReadOutput =
+              isFullReadRequested &&
+              /\(lines 1-(\d+) of \1, \d+ bytes\)$/u.test(firstLine) &&
+              !outcome.output.includes("...(output truncated");
+          }
+          targets.push(...outcome.instructionTargets);
+          // When a direct full read_file of an instruction file was clipped by read_file's output cap,
+          // include the target itself so the complete <=512 KiB guidance still reaches the model.
+          const clippedDirectInstructionRead =
+            call.name === "read_file" &&
+            directPath !== undefined &&
+            isInstructionFilename(directPath) &&
+            isFullReadRequested &&
+            !isFullReadOutput;
+          const discovered = collectInstructions(targets, clippedDirectInstructionRead);
+          if (discovered.length > 0) {
+            outcome.discoveredInstructions = discovered;
+          }
+          // When read_file reads a plain subfolder instruction file in full (no @-imports,
+          // no metadata_only/outline/slices/symbol/partial range, and not truncated),
+          // still track it for live updates without duplicating the text.
+          if (call.name === "read_file" && directPath !== undefined && isFullReadOutput && isInstructionFilename(directPath)) {
+            const logicalTarget = path.isAbsolute(directPath)
+              ? path.resolve(directPath)
+              : path.resolve(session.workspace.cwd, directPath);
+            const logicalKey = logicalPathKey(logicalTarget);
+            if (!seenInstructions.has(logicalKey)) {
+              const dir = path.dirname(logicalTarget);
+              const dirInstruction = readDirectoryInstruction(dir, {
+                workspace: session.workspace,
+              });
+              if (
+                dirInstruction.kind === "ok" &&
+                logicalPathKey(dirInstruction.file.path) === logicalKey
+              ) {
+                seenInstructions.add(logicalKey);
+                outcome.loadedInstructionPaths = [
+                  ...(outcome.loadedInstructionPaths ?? []),
+                  dirInstruction.file.path,
+                ];
+                directlyReadInstructions.push({
+                  path: dirInstruction.file.path,
+                  directory: dir,
+                  content: dirInstruction.file.content,
+                });
+              }
+            }
           }
         } catch (error) {
           host.debug?.(`Could not discover nested instructions: ${errorMessage(error)}`);
@@ -157,7 +235,6 @@ export class PromptToolBatchManager {
       if (requestConfig.sessionsLog) host.debug?.(`Performance: tool started session=${session.id} tool=${call.name} call=${call.id}`);
       try {
         const toolMetadata: ToolCallMetadata = {
-          beforeEdit: (descriptor) => collectInstructions((descriptor.locations ?? []).map((location) => location.path), true),
           turnFiles,
         };
         const output = await this.rt.toolRunner.runToolCall(
@@ -283,6 +360,11 @@ export class PromptToolBatchManager {
               savedSlots.splice(offset, 0, slot);
               session.messages.length = batchMessageStart;
               for (const savedSlot of savedSlots) session.messages.push(toolOutcomeMessage(batch.calls[savedSlot]!, outcomes[savedSlot]!));
+              const checkpointInstructions = instructionMessage([
+                ...returnedInstructions,
+                ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredInstructions ?? []),
+              ]);
+              if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
               const checkpointImages = imageMessage([
                 ...returnedImages,
                 ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
@@ -326,6 +408,9 @@ export class PromptToolBatchManager {
         const outcome = outcomes[index]!;
         enrichOutcome(call, outcome);
         session.messages.push(toolOutcomeMessage(call, outcome));
+        if (outcome.discoveredInstructions !== undefined && outcome.discoveredInstructions.length > 0) {
+          returnedInstructions.push(...outcome.discoveredInstructions);
+        }
         if (outcome.images.length > 0) {
           returnedImages.push({ toolName: call.name, images: outcome.images });
         }
@@ -360,10 +445,32 @@ export class PromptToolBatchManager {
         break;
       }
       if (batchIndex < batches.length - 1) {
+        const checkpointInstructions = instructionMessage(returnedInstructions);
         const checkpointImages = imageMessage(returnedImages);
+        if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
         if (checkpointImages !== undefined) session.messages.push(checkpointImages);
         await this.rt.core.persistSessionAsync(session, host);
         if (checkpointImages !== undefined) session.messages.pop();
+        if (checkpointInstructions !== undefined) session.messages.pop();
+      }
+    }
+    const finalInstructions = instructionMessage(returnedInstructions);
+    if (finalInstructions !== undefined) {
+      session.messages.push(finalInstructions);
+    }
+    if (returnedInstructions.length > 0 || directlyReadInstructions.length > 0) {
+      const tracked = session.loadedNestedInstructions ?? (session.loadedNestedInstructions = new Map());
+      for (const item of directlyReadInstructions) {
+        tracked.set(logicalPathKey(item.directory), {
+          directory: item.directory,
+          file: { path: item.path, content: item.content },
+        });
+      }
+      for (const item of returnedInstructions) {
+        tracked.set(logicalPathKey(item.directory), {
+          directory: item.directory,
+          file: { path: item.path, content: item.content },
+        });
       }
     }
     const finalImages = imageMessage(returnedImages);

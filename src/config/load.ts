@@ -142,6 +142,10 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     ...(webSearchProviders === undefined ? {} : { webSearchProviders }),
     allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
     dataDir,
+    instructions: pickStringList("instructions", raw, issues, [], {
+      allowJsonString: true,
+    }),
+    liveInstructionUpdates: pickBoolean("liveInstructionUpdates", raw, issues) ?? false,
     trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, [], {
       allowJsonString: true,
     }),
@@ -255,6 +259,8 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `serviceTier:        ${config.serviceTier ?? "(unset)"}`,
     `providerRouting:    ${config.providerRouting === undefined ? "(unset)" : Object.keys(config.providerRouting).join(", ") || "(empty object)"}`,
     `dataDir:            ${config.dataDir}`,
+    `instructions:       ${config.instructions?.join(", ") || "(none)"}`,
+    `liveInstructionUpdates: ${config.liveInstructionUpdates === true}`,
     `trustedExtensionDirs: ${config.trustedExtensionDirs?.join(", ") || "(none)"}`,
     `fullAccess:         ${config.fullAccess === true}`,
     `efficientMode:      ${config.efficientMode === true}`,

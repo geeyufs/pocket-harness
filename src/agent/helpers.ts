@@ -20,6 +20,14 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
   const publishStarts = options.manual === true || !hasMedia;
   const original = {
     model: session.model,
+    systemPrompt: session.systemPrompt,
+    instructionPaths: session.instructionPaths === undefined ? undefined : [...session.instructionPaths],
+    openingAmbientInstructions: session.openingAmbientInstructions?.map((file) => ({ ...file })),
+    ambientInstructions: session.ambientInstructions?.map((file) => ({ ...file })),
+    loadedNestedInstructions:
+      session.loadedNestedInstructions === undefined
+        ? undefined
+        : new Map([...session.loadedNestedInstructions.entries()].map(([k, v]) => [k, { directory: v.directory, file: v.file === undefined ? undefined : { ...v.file } }])),
     messages: [...session.messages],
     archivedMessages: [...session.archivedMessages],
     historySummary: session.historySummary,
@@ -52,6 +60,11 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
   return {
     host: stagedHost,
   async rollback(error) {
+      session.systemPrompt = original.systemPrompt;
+      session.instructionPaths = original.instructionPaths;
+      session.openingAmbientInstructions = original.openingAmbientInstructions;
+      session.ambientInstructions = original.ambientInstructions;
+      session.loadedNestedInstructions = original.loadedNestedInstructions;
       session.messages = original.messages;
       session.archivedMessages = original.archivedMessages;
       session.historySummary = original.historySummary;
@@ -111,7 +124,7 @@ function normalizeEditTargetKey(filePath: string): string {
 
 function isInstructionTargetPath(filePath: string): boolean {
   const base = NodePath.basename(filePath).toLowerCase();
-  return base === "agents.md" || base === "agents.override.md";
+  return base === "agents.md" || base === "agents.override.md" || base === "claude.md";
 }
 
 export function editPathsOverlap(existing: ReadonlySet<string>, next: readonly string[]): boolean {
@@ -433,9 +446,14 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
     const invalidKeys: Array<Exclude<keyof WireMessage, "role" | "content">> = [];
     if (msg.origin !== undefined && msg.origin !== "tool") invalidKeys.push("origin");
     if (msg.activeTurnSummary !== undefined && (msg.activeTurnSummary !== true || msg.role !== "assistant")) invalidKeys.push("activeTurnSummary");
+    if (msg.instructionUpdate !== undefined && msg.instructionUpdate !== true) invalidKeys.push("instructionUpdate");
     if (msg.loadedInstructionPaths !== undefined &&
         (!Array.isArray(msg.loadedInstructionPaths) || !msg.loadedInstructionPaths.every((entry) => typeof entry === "string"))) {
       invalidKeys.push("loadedInstructionPaths");
+    }
+    if (msg.removedInstructionPaths !== undefined &&
+        (!Array.isArray(msg.removedInstructionPaths) || !msg.removedInstructionPaths.every((entry) => typeof entry === "string"))) {
+      invalidKeys.push("removedInstructionPaths");
     }
     if (msg.skillOutputLength !== undefined && (!Number.isSafeInteger(msg.skillOutputLength) || msg.skillOutputLength < 0)) {
       invalidKeys.push("skillOutputLength");

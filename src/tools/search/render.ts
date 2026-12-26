@@ -264,6 +264,9 @@ export function renderSearchResults(run: SearchRunContext): ToolResult {
     return {
       output,
       isError: false,
+      ...(run.progress.searchedRoots.length > 0
+        ? { instructionTargets: [...new Set(run.progress.searchedRoots)] }
+        : {}),
       rawOutput: {
         ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
         matches: 0,
@@ -325,9 +328,13 @@ export function renderSearchResults(run: SearchRunContext): ToolResult {
     }
     const finalCountInfo = buildSearchIncompleteInfo(countBudgeted.outputBudgetTruncated);
     const emittedCounts = shownCounts.slice(0, countBudgeted.emittedBlocks);
+    const countInstructionTargets = [
+      ...new Set([...run.progress.searchedRoots, ...emittedCounts.map((entry) => entry.path)]),
+    ];
     return {
       output: countBudgeted.text,
       isError: false,
+      ...(countInstructionTargets.length > 0 ? { instructionTargets: countInstructionTargets } : {}),
       rawOutput: {
         ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
         matches: totalCountMatches,
@@ -635,9 +642,20 @@ export function renderSearchResults(run: SearchRunContext): ToolResult {
     outputMode === "content"
       ? formatSearchRawOutputText(searchEntries.filter((entry) => "selectedIndices" in entry), finalInfo.notes)
       : boundRawOutputText(budgeted.text);
+  const emittedMatchedTargets =
+    outputMode === "files"
+      ? matchedFiles.slice(0, budgeted.emittedBlocks)
+      : outputMode === "matches"
+        ? spanBlocks.slice(0, budgeted.emittedBlocks).map((block) => block.span.path)
+        : finalBlockEntryIndices
+            .slice(0, budgeted.emittedBlocks)
+            .map((entryIdx) => searchEntries[entryIdx]?.relative)
+            .filter((entry): entry is string => entry !== undefined);
+  const searchInstructionTargets = [...new Set([...run.progress.searchedRoots, ...emittedMatchedTargets])];
   return {
     output: budgeted.text,
     isError: false,
+    ...(searchInstructionTargets.length > 0 ? { instructionTargets: searchInstructionTargets } : {}),
     rawOutput: {
       ...(multiPath ? { paths: resolvedPaths } : { path: singleSearchPath }),
       matches: budgeted.emittedMatches,

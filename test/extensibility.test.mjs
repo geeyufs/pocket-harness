@@ -222,7 +222,7 @@ test("nested AGENTS files, skills, and the skill tool work", async () => {
   }
 });
 
-test("nested instructions follow accessed paths and reload when removed from history", async () => {
+test("nested instructions follow accessed paths in a separate message and reload when removed from history", async () => {
   const root = tempDir("nested-agent");
   const data = tempDir("nested-agent-data");
   writeFile(root, "AGENTS.md", "Root rules.");
@@ -233,7 +233,8 @@ test("nested instructions follow accessed paths and reload when removed from his
   writeFile(root, "other/AGENTS.md", "Unrelated rules.");
   const model = await startScriptedModel((body) => {
     const current = lastUserText(body);
-    const toolCount = body.messages.slice(body.messages.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "tool").length;
+    const lastRealUser = body.messages.findLastIndex((m) => m.role === "user" && !messageText(m).startsWith("Instructions from:"));
+    const toolCount = body.messages.slice(lastRealUser + 1).filter((m) => m.role === "tool").length;
     if (toolCount === 0) return { toolCalls: [
       { id: `${current}-a`, name: "read_file", arguments: JSON.stringify({ path: "src/deep/a.txt" }) },
       { id: `${current}-b`, name: "read_file", arguments: JSON.stringify({ path: "src/deep/b.txt" }) },
@@ -245,23 +246,27 @@ test("nested instructions follow accessed paths and reload when removed from his
     const session = await core.newSession(root);
     assert.match(session.systemPrompt, /Root rules\./u);
     assert.doesNotMatch(session.systemPrompt, /Source rules|Deep rules|Unrelated rules/u);
+    assert.match(session.systemPrompt, /src\/AGENTS\.md/u);
+    assert.match(session.systemPrompt, /src\/deep\/AGENTS\.md/u);
     const host = makeHost([]);
     await core.prompt(session, { text: "first" }, host, new AbortController().signal);
-    let outputs = model.calls[1].messages.filter((m) => m.role === "tool").map(messageText).join("\n");
-    assert.equal((outputs.match(/Source rules\./gu) ?? []).length, 1);
-    assert.equal((outputs.match(/Deep rules\./gu) ?? []).length, 1);
-    assert.doesNotMatch(outputs, /Unrelated rules/u);
+    const toolOutputs = model.calls[1].messages.filter((m) => m.role === "tool").map(messageText).join("\n");
+    assert.doesNotMatch(toolOutputs, /Source rules|Deep rules/u);
+    const firstTurnMessages = model.calls[1].messages.map(messageText).join("\n");
+    assert.equal((firstTurnMessages.match(/Source rules\./gu) ?? []).length, 1);
+    assert.equal((firstTurnMessages.match(/Deep rules\./gu) ?? []).length, 1);
+    assert.doesNotMatch(firstTurnMessages, /Unrelated rules/u);
     const loaded = await core.loadSessionAsync(session.id, undefined, undefined, undefined, { persist: false });
     const beforeReload = model.calls.length;
     await core.prompt(loaded, { text: "second" }, host, new AbortController().signal);
-    outputs = model.calls[beforeReload + 1].messages.slice(-2).map(messageText).join("\n");
-    assert.doesNotMatch(outputs, /Source rules|Deep rules/u);
-    loaded.messages = loaded.messages.filter((m) => m.role !== "tool" || !m.loadedInstructionPaths?.length);
+    const secondTurnTail = model.calls[beforeReload + 1].messages.slice(-3).map(messageText).join("\n");
+    assert.doesNotMatch(secondTurnTail, /Source rules|Deep rules/u);
+    loaded.messages = loaded.messages.filter((m) => !m.loadedInstructionPaths?.length);
     const beforePruned = model.calls.length;
     await core.prompt(loaded, { text: "third" }, host, new AbortController().signal);
-    outputs = model.calls[beforePruned + 1].messages.slice(-2).map(messageText).join("\n");
-    assert.match(outputs, /Source rules\./u);
-    assert.match(outputs, /Deep rules\./u);
+    const thirdTurnTail = model.calls[beforePruned + 1].messages.slice(-3).map(messageText).join("\n");
+    assert.match(thirdTurnTail, /Source rules\./u);
+    assert.match(thirdTurnTail, /Deep rules\./u);
   } finally {
     await model.close();
     removeDir(root);
@@ -289,13 +294,14 @@ test("additional workspace roots load parent guidance once and discover only dee
   }
 });
 
-test("read_file loads nested instructions without trusting tool text or emitting another ACP completion, while search_files does not dump them", async () => {
+test("search_files and read_file load nested instructions cleanly in a separate message without trusting tool text or duplicating", async () => {
   const root = tempDir("instruction-search");
   const data = tempDir("instruction-search-data");
   writeFile(root, "src/AGENTS.md", "Follow source rules.");
   writeFile(root, "src/deep/a.txt", "needle in the file");
   const model = await startScriptedModel((body) => {
-    const toolCount = body.messages.slice(body.messages.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "tool").length;
+    const lastRealUser = body.messages.findLastIndex((m) => m.role === "user" && !messageText(m).startsWith("Instructions from:"));
+    const toolCount = body.messages.slice(lastRealUser + 1).filter((m) => m.role === "tool").length;
     if (toolCount === 0) return { toolCalls: [{ id: "search", name: "search_files", arguments: JSON.stringify({ pattern: "needle", literal: true }) }] };
     if (toolCount === 1) return { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "src/deep/a.txt" }) }] };
     return { content: "done" };
@@ -309,12 +315,13 @@ test("read_file loads nested instructions without trusting tool text or emitting
     await core.prompt(session, { text: "find it" }, makeHost(events), new AbortController().signal);
     const searchResult = model.calls[1].messages.find((m) => m.tool_call_id === "search");
     assert.doesNotMatch(searchResult.content, /Follow source rules\./u);
-    assert.equal(session.messages.find((m) => m.tool_call_id === "search").loadedInstructionPaths, undefined);
+    const instructionMessages = session.messages.filter((m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.loadedInstructionPaths));
+    assert.equal(instructionMessages.length, 1);
+    assert.match(messageText(instructionMessages[0]), /Follow source rules\./u);
+    assert.equal(instructionMessages[0].loadedInstructionPaths.length, 1);
+    // Subsequent read_file does not re-inject already-loaded nested instructions.
     const readResult = model.calls[2].messages.find((m) => m.tool_call_id === "read");
-    assert.match(readResult.content, /Follow source rules\./u);
-    assert.equal(readResult.loadedInstructionPaths, undefined);
-    const stored = session.messages.find((m) => m.tool_call_id === "read");
-    assert.equal(stored.loadedInstructionPaths.length, 1);
+    assert.doesNotMatch(readResult.content, /Follow source rules\./u);
     const updates = events.filter((event) => event.type === "tool_call_update" && event.toolCallId === "read" && event.status === "completed");
     assert.equal(updates.length, 1);
     assert.doesNotMatch(JSON.stringify(updates), /Follow source rules|Pocket instruction path/u);
@@ -325,34 +332,37 @@ test("read_file loads nested instructions without trusting tool text or emitting
   }
 });
 
-test("instruction budget keeps fitting files intact and reloads files skipped by broad glob", async () => {
+test("large nested instruction files up to 512 KiB load intact without truncation on read_file and glob", async () => {
   const root = tempDir("instruction-budget-fairness");
   const data = tempDir("instruction-budget-fairness-data");
   writeFile(root, "a/AGENTS.md", "A".repeat(15000) + " END-PARENT");
   writeFile(root, "a/deep/AGENTS.md", "short child rule");
   writeFile(root, "a/deep/file.txt", "first");
-  writeFile(root, "b/AGENTS.md", "B".repeat(10000) + " END-B");
+  writeFile(root, "b/AGENTS.md", "B".repeat(15000) + " END-B");
   writeFile(root, "b/file.txt", "second");
   const model = await startScriptedModel((body) => {
     const user = lastUserText(body);
-    const results = body.messages.slice(body.messages.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "tool");
+    const lastRealUser = body.messages.findLastIndex((m) => m.role === "user" && !messageText(m).startsWith("Instructions from:"));
+    const results = body.messages.slice(lastRealUser + 1).filter((m) => m.role === "tool");
     if (results.length === 0) return { toolCalls: [{ id: `${user}-first`, name: user === "direct" ? "read_file" : "glob", arguments: JSON.stringify(user === "direct" ? { path: "a/deep/file.txt" } : { pattern: "**/*.txt" }) }] };
-    if (user === "broad" && results.length === 1) return { toolCalls: [{ id: "target-b", name: "read_file", arguments: JSON.stringify({ path: "b/file.txt" }) }] };
     return { content: "done" };
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const direct = await core.newSession(root);
     await core.prompt(direct, { text: "direct" }, makeHost([]), new AbortController().signal);
-    const result = model.calls[1].messages.find((m) => m.tool_call_id === "direct-first").content;
-    assert.match(result, /END-PARENT/u);
-    assert.match(result, /short child rule/u);
-    assert.doesNotMatch(result, /instructions truncated/u);
+    const directTool = model.calls[1].messages.find((m) => m.tool_call_id === "direct-first").content;
+    assert.doesNotMatch(directTool, /END-PARENT|short child rule/u);
+    const directInstruction = model.calls[1].messages.at(-1).content;
+    assert.match(directInstruction, /END-PARENT/u);
+    assert.match(directInstruction, /short child rule/u);
+    assert.doesNotMatch(directInstruction, /instructions truncated/u);
     const before = model.calls.length;
     const broad = await core.newSession(root);
     await core.prompt(broad, { text: "broad" }, makeHost([]), new AbortController().signal);
-    const afterTarget = model.calls[before + 2].messages.find((m) => m.tool_call_id === "target-b").content;
-    assert.match(afterTarget, /END-B/u);
+    const broadInstruction = model.calls[before + 1].messages.at(-1).content;
+    assert.match(broadInstruction, /END-PARENT/u);
+    assert.match(broadInstruction, /END-B/u);
   } finally {
     await model.close();
     removeDir(root);
@@ -360,28 +370,19 @@ test("instruction budget keeps fitting files intact and reloads files skipped by
   }
 });
 
-test("broad glob does not read or dump nested instruction files", async () => {
+test("glob delivers nested instructions cleanly in a separate message without modifying glob output", async () => {
   const root = tempDir("instruction-glob-reads");
   const data = tempDir("instruction-glob-reads-data");
   writeFile(root, "src/AGENTS.md", "source instructions");
-  for (let i = 0; i < 30; i++) writeFile(root, `src/file${i}.txt`, "text");
+  for (let i = 0; i < 5; i++) writeFile(root, `src/file${i}.txt`, "text");
   const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.txt" }) }] });
-  const original = fsBuiltin.readFileSync;
-  let reads = 0;
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = await core.newSession(root);
-    fsBuiltin.readFileSync = function (file, ...args) {
-      if (typeof file === "string" && path.resolve(file).toLowerCase() === path.join(root, "src/AGENTS.md").toLowerCase()) reads++;
-      return original.call(this, file, ...args);
-    };
-    syncBuiltinESMExports();
     await core.prompt(session, { text: "glob" }, makeHost([]), new AbortController().signal);
-    assert.equal(reads, 0);
     assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /source instructions/u);
+    assert.match(model.calls[1].messages.at(-1).content, /source instructions/u);
   } finally {
-    fsBuiltin.readFileSync = original;
-    syncBuiltinESMExports();
     await model.close();
     removeDir(root);
     removeDir(data);
@@ -443,7 +444,7 @@ test("an oversized startup instruction is not repeatedly injected or used to def
   }
 });
 
-test("read_file loads nested instructions and pruned tool output clears their provenance while glob stays clean", async () => {
+test("glob and read_file share nested instruction deduplication and pruning tool outputs preserves separate instruction messages", async () => {
   const root = tempDir("instruction-glob");
   const data = tempDir("instruction-glob-data");
   writeFile(root, "src/AGENTS.md", "Source guidance. " + "x".repeat(1000));
@@ -459,11 +460,12 @@ test("read_file loads nested instructions and pruned tool output clears their pr
     const session = await core.newSession(root);
     await core.prompt(session, { text: "find files" }, makeHost([]), new AbortController().signal);
     assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /Source guidance/u);
-    assert.equal(session.messages.find((m) => m.tool_call_id === "glob").loadedInstructionPaths, undefined);
-    assert.match(model.calls[2].messages.find((m) => m.tool_call_id === "read").content, /Source guidance/u);
-    assert.equal(session.messages.find((m) => m.tool_call_id === "read").loadedInstructionPaths.length, 1);
-    assert.equal(core.pruneOldToolOutputs(session, 0, [], { protectTokens: 0, minSavingsTokens: 0 }), true);
-    assert.equal(session.messages.find((m) => m.tool_call_id === "read").loadedInstructionPaths, undefined);
+    assert.match(model.calls[1].messages.at(-1).content, /Source guidance/u);
+    const instructionMessages = session.messages.filter((m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.loadedInstructionPaths));
+    assert.equal(instructionMessages.length, 1);
+    assert.equal(instructionMessages[0].loadedInstructionPaths.length, 1);
+    // Subsequent read_file does not duplicate the already-loaded nested instruction.
+    assert.doesNotMatch(model.calls[2].messages.find((m) => m.tool_call_id === "read").content, /Source guidance/u);
   } finally {
     await model.close();
     removeDir(root);
@@ -471,21 +473,22 @@ test("read_file loads nested instructions and pruned tool output clears their pr
   }
 });
 
-test("edits wait for scoped instructions, then succeed on retry", async () => {
+test("edits in subfolders succeed directly without failing while subfolder instruction paths are listed at startup", async () => {
   const root = tempDir("instruction-edit");
   const data = tempDir("instruction-edit-data");
   writeFile(root, "src/AGENTS.md", "Review source instructions first.");
   writeFile(root, "src/a.txt", "before");
   const model = await startScriptedModel((body) => {
     const results = body.messages.filter((m) => m.role === "tool");
-    if (results.length < 2) return { toolCalls: [{ id: `edit-${results.length}`, name: "edit_file", arguments: JSON.stringify({ path: "src/a.txt", old_string: "before", new_string: "after" }) }] };
+    if (results.length < 1) return { toolCalls: [{ id: "edit-0", name: "edit_file", arguments: JSON.stringify({ path: "src/a.txt", old_string: "before", new_string: "after" }) }] };
     return { content: "done" };
   });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = await core.newSession(root);
+    assert.match(session.systemPrompt, /src\/AGENTS\.md/u);
     await core.prompt(session, { text: "edit it" }, makeHost([]), new AbortController().signal);
-    assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "edit-0").content, /Review source instructions first/u);
+    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "edit-0").content, /retry the tool call/u);
     assert.equal(fs.readFileSync(path.join(root, "src/a.txt"), "utf8"), "after");
   } finally {
     await model.close();
@@ -494,7 +497,7 @@ test("edits wait for scoped instructions, then succeed on retry", async () => {
   }
 });
 
-test("instruction discovery stops at git roots, handles case, and blocks escaping symlinks", (t) => {
+test("instruction discovery stops at git roots, handles case, and follows linked instruction symlinks", (t) => {
   const root = tempDir("instruction-boundaries");
   try {
     writeFile(root, "AGENTS.md", "outside the repo");
@@ -521,31 +524,30 @@ test("instruction discovery stops at git roots, handles case, and blocks escapin
       if (error.code === "EPERM" || error.code === "EACCES") { t.diagnostic("Symlink creation is unavailable on this host"); return; }
       throw error;
     }
-    assert.doesNotMatch(buildSystemPrompt(workspace), /outside the repo/u);
-    writeFile(root, "repo/other/AGENTS.md", "unrelated sibling rules");
+    assert.match(buildSystemPrompt(workspace), /outside the repo/u);
+    writeFile(root, "repo/other/AGENTS.md", "shared sibling rules");
     fs.unlinkSync(path.join(root, "repo/src/AGENTS.md"));
     fs.symlinkSync(path.join(root, "repo/other/AGENTS.md"), path.join(root, "repo/src/AGENTS.md"), "file");
-    assert.doesNotMatch(discoverNestedInstructions(workspace, "src/file.txt", true).map((item) => item.text).join("\n"), /unrelated sibling rules/u);
+    assert.match(discoverNestedInstructions(workspace, "src/file.txt", true).map((item) => item.text).join("\n"), /shared sibling rules/u);
   } finally {
     removeDir(root);
   }
 });
 
-test("additional root instructions omitted at startup load on access", async () => {
+test("additional root instructions load in full at startup without a 24k cutoff", async () => {
   const root = tempDir("instruction-budget");
   const data = tempDir("instruction-budget-data");
-  writeFile(root, "AGENTS.md", "x".repeat(24000));
+  writeFile(root, "AGENTS.md", "x".repeat(25000));
   writeFile(root, "packages/AGENTS.md", "extra parent rules");
   writeFile(root, "packages/app/AGENTS.md", "extra root rules");
   writeFile(root, "packages/app/file.txt", "text");
-  const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "packages/app/file.txt" }) }] });
+  const model = await startScriptedModel(() => ({ content: "done" }));
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = await core.newSession(root, [path.join(root, "packages/app")]);
-    assert.doesNotMatch(session.systemPrompt, /extra (root|parent) rules/u);
-    await core.prompt(session, { text: "read" }, makeHost([]), new AbortController().signal);
-    assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "read").content, /extra root rules/u);
-    assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "read").content, /extra parent rules/u);
+    assert.match(session.systemPrompt, /extra parent rules/u);
+    assert.match(session.systemPrompt, /extra root rules/u);
+    assert.doesNotMatch(session.systemPrompt, /AGENTS\.md instructions truncated/u);
   } finally {
     await model.close();
     removeDir(root);
@@ -2506,8 +2508,7 @@ test("edits to separate files run in parallel while same-file, AGENTS.md, and ho
     assert.equal(fs.readFileSync(path.join(workspace, "AGENTS.md"), "utf8"), "rule");
     const ag2Result = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "ag2");
     assert.ok(ag2Result);
-    assert.match(ag2Result.content, /Instructions must be considered before this edit/);
-    assert.equal(fs.existsSync(path.join(workspace, "d.txt")), false);
+    assert.equal(fs.readFileSync(path.join(workspace, "d.txt"), "utf8"), "after-agents");
   } finally {
     await model.close();
     removeDir(workspace);

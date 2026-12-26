@@ -2,7 +2,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { compareEntryNames, compileGlobPatterns, DIR_PREFETCH_WINDOW, type GitIgnoreWalkOptions, GlobLimitError, type GlobMatcher, type IgnoreRule, toPosix, type WorkspaceFileEntry } from "./glob.js";
 
-function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
+function parseIgnoreFile(
+  text: string,
+  base: string,
+  options?: { skipInvalidPatterns?: boolean },
+): IgnoreRule[] {
   const rules: IgnoreRule[] = [];
   for (const rawLine of text.replace(/\r\n/gu, "\n").split("\n")) {
     if (rawLine.length === 0 || rawLine.startsWith("#")) continue;
@@ -39,7 +43,7 @@ function parseIgnoreFile(text: string, base: string): IgnoreRule[] {
     try {
       regex = compileGlobPatterns([anchored || hasSlash ? line : `**/${line}`]);
     } catch (error) {
-      if (error instanceof GlobLimitError) throw error;
+      if (error instanceof GlobLimitError && options?.skipInvalidPatterns !== true) throw error;
       continue;
     }
     rules.push({ base, regex, dirOnly, negated });
@@ -74,19 +78,27 @@ async function readRulesForDirectory(
   return await readIgnoreFile(path.join(directory, ".gitignore"), base);
 }
 
-export function readIgnoreFileSync(filePath: string, base: string): IgnoreRule[] {
+export function readIgnoreFileSync(
+  filePath: string,
+  base: string,
+  options?: { skipInvalidPatterns?: boolean },
+): IgnoreRule[] {
   try {
     const text = fs.readFileSync(filePath, "utf8");
-    return parseIgnoreFile(text, base);
+    return parseIgnoreFile(text, base, options);
   } catch (error) {
-    if (error instanceof GlobLimitError) throw error;
+    if (error instanceof GlobLimitError && options?.skipInvalidPatterns !== true) throw error;
     return [];
   }
 }
 
-export function readRulesForDirectorySync(directory: string, base: string): IgnoreRule[] {
+export function readRulesForDirectorySync(
+  directory: string,
+  base: string,
+  options?: { skipInvalidPatterns?: boolean },
+): IgnoreRule[] {
   // .gitignore in the directory has precedence over .git/info/exclude.
-  return readIgnoreFileSync(path.join(directory, ".gitignore"), base);
+  return readIgnoreFileSync(path.join(directory, ".gitignore"), base, options);
 }
 
 export function isIgnored(rules: readonly IgnoreRule[], relativePath: string, isDirectory: boolean): boolean {

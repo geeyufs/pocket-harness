@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import type { ToolContext, ToolResult } from "../../types.js";
-import { boundRawOutputText, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES } from "../common.js";
+import { boundRawOutputText, errorMessage, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES } from "../common.js";
 import { deleteCachedWebPage, getCachedWebPage, setCachedWebPage, WEB_CACHE_TTL_MS, type CachedWebPage } from "./cache.js";
 import {
   detectJsRequiredPage,
@@ -9,7 +9,7 @@ import {
   htmlToPlainText,
   parseWebFetchArgs,
 } from "./html.js";
-import { executeWebHttpRequest, parseContentType } from "./http.js";
+import { executeWebHttpRequest, parseContentType, WebHttpError } from "./http.js";
 
 const DEFAULT_FETCH_PAGE_CHARS = 44_000;
 const SEARCH_CONTEXT_BEFORE = 140;
@@ -660,4 +660,42 @@ export async function toolWebFetch(
       output: boundRawOutputText(output),
     },
   };
+}
+
+export type FetchInstructionUrlResult =
+  | { kind: "ok"; text: string }
+  | { kind: "missing" }
+  | { kind: "oversized" }
+  | { kind: "error"; message: string };
+
+export async function fetchInstructionUrl(
+  url: string,
+  options: {
+    timeoutMs: number;
+    allowLocal?: boolean;
+    maxBytes?: number;
+    signal?: AbortSignal;
+  },
+): Promise<FetchInstructionUrlResult> {
+  const signal = options.signal ?? new AbortController().signal;
+  const maxBytes = options.maxBytes ?? 512 * 1024;
+  try {
+    const response = await executeWebHttpRequest({
+      url,
+      timeoutMs: options.timeoutMs,
+      signal,
+      allowLocal: options.allowLocal === true,
+      headers: { Accept: "text/markdown, text/plain;q=0.9, */*;q=0.5" },
+      binaryMode: "text_only",
+    });
+    if (response.truncated || response.tooLarge || Buffer.byteLength(response.text, "utf8") > maxBytes) {
+      return { kind: "oversized" };
+    }
+    return { kind: "ok", text: response.text };
+  } catch (error) {
+    if (error instanceof WebHttpError && (error.status === 404 || error.status === 410)) {
+      return { kind: "missing" };
+    }
+    return { kind: "error", message: errorMessage(error) };
+  }
 }

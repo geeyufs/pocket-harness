@@ -1,6 +1,7 @@
 import type { HarnessConfig, ReasoningEffort } from "../config.js";
 import type { CompactionMetadata, LoadedSkillRef } from "../context.js";
 import type { HookDefinition, PluginTool, SkillInfo } from "../extensibility.js";
+import type { InstructionFile } from "../instructions.js";
 import { LlmError, isContextOverflowError, isOutputLimitError, type LlmToolCall } from "../llm.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
 import type { PendingGitPreview, ShellJobManager } from "../tools.js";
@@ -97,6 +98,9 @@ export interface SessionCheckpoint {
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
   discoveredSkills?: SkillInfo[];
+  openingAmbientInstructions?: InstructionFile[];
+  ambientInstructions?: InstructionFile[];
+  loadedNestedInstructions?: Array<[string, { directory: string; file: InstructionFile | undefined }]>;
 }
 
 export interface HookOutcome {
@@ -122,7 +126,6 @@ export interface ToolCallMetadata {
   loadedInstructionPaths?: string[];
   skillOutputLength?: number;
   pausedForPreview?: boolean;
-  beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] };
   turnFiles?: TurnFileRecorder;
 }
 
@@ -133,6 +136,7 @@ export interface ToolCallOutcome {
   pausedForPreview?: boolean;
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
+  discoveredInstructions?: Array<{ path: string; directory: string; text: string; content: string }>;
   skillOutputLength?: number;
 }
 
@@ -166,6 +170,11 @@ export interface AgentSession {
   workspace: Workspace;
   systemPrompt: string;
   instructionPaths?: string[];
+  openingAmbientInstructions?: InstructionFile[];
+  ambientInstructions?: InstructionFile[];
+  loadedNestedInstructions?: Map<string, { directory: string; file: InstructionFile | undefined }>;
+  remoteInstructionCache?: Map<string, InstructionFile>;
+  remoteInstructionUrlsKey?: string;
   createdAt: string;
   updatedAt: string;
   title?: string;

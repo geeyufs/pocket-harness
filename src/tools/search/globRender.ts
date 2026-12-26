@@ -18,6 +18,7 @@ export interface GlobRenderInput {
   displayRoot: string;
   multiPath: boolean;
   resolvedPaths: string[];
+  searchedPaths: string[];
   singleStartPath: string;
   matchedItems: GlobMatchedItem[];
   formatGlobLine: (item: GlobMatchedItem) => string;
@@ -51,7 +52,7 @@ export function renderGlobResults(input: GlobRenderInput): ToolResult {
   let { skippedNoisy } = input;
   const {
     pattern, entryType, sort, isSortedGlob, limit, showStats, needsLines,
-    cursor, cursorRootKey, globQueryKey, displayRoot, multiPath, resolvedPaths,
+    cursor, cursorRootKey, globQueryKey, displayRoot, multiPath, resolvedPaths, searchedPaths,
     singleStartPath, matchedItems, formatGlobLine, resultLimitHit, timedOut,
     walkFileLimitHit, walkTruncated, visitedFiles, maxVisitedFiles,
     searchTimeBudgetMs, skippedUnreadable,
@@ -198,6 +199,7 @@ export function renderGlobResults(input: GlobRenderInput): ToolResult {
     return {
       output,
       isError: false,
+      ...(searchedPaths.length > 0 ? { instructionTargets: [...new Set(searchedPaths)] } : {}),
       rawOutput: {
         pattern,
         ...(multiPath ? { paths: resolvedPaths } : { path: singleStartPath }),
@@ -386,9 +388,11 @@ export function renderGlobResults(input: GlobRenderInput): ToolResult {
   const finalInfo = buildGlobIncompleteInfo(budgeted.outputBudgetTruncated, finalCursor);
   const emittedItems = matchedItems.slice(0, budgeted.emittedBlocks);
   const finalStats = computeStatsFooter(emittedItems.length);
+  const instructionTargets = [...new Set([...searchedPaths, ...emittedItems.map((item) => item.display)])];
   return {
     output: budgeted.text,
     isError: false,
+    ...(instructionTargets.length > 0 ? { instructionTargets } : {}),
     rawOutput: {
       pattern,
       ...(multiPath ? { paths: resolvedPaths } : { path: singleStartPath }),

@@ -163,6 +163,8 @@ export interface HarnessConfig {
   webSearchProviders?: WebSearchProviderConfig[];
   allowLocalWebRequests?: boolean;
   dataDir: string;
+  instructions?: string[];
+  liveInstructionUpdates?: boolean;
   trustedExtensionDirs?: string[];
   fullAccess?: boolean;
   efficientMode?: boolean;

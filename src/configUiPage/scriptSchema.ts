@@ -340,6 +340,8 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       defaultOpen: false,
       fields: [
         { key: "dataDir", label: "Session Data Folder", type: "text", placeholder: "Default home folder", help: "Folder where saved conversations and transcripts are stored." },
+        { key: "instructions", label: "Extra Instruction Sources", type: "tag-list", placeholder: "Path, glob, or URL (e.g. docs/*.md, ~/rules.md, https://...)", addLabel: "Add source", help: "Additional instruction files, glob patterns, or HTTP(S) URLs loaded alongside AGENTS.md and CLAUDE.md." },
+        { key: "liveInstructionUpdates", label: "Live Instruction Updates", type: "boolean", defaultVal: false, help: "Detect edits to global, project, and configured instruction files mid-conversation and send incremental updates without rebuilding the opening prompt. Off by default." },
         { key: "trustedExtensionDirs", label: "Trusted Extension Folders", type: "tag-list", placeholder: "Folder path (e.g. C:\\Users\\...\\repo)", addLabel: "Add folder", help: "Workspace folders whose plugins and hooks load automatically without asking." },
         { key: "fullAccess", label: "Full Access", type: "boolean", defaultVal: false, help: "Auto-approve edits, shell, web fetches, MCP tools, and plugin tools and allow file tools outside workspace roots. Untrusted workspace plugins and hooks still require approval." },
         { key: "debug", label: "Debug Logging", type: "boolean", defaultVal: false, help: "Write app startup, model catalog, MCP, and ACP transport diagnostics to debug.log in the session data folder." },

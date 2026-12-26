@@ -166,20 +166,6 @@ export class ToolRunnerManager {
     });
 
     if (
-      descriptor.kind === "edit" &&
-      (PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) || FILE_OPERATION_TOOLS.has(descriptor.name) ||
-        descriptor.name === "restore_turn") &&
-      toolMetadata?.beforeEdit !== undefined
-    ) {
-      const guidance = toolMetadata.beforeEdit(descriptor);
-      if (guidance.paths.length > 0) {
-        toolMetadata.loadedInstructionPaths = guidance.paths;
-        await host.emit({ type: "tool_call_update", toolCallId: call.id, status: "failed", content: textUpdate("Instructions loaded. Review them before retrying this edit.") });
-        return `Instructions must be considered before this edit. Review them and retry the tool call.\n\n${guidance.text}`;
-      }
-    }
-
-    if (
       descriptor.name === "ask_user" ||
       descriptor.name === "update_todos" ||
       SUBAGENT_TOOL_NAME_SET.has(descriptor.name)

@@ -1,6 +1,17 @@
+import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
 import { formatPostCompactionLiveState, withConversationSummary } from "../context.js";
+import {
+  collectAmbientInstructions,
+  fetchConfiguredRemoteInstructions,
+  isDirectoryWithinWorkspace,
+  isInstructionUrl,
+  logicalPathKey,
+  readDirectoryInstruction,
+  renderInstructionUpdate,
+  type InstructionFile,
+} from "../instructions.js";
 import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, sentRequestModel, streamChatCompletion, toolCallsToWire, type LlmResult } from "../llm.js";
 import { writeTokenLog } from "../debugLog.js";
 import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
@@ -131,6 +142,7 @@ export class PromptRunner {
         let result: LlmResult | undefined;
         let overflowRecoveries = 0;
         let localRequestTokens = 0;
+        let remoteRefreshedThisStep = false;
         let chainFallbackUsed = false;
         let chainFallbackWasGeneric = false;
         let reasoningIncludeFallbackUsed = false;
@@ -148,6 +160,122 @@ export class PromptRunner {
           await this.rt.autoCompaction.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
           if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
           throwIfAborted(signal);
+          if (requestConfig.liveInstructionUpdates === true) {
+            const remoteUrls = (requestConfig.instructions ?? [])
+              .map((entry) => entry.trim())
+              .filter(isInstructionUrl);
+            const currentRemoteUrlsKey = JSON.stringify(remoteUrls);
+            if (
+              remoteUrls.length > 0 &&
+              ((!remoteRefreshedThisStep && stepNumber === 0) ||
+                currentRemoteUrlsKey !== session.remoteInstructionUrlsKey)
+            ) {
+              remoteRefreshedThisStep = true;
+              session.remoteInstructionCache = await fetchConfiguredRemoteInstructions(
+                requestConfig.instructions,
+                {
+                  allowLocalWebRequests: requestConfig.allowLocalWebRequests === true,
+                  previousCache: session.remoteInstructionCache,
+                  signal,
+                  debug: host.debug,
+                },
+              );
+              session.remoteInstructionUrlsKey = currentRemoteUrlsKey;
+            } else if (remoteUrls.length === 0 && currentRemoteUrlsKey !== session.remoteInstructionUrlsKey) {
+              session.remoteInstructionCache = new Map();
+              session.remoteInstructionUrlsKey = currentRemoteUrlsKey;
+            }
+
+            const rescanned = collectAmbientInstructions(session.workspace, {
+              dataDir: requestConfig.dataDir,
+              ...(requestConfig.instructions === undefined ? {} : { instructions: requestConfig.instructions }),
+              ...(session.remoteInstructionCache === undefined
+                ? {}
+                : { remoteInstructions: [...session.remoteInstructionCache.values()] }),
+              debug: host.debug,
+            });
+            if (rescanned.available) {
+              const update = renderInstructionUpdate(session.ambientInstructions ?? [], rescanned.files);
+              if (update !== undefined) {
+                session.ambientInstructions = rescanned.files;
+                session.instructionPaths = rescanned.files.map((file) => file.path);
+                session.messages.push({
+                  role: "user",
+                  origin: "tool",
+                  instructionUpdate: true,
+                  content: update,
+                });
+              }
+            }
+
+            // Also check active subfolder instructions inside the current workspace.
+            if (session.loadedNestedInstructions !== undefined && session.loadedNestedInstructions.size > 0) {
+              const visibleNestedDirs = new Set<string>();
+              for (const message of session.messages) {
+                if (Array.isArray(message.loadedInstructionPaths)) {
+                  for (const entry of message.loadedInstructionPaths) {
+                    if (typeof entry === "string") visibleNestedDirs.add(logicalPathKey(path.dirname(entry)));
+                  }
+                }
+                if (Array.isArray(message.removedInstructionPaths)) {
+                  for (const entry of message.removedInstructionPaths) {
+                    if (typeof entry === "string") visibleNestedDirs.add(logicalPathKey(path.dirname(entry)));
+                  }
+                }
+              }
+              const previousNested: InstructionFile[] = [];
+              const currentNested: InstructionFile[] = [];
+              const removedPaths: string[] = [];
+              const nextTracked = new Map<string, { directory: string; file: InstructionFile | undefined }>();
+              let nestedAvailable = true;
+              for (const [dirKey, entry] of session.loadedNestedInstructions) {
+                if (!visibleNestedDirs.has(dirKey)) continue;
+                if (!isDirectoryWithinWorkspace(entry.directory, session.workspace)) continue;
+                if (entry.file !== undefined) previousNested.push(entry.file);
+                const latest = readDirectoryInstruction(entry.directory, {
+                  workspace: session.workspace,
+                });
+                if (latest.kind === "error") {
+                  nestedAvailable = false;
+                  if (entry.file !== undefined) currentNested.push(entry.file);
+                  nextTracked.set(dirKey, entry);
+                } else if (latest.kind === "ok") {
+                  currentNested.push(latest.file);
+                  nextTracked.set(dirKey, { directory: entry.directory, file: latest.file });
+                } else {
+                  if (entry.file !== undefined) removedPaths.push(entry.file.path);
+                  // Keep directory tracked with file: undefined so recreating it later triggers a new addition.
+                  nextTracked.set(dirKey, { directory: entry.directory, file: undefined });
+                }
+              }
+              if (nestedAvailable) {
+                // Emit full replacement for nested updates so post-compaction history and session
+                // resume always remain self-contained without relying on an earlier baseline message.
+                const nestedUpdate = renderInstructionUpdate(previousNested, currentNested, {
+                  collapseAllRemoved: false,
+                  forceFullReplacement: true,
+                });
+                session.loadedNestedInstructions = nextTracked;
+                if (nestedUpdate !== undefined) {
+                  const prevByKey = new Map(previousNested.map((file) => [logicalPathKey(file.path), file]));
+                  // Only mark files whose full text is actually included in this update message.
+                  const updatedPaths = currentNested
+                    .filter((file) => {
+                      const prev = prevByKey.get(logicalPathKey(file.path));
+                      return prev === undefined || prev.content !== file.content;
+                    })
+                    .map((file) => file.path);
+                  session.messages.push({
+                    role: "user",
+                    origin: "tool",
+                    content: nestedUpdate,
+                    ...(updatedPaths.length > 0 ? { loadedInstructionPaths: updatedPaths } : {}),
+                    ...(removedPaths.length > 0 ? { removedInstructionPaths: removedPaths } : {}),
+                  });
+                }
+              }
+            }
+          }
           const summaryCtx = this.rt.context.summaryContext(session);
           localRequestTokens = this.rt.context.localContextTokens(session, tools, summaryCtx);
           const useResponsesChain =

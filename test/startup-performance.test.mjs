@@ -23,7 +23,7 @@ test("instruction diagnostics count scanned directories without changing the pro
     const debugPrompt = buildSystemPrompt(workspace, undefined, { debug: (line) => entries.push(line) });
     assert.equal(debugPrompt, buildSystemPrompt(workspace));
     assert.match(entries.join("\n"), /instruction discovery started roots=1/u);
-    assert.match(entries.join("\n"), /instruction discovery finished directories=\d+ files=\d+ duration_ms=\d+/u);
+    assert.match(entries.join("\n"), /instruction discovery finished directories=\d+ files=\d+ subfolders=\d+ duration_ms=\d+/u);
     assert.match(entries.join("\n"), /skill discovery count=\d+ duration_ms=\d+/u);
     assert.match(entries.join("\n"), /system prompt built duration_ms=\d+/u);
     assert.doesNotMatch(entries.join("\n"), /private instruction|nested instruction/u);

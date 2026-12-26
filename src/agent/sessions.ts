@@ -1,11 +1,99 @@
+import * as path from "node:path";
 import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
 import type { SkillInfo } from "../extensibility.js";
 import { applyEfficientModeToPrompt, buildSystemPrompt } from "../prompt.js";
+import {
+  fetchConfiguredRemoteInstructions,
+  isDirectoryWithinWorkspace,
+  isInstructionUrl,
+  logicalPathKey,
+  type InstructionFile,
+} from "../instructions.js";
 import { SessionNotFoundError, type StoredSession } from "../sessionStore.js";
 import { ShellJobManager, type ForegroundCancelResult } from "../tools.js";
-import type { AgentHost, ClientSystemPrompt } from "../types.js";
+import type { AgentHost, ClientSystemPrompt, WireMessage } from "../types.js";
+
+function extractReadFileToolBody(text: string): string | undefined {
+  const firstNewline = text.indexOf("\n");
+  if (firstNewline < 0) return undefined;
+  const header = text.slice(0, firstNewline);
+  // Only reconstruct full reads (`lines 1-N of N, B bytes` with no resume/continuation suffix).
+  if (!/\(lines 1-(\d+) of \1, \d+ bytes\)$/u.test(header)) return undefined;
+  const body = text
+    .slice(firstNewline + 1)
+    .split("\n")
+    .map((line) => line.replace(/^\s*\d+ \| /u, ""))
+    .join("\n")
+    .trim();
+  return body.length > 0 ? body : undefined;
+}
+
+export function extractLoadedNestedInstructions(
+  messages: readonly WireMessage[],
+  workspace: Workspace,
+): Map<string, { directory: string; file: InstructionFile | undefined }> {
+  const result = new Map<string, { directory: string; file: InstructionFile | undefined }>();
+  for (const message of messages) {
+    if (message === null || message === undefined || typeof message !== "object") continue;
+    if (Array.isArray(message.removedInstructionPaths)) {
+      for (const removedPath of message.removedInstructionPaths) {
+        if (typeof removedPath !== "string" || isInstructionUrl(removedPath)) continue;
+        const directory = path.dirname(removedPath);
+        if (!isDirectoryWithinWorkspace(directory, workspace)) continue;
+        result.set(logicalPathKey(directory), { directory, file: undefined });
+      }
+    }
+    if (!Array.isArray(message.loadedInstructionPaths) || message.loadedInstructionPaths.length === 0) {
+      continue;
+    }
+    const text = typeof message.content === "string" ? message.content : "";
+    const paths = message.loadedInstructionPaths.filter(
+      (entry): entry is string => typeof entry === "string" && !isInstructionUrl(entry),
+    );
+    let searchFrom = 0;
+    for (let index = 0; index < paths.length; index++) {
+      const filePath = paths[index]!;
+      const directory = path.dirname(filePath);
+      if (!isDirectoryWithinWorkspace(directory, workspace)) continue;
+      const prefix = `Instructions from: ${filePath}\n`;
+      const start = text.indexOf(prefix, searchFrom);
+      let content: string | undefined;
+      if (start >= 0) {
+        const bodyStart = start + prefix.length;
+        const nextPath = paths[index + 1];
+        let nextHeader = -1;
+        if (nextPath !== undefined) {
+          const candidates = [
+            `\n\nThe instructions changed:\nInstructions from: ${nextPath}\n`,
+            `\n\nNew instructions apply from:\nInstructions from: ${nextPath}\n`,
+            `\n\nInstructions from: ${nextPath}\n`,
+          ];
+          for (const marker of candidates) {
+            const pos = text.indexOf(marker, bodyStart);
+            if (pos >= 0 && (nextHeader < 0 || pos < nextHeader)) {
+              nextHeader = pos;
+            }
+          }
+        }
+        content = (nextHeader < 0 ? text.slice(bodyStart) : text.slice(bodyStart, nextHeader)).trim();
+        searchFrom = nextHeader < 0 ? text.length : nextHeader + 2;
+      } else if (message.role === "tool") {
+        // Reconstruct the exact text previously delivered by a full direct read_file tool result
+        // without reading current disk state (which would mask offline edits).
+        content = extractReadFileToolBody(text);
+      }
+      if (content !== undefined) {
+        result.set(logicalPathKey(directory), {
+          directory,
+          file: { path: filePath, content },
+        });
+      }
+    }
+  }
+  return result;
+}
 import { Workspace } from "../workspace.js";
 import { errorMessage, expandDisabledTools, newId, toStoredSession } from "./helpers.js";
 import type { AgentSession } from "./types.js";
@@ -34,7 +122,18 @@ export class SessionManager {
     debug?.(`Performance: workspace setup duration_ms=${Math.round(performance.now() - workspaceStarted)}`);
     const now = new Date().toISOString();
     const disabledTools = expandDisabledTools(options?.disabledTools);
+    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
+      effectiveConfig.instructions,
+      {
+        allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
+        debug,
+      },
+    );
+    const remoteInstructionUrlsKey = JSON.stringify(
+      (effectiveConfig.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
+    );
     let instructionPaths: string[] = [];
+    let ambientInstructions: InstructionFile[] = [];
     let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
       id: newId("ph"),
@@ -45,15 +144,26 @@ export class SessionManager {
         ...(disabledTools === undefined ? {} : { disabledTools }),
         fullAccess,
         efficientMode: effectiveEfficientMode,
+        dataDir: effectiveConfig.dataDir,
+        ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
+        remoteInstructions: [...remoteInstructionCache.values()],
         debug,
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
+        },
+        onAmbientInstructions: (files) => {
+          ambientInstructions = files;
         },
         onSkills: (skills) => {
           discoveredSkills = skills;
         },
       }),
       instructionPaths,
+      openingAmbientInstructions: ambientInstructions.map((file) => ({ ...file })),
+      ambientInstructions,
+      loadedNestedInstructions: new Map(),
+      remoteInstructionCache,
+      remoteInstructionUrlsKey,
       discoveredSkills,
       createdAt: now,
       updatedAt: now,
@@ -107,7 +217,11 @@ export class SessionManager {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { config?: HarnessConfig; configGeneration?: number },
+    options?: {
+      config?: HarnessConfig;
+      configGeneration?: number;
+      remoteInstructionCache?: Map<string, InstructionFile>;
+    },
   ): AgentSession {
     const effectiveConfig = options?.config ?? this.rt.config;
     const effectiveCwd = cwd ?? stored.cwd;
@@ -127,8 +241,15 @@ export class SessionManager {
       archivedMessages,
       Math.max(1, Math.floor(effectiveConfig.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT)),
     );
+    const remoteInstructionCache = options?.remoteInstructionCache ?? new Map<string, InstructionFile>();
+    const remoteInstructionUrlsKey = JSON.stringify(
+      (effectiveConfig.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
+    );
     let instructionPaths: string[] = [];
+    let ambientInstructions: InstructionFile[] = [];
     let discoveredSkills: SkillInfo[] = [];
+    const hydratedMessages = stored.messages.filter((message) => message?.instructionUpdate !== true);
+    const strippedInstructionUpdates = hydratedMessages.length !== stored.messages.length;
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
@@ -137,15 +258,26 @@ export class SessionManager {
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
         efficientMode: effectiveEfficientMode,
+        dataDir: effectiveConfig.dataDir,
+        ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
+        remoteInstructions: [...remoteInstructionCache.values()],
         debug: this.rt.context.performanceLogger(effectiveConfig),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
+        },
+        onAmbientInstructions: (files) => {
+          ambientInstructions = files;
         },
         onSkills: (skills) => {
           discoveredSkills = skills;
         },
       }),
       instructionPaths,
+      openingAmbientInstructions: ambientInstructions.map((file) => ({ ...file })),
+      ambientInstructions,
+      loadedNestedInstructions: extractLoadedNestedInstructions(hydratedMessages, workspace),
+      remoteInstructionCache,
+      remoteInstructionUrlsKey,
       discoveredSkills,
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
@@ -171,7 +303,10 @@ export class SessionManager {
         ? {}
         : { contextWindow: effectiveConfig.contextWindow }),
       ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
-      messages: stored.messages,
+      ...(strippedInstructionUpdates
+        ? { providerPromptTokens: undefined, providerPromptMessageCount: undefined }
+        : {}),
+      messages: hydratedMessages,
       archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
       mcpTools: [],
@@ -186,6 +321,7 @@ export class SessionManager {
       pluginTools: [],
       extensionsLoaded: false,
       providerResponseState:
+        !strippedInstructionUpdates &&
         stored.responsesChainingDisabled !== true &&
         stored.providerResponseId !== undefined &&
         stored.providerResponseNextInputIndex !== undefined
@@ -218,13 +354,22 @@ export class SessionManager {
     clientSystemPrompt?: ClientSystemPrompt,
     options?: { persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): Promise<AgentSession> {
+    const effectiveConfig = options?.config ?? this.rt.config;
+    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
+      effectiveConfig.instructions,
+      {
+        allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
+        debug: this.rt.context.performanceLogger(effectiveConfig),
+      },
+    );
+    const hydrateOptions = { ...options, remoteInstructionCache };
     if (options?.persist === false) {
       const stored = await this.rt.store.loadAsync(id);
-      return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, options);
+      return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, hydrateOptions);
     }
     let session!: AgentSession;
     await this.rt.store.updateAsync(id, (stored) => {
-      session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, options);
+      session = this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, hydrateOptions);
       session.updatedAt = new Date().toISOString();
       const hydrated = toStoredSession(session);
       Object.assign(stored, hydrated);
@@ -259,7 +404,19 @@ export class SessionManager {
     const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
     const forkedArchived = structuredClone(source.archivedMessages);
   trimArchivedMessages(forkedArchived, this.rt.context.archivedMessageLimit(source));
+    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
+      sourceCfg.instructions,
+      {
+        allowLocalWebRequests: sourceCfg.allowLocalWebRequests === true,
+        previousCache: source.remoteInstructionCache,
+        debug: this.rt.context.performanceLogger(sourceCfg),
+      },
+    );
+    const remoteInstructionUrlsKey = JSON.stringify(
+      (sourceCfg.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
+    );
     let instructionPaths: string[] = [];
+    let ambientInstructions: InstructionFile[] = [];
     let discoveredSkills: SkillInfo[] = [];
     const session: AgentSession = {
       id: newId("ph"),
@@ -269,15 +426,29 @@ export class SessionManager {
       systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
         fullAccess,
         efficientMode: effectiveEfficientMode,
-        debug: this.rt.context.performanceLogger(this.rt.context.configForSession(source)),
+        dataDir: sourceCfg.dataDir,
+        ...(sourceCfg.instructions === undefined ? {} : { instructions: sourceCfg.instructions }),
+        remoteInstructions: [...remoteInstructionCache.values()],
+        debug: this.rt.context.performanceLogger(sourceCfg),
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
+        },
+        onAmbientInstructions: (files) => {
+          ambientInstructions = files;
         },
         onSkills: (skills) => {
           discoveredSkills = skills;
         },
       }),
       instructionPaths,
+      openingAmbientInstructions: ambientInstructions.map((file) => ({ ...file })),
+      ambientInstructions,
+      loadedNestedInstructions: extractLoadedNestedInstructions(
+        source.messages.filter((message) => message?.instructionUpdate !== true),
+        workspace,
+      ),
+      remoteInstructionCache,
+      remoteInstructionUrlsKey,
       discoveredSkills,
       ...(effectiveSystemPrompt === undefined
         ? {}
@@ -319,7 +490,7 @@ export class SessionManager {
         ? {}
         : { tokenEstimateRatio: source.tokenEstimateRatio }),
       ...(source.lastCacheUsage === undefined ? {} : { lastCacheUsage: { ...source.lastCacheUsage } }),
-      messages: structuredClone(source.messages),
+      messages: structuredClone(source.messages.filter((message) => message?.instructionUpdate !== true)),
       archivedMessages: forkedArchived,
       // Child session IDs are owned by the original session; do not reparent
       // historical child streams when a conversation is forked.
@@ -427,13 +598,23 @@ export class SessionManager {
     if (session.messages.length === 0) {
       session.fullAccessToggledMidSession = undefined;
       const effectiveEfficientMode = this.rt.context.effectiveEfficientMode(session);
+      const sessionCfg = this.rt.context.configForSession(session);
       session.systemPrompt = buildSystemPrompt(session.workspace, session.clientSystemPrompt, {
         ...(session.disabledTools === undefined ? {} : { disabledTools: session.disabledTools }),
         fullAccess,
         efficientMode: effectiveEfficientMode,
-        debug: this.rt.context.performanceLogger(this.rt.context.configForSession(session)),
+        dataDir: sessionCfg.dataDir,
+        ...(sessionCfg.instructions === undefined ? {} : { instructions: sessionCfg.instructions }),
+        ...(session.remoteInstructionCache === undefined
+          ? {}
+          : { remoteInstructions: [...session.remoteInstructionCache.values()] }),
+        debug: this.rt.context.performanceLogger(sessionCfg),
         onInstructionPaths: (paths) => {
           session.instructionPaths = paths;
+        },
+        onAmbientInstructions: (files) => {
+          session.openingAmbientInstructions = files.map((file) => ({ ...file }));
+          session.ambientInstructions = files;
         },
         onSkills: (skills) => {
           session.discoveredSkills = skills;

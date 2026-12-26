@@ -4,6 +4,11 @@ import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsF
 import type { HarnessConfig } from "../config.js";
 import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCompactionUserMessage, collectGroundingFacts, estimateMessageTokens, estimateRequestTokens, estimateTokens, resolveSummaryMaxTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText } from "../context.js";
 import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion } from "../llm.js";
+import {
+  classifyReadFileInstructionCall,
+  redactInstructionReadOutput,
+  type InstructionReadCallInfo,
+} from "../instructions.js";
 import { writeTokenLog } from "../debugLog.js";
 import { truncateMiddle } from "../tools.js";
 import type { AgentHost, StopReason, ToolDefinition, WireContent, WireContentPart, WireMessage } from "../types.js";
@@ -36,9 +41,49 @@ export class CompactionManager {
     const compactionId = newId("compact");
     const policy = this.rt.context.compactionSettings(session);
     const activeRequest = options.activeRequest;
-    const transcriptMessages = activeRequest === undefined ? messagesToCompact : [
+    const instructionReadCalls = new Map<string, InstructionReadCallInfo>();
+    for (const message of messagesToCompact) {
+      if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+      for (const toolCall of message.tool_calls) {
+        if (toolCall.function.name !== "read_file") continue;
+        const info = classifyReadFileInstructionCall(toolCall.function.arguments);
+        if (info.hasInstruction) {
+          instructionReadCalls.set(toolCall.id, info);
+        }
+      }
+    }
+    const isSyntheticInstructionMessage = (message: WireMessage): boolean =>
+      message.instructionUpdate === true ||
+      (message.role === "user" &&
+        message.origin === "tool" &&
+        (Array.isArray(message.loadedInstructionPaths) ||
+          Array.isArray(message.removedInstructionPaths)));
+    const filteredToCompact = messagesToCompact
+      .filter((message) => !isSyntheticInstructionMessage(message))
+      .map((message) => {
+        if (message.role !== "tool") return message;
+        const callInfo =
+          message.tool_call_id === undefined ? undefined : instructionReadCalls.get(message.tool_call_id);
+        if (callInfo !== undefined) {
+          return {
+            ...message,
+            content:
+              typeof message.content === "string"
+                ? redactInstructionReadOutput(message.content, callInfo)
+                : "[Instruction file output omitted from compaction summary; active rules are reloaded from disk.]",
+          };
+        }
+        if (Array.isArray(message.loadedInstructionPaths) && message.loadedInstructionPaths.length > 0) {
+          return {
+            ...message,
+            content: "[Instruction file output omitted from compaction summary; active rules are reloaded from disk.]",
+          };
+        }
+        return message;
+      });
+    const transcriptMessages = activeRequest === undefined ? filteredToCompact : [
       { role: "user" as const, content: truncateMiddle(wireContentText(activeRequest.content), 8_000) },
-      ...messagesToCompact,
+      ...filteredToCompact,
     ];
     // A provider can accept each attachment separately while rejecting their
     // combined size. Summarize one at a time and fold each result forward.

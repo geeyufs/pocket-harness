@@ -218,7 +218,9 @@ function isValidWireMessage(value: unknown): value is WireMessage {
   }
   if (message.origin !== undefined && message.origin !== "tool") return false;
   if (message.activeTurnSummary !== undefined && (message.activeTurnSummary !== true || message.role !== "assistant")) return false;
+  if (message.instructionUpdate !== undefined && message.instructionUpdate !== true) return false;
   if (message.loadedInstructionPaths !== undefined && (!Array.isArray(message.loadedInstructionPaths) || !message.loadedInstructionPaths.every((entry: unknown) => typeof entry === "string"))) return false;
+  if (message.removedInstructionPaths !== undefined && (!Array.isArray(message.removedInstructionPaths) || !message.removedInstructionPaths.every((entry: unknown) => typeof entry === "string"))) return false;
   if (message.skillOutputLength !== undefined && (!Number.isSafeInteger(message.skillOutputLength) || (message.skillOutputLength as number) < 0)) return false;
   if (message.tool_call_id !== undefined && typeof message.tool_call_id !== "string") return false;
   if (message.reasoning_items !== undefined && !Array.isArray(message.reasoning_items)) return false;

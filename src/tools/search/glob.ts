@@ -109,6 +109,7 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
   let skippedNoisy = 0;
   let skippedMissingRoots = 0;
   const ignoredRoots: string[] = [];
+  const searchedPaths: string[] = [];
   let totalVisitedFiles = 0;
   let totalSkippedUnreadableDirs = 0;
   let totalSkippedUnreadableEntries = 0;
@@ -449,6 +450,8 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
     }
     if (ignoredForRoot !== undefined) {
       ignoredRoots.push(context.workspace.display(ignoredForRoot));
+    } else {
+      searchedPaths.push(startPath);
     }
     if (!hasUnflushedStatBatch && walkState.lastRelativePath !== undefined) {
       lastWalkRootIndex = rootIndex;
@@ -489,7 +492,7 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
 
   return renderGlobResults({
     pattern, entryType, sort, isSortedGlob, limit, showStats, needsLines,
-    cursor, cursorRootKey, globQueryKey, displayRoot, multiPath, resolvedPaths,
+    cursor, cursorRootKey, globQueryKey, displayRoot, multiPath, resolvedPaths, searchedPaths,
     singleStartPath, matchedItems, formatGlobLine, resultLimitHit, timedOut,
     walkFileLimitHit, walkTruncated, visitedFiles, maxVisitedFiles,
     searchTimeBudgetMs, skippedNoisy, skippedUnreadable,

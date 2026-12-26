@@ -61,6 +61,7 @@ export interface SearchProgress {
   anyRootWasDirectory: boolean;
   startPathIgnored: boolean;
   readonly ignoredRoots: string[];
+  readonly searchedRoots: string[];
   resultLimitHit: boolean;
   perFileLimitHit: boolean;
   probeInconclusive: boolean;

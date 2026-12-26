@@ -40,8 +40,12 @@ export interface WireMessage {
   origin?: "tool";
   /** Internal marker for a summary positioned inside a user turn. */
   activeTurnSummary?: true;
+  /** Internal marker for an incremental live instruction update; never sent to a model provider. */
+  instructionUpdate?: true;
   /** Internal instruction provenance; never sent to a model provider. */
   loadedInstructionPaths?: string[];
+  /** Internal marker for instruction paths explicitly removed by a live update; never sent to a model provider. */
+  removedInstructionPaths?: string[];
   /** Length of the original skill output, before hook text was appended. */
   skillOutputLength?: number;
   tool_calls?: WireToolCall[];

@@ -47,6 +47,8 @@ export const ALL_CONFIG_KEYS = [
   "extraBody",
   "providerRouting",
   "dataDir",
+  "instructions",
+  "liveInstructionUpdates",
   "trustedExtensionDirs",
   "fullAccess",
   "efficientMode",
@@ -57,6 +59,7 @@ export const ALL_CONFIG_KEYS = [
 export const KNOWN_KEY_SET = new Set<string>(ALL_CONFIG_KEYS);
 
 const JSON_ONLY_KEYS = new Set<string>(["compactionModels", "modelRoles", "modelCatalog"]);
+const JSON_STRING_LIST_KEYS = new Set<string>(["instructions", "trustedExtensionDirs"]);
 
 const BOOLEAN_KEYS = new Set<string>([
   "autoCompact",
@@ -65,6 +68,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "responsesPreviousResponseId",
   "replayReasoningItems",
   "allowLocalWebRequests",
+  "liveInstructionUpdates",
   "fullAccess",
   "efficientMode",
   "debug",
@@ -172,6 +176,20 @@ export function resolveRawKeyValue(
   };
 }
 
+function parseJsonStringList(raw: string): string[] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("[")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")) {
+      return parsed.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+    }
+  } catch {
+    // Fall back to comma/newline splitting or caller error reporting.
+  }
+  return undefined;
+}
+
 export function normalizeEffectiveValue(key: string, value: unknown, fromEnvString: boolean): unknown {
   if (!fromEnvString || typeof value !== "string") return value;
   if (BOOLEAN_KEYS.has(key)) {
@@ -194,6 +212,9 @@ export function normalizeEffectiveValue(key: string, value: unknown, fromEnvStri
     } catch {
       // Leave invalid env string as-is for validation reporting.
     }
+  }
+  if (JSON_STRING_LIST_KEYS.has(key)) {
+    return parseJsonStringList(value) ?? value;
   }
   return value;
 }
@@ -266,6 +287,13 @@ export function validateAndSanitizePatch(
     const raw = input[key];
     if (raw === undefined || raw === null) return;
     if (typeof raw === "string") {
+      if (JSON_STRING_LIST_KEYS.has(key)) {
+        const parsedJson = parseJsonStringList(raw);
+        if (parsedJson !== undefined) {
+          sanitized[key] = parsedJson;
+          return;
+        }
+      }
       const list = raw
         .split(/[,\r\n]+/)
         .map((s) => s.trim())
@@ -703,6 +731,8 @@ export function validateAndSanitizePatch(
   checkJsonObject("providerRouting");
 
   checkString("dataDir");
+  checkStringList("instructions");
+  checkBoolean("liveInstructionUpdates");
   checkStringList("trustedExtensionDirs");
   checkBoolean("fullAccess");
   checkBoolean("efficientMode");

@@ -227,11 +227,24 @@ export class SubagentStateManager {
         if (alreadyLoaded !== undefined) return alreadyLoaded;
         this.syncChildFromParent(session, loaded);
         const effectiveEfficientMode = this.rt.context.effectiveEfficientMode(loaded);
+        const childCfg = this.rt.context.configForSession(loaded);
         loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
           disabledTools: loaded.disabledTools,
           fullAccess: loaded.fullAccess === true,
           efficientMode: effectiveEfficientMode,
-          debug: this.rt.context.performanceLogger(this.rt.context.configForSession(loaded)),
+          dataDir: childCfg.dataDir,
+          ...(childCfg.instructions === undefined ? {} : { instructions: childCfg.instructions }),
+          ...(loaded.remoteInstructionCache === undefined
+            ? {}
+            : { remoteInstructions: [...loaded.remoteInstructionCache.values()] }),
+          debug: this.rt.context.performanceLogger(childCfg),
+          onInstructionPaths: (paths) => {
+            loaded.instructionPaths = paths;
+          },
+          onAmbientInstructions: (files) => {
+            loaded.openingAmbientInstructions = files.map((file) => ({ ...file }));
+            loaded.ambientInstructions = files;
+          },
           onSkills: (skills) => {
             loaded.discoveredSkills = skills;
           },

@@ -1,3 +1,4 @@
+import { isDirectoryWithinWorkspace, renderInstructionUpdate, type InstructionFile } from "../instructions.js";
 import type { StoredCursor } from "../sessionStore.js";
 import type { AgentHost, WireMessage } from "../types.js";
 import { errorMessage, isPlainRecord, newId } from "./helpers.js";
@@ -29,6 +30,23 @@ export class CheckpointManager {
       ...(session.title === undefined ? {} : { title: session.title }),
       todos: (session.todos ?? []).map((todo) => ({ ...todo })),
       loadedSkills: (session.loadedSkills ?? []).map((skill) => ({ ...skill })),
+      ...(session.openingAmbientInstructions === undefined
+        ? {}
+        : { openingAmbientInstructions: session.openingAmbientInstructions.map((file) => ({ ...file })) }),
+      ...(session.ambientInstructions === undefined
+        ? {}
+        : { ambientInstructions: session.ambientInstructions.map((file) => ({ ...file })) }),
+      ...(session.loadedNestedInstructions === undefined
+        ? {}
+        : {
+            loadedNestedInstructions: [...session.loadedNestedInstructions.entries()].map(
+              ([key, entry]) =>
+                [
+                  key,
+                  { directory: entry.directory, file: entry.file === undefined ? undefined : { ...entry.file } },
+                ] as [string, { directory: string; file: InstructionFile | undefined }],
+            ),
+          }),
     };
   }
 
@@ -46,6 +64,33 @@ export class CheckpointManager {
     session.title = checkpoint.title;
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
+    // Always preserve the session's active workspace systemPrompt and settings (such as efficientMode
+    // and destination workspace rules on cursor-based forks). Align ambientInstructions to what the
+    // model actually sees after restoring checkpoint.messages.
+    const openingChanged =
+      checkpoint.openingAmbientInstructions !== undefined &&
+      renderInstructionUpdate(
+        session.openingAmbientInstructions ?? [],
+        checkpoint.openingAmbientInstructions,
+      ) !== undefined;
+    if (openingChanged) {
+      session.messages = session.messages.filter((message) => message?.instructionUpdate !== true);
+      session.ambientInstructions = (session.openingAmbientInstructions ?? []).map((file) => ({ ...file }));
+      session.instructionPaths = session.ambientInstructions.map((file) => file.path);
+    } else if (checkpoint.ambientInstructions !== undefined) {
+      session.ambientInstructions = checkpoint.ambientInstructions.map((file) => ({ ...file }));
+      session.instructionPaths = session.ambientInstructions.map((file) => file.path);
+    }
+    if (checkpoint.loadedNestedInstructions !== undefined) {
+      session.loadedNestedInstructions = new Map(
+        checkpoint.loadedNestedInstructions
+          .filter(([, entry]) => isDirectoryWithinWorkspace(entry.directory, session.workspace))
+          .map(([key, entry]) => [
+            key,
+            { directory: entry.directory, file: entry.file === undefined ? undefined : { ...entry.file } },
+          ]),
+      );
+    }
     session.providerResponseState = undefined;
     session.gitPreviews?.clear();
     this.rt.compaction.resetPrecompute(session, true);

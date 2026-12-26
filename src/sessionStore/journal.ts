@@ -123,6 +123,8 @@ function makePrimitiveSnapshot(value: unknown, fingerprint: string): PrimitiveIt
     record.tool_calls === undefined &&
     record.reasoning_items === undefined &&
     record.loadedInstructionPaths === undefined &&
+    record.removedInstructionPaths === undefined &&
+    record.instructionUpdate === undefined &&
     record.skillOutputLength === undefined &&
     (record.tool_call_id === undefined || typeof record.tool_call_id === "string") &&
     (record.origin === undefined || typeof record.origin === "string")
@@ -208,6 +210,8 @@ function matchesPrimitiveSnapshot(value: unknown, snapshot: PrimitiveItemSnapsho
       record.tool_calls === undefined &&
       record.reasoning_items === undefined &&
       record.loadedInstructionPaths === undefined &&
+      record.removedInstructionPaths === undefined &&
+      record.instructionUpdate === undefined &&
       record.skillOutputLength === undefined
     );
   }

@@ -141,6 +141,7 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
       anyRootWasDirectory: false,
       startPathIgnored: false,
       ignoredRoots: [],
+      searchedRoots: [],
       resultLimitHit: false,
       perFileLimitHit: false,
       probeInconclusive: false,
@@ -491,6 +492,8 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
       }
       if (ignoredForRoot !== undefined) {
         run.progress.ignoredRoots.push(run.context.workspace.display(ignoredForRoot));
+      } else {
+        run.progress.searchedRoots.push(searchPath);
       }
     }
   }

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as sea from "node:sea";
 import { fileURLToPath } from "node:url";
 import type { CompactBuffer } from "../context.js";
-import { type CompactionEffortSetting, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata } from "./types.js";
+import { type CompactionEffortSetting, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig, WEB_SEARCH_PROVIDER_TYPES } from "./types.js";
 
 function resolveProjectRoot(): string {
   if (sea.isSea()) {
@@ -493,4 +493,72 @@ export function pickRawString(
     return undefined;
   }
   return value;
+}
+
+export function pickWebSearchProviders(
+  raw: Record<string, unknown>,
+  issues: string[],
+): WebSearchProviderConfig[] | undefined {
+  const fromEnv = envValue("POCKET_HARNESS_WEB_SEARCH_PROVIDERS");
+  let candidate: unknown;
+  if (fromEnv !== undefined) {
+    try {
+      candidate = JSON.parse(fromEnv);
+    } catch (error) {
+      issues.push(`POCKET_HARNESS_WEB_SEARCH_PROVIDERS must be a valid JSON array: ${errorMessage(error)}`);
+      return undefined;
+    }
+  } else {
+    candidate = raw.webSearchProviders;
+  }
+  if (candidate === undefined) return undefined;
+  if (!Array.isArray(candidate)) {
+    issues.push("POCKET_HARNESS_WEB_SEARCH_PROVIDERS must be an array of provider objects.");
+    return undefined;
+  }
+  const result: WebSearchProviderConfig[] = [];
+  for (let i = 0; i < candidate.length; i++) {
+    const entry = candidate[i];
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      issues.push(`webSearchProviders[${i}] must be an object.`);
+      continue;
+    }
+    const rec = entry as Record<string, unknown>;
+    const type = parseWebSearchProviderType(rec.type);
+    if (type === undefined) {
+      issues.push(
+        `webSearchProviders[${i}].type must be one of: ${WEB_SEARCH_PROVIDER_TYPES.join(", ")}.`,
+      );
+      continue;
+    }
+    const item: WebSearchProviderConfig = { type };
+    if (typeof rec.apiKey === "string" && rec.apiKey.trim().length > 0) {
+      item.apiKey = rec.apiKey.trim();
+    }
+    if (typeof rec.url === "string" && rec.url.trim().length > 0) {
+      const trimmedUrl = rec.url.trim();
+      try {
+        const parsed = new URL(trimmedUrl.replaceAll("{query}", "test"));
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          issues.push(`webSearchProviders[${i}].url must start with http:// or https://.`);
+          continue;
+        }
+        item.url = trimmedUrl;
+      } catch {
+        issues.push(`webSearchProviders[${i}].url is not a valid URL.`);
+        continue;
+      }
+    }
+    if (typeof rec.model === "string" && rec.model.trim().length > 0) {
+      item.model = rec.model.trim();
+    }
+    if (typeof rec.apiKeyHeader === "string" && rec.apiKeyHeader.trim().length > 0) {
+      item.apiKeyHeader = rec.apiKeyHeader.trim();
+    }
+    if (typeof rec.apiKeyPrefix === "string") {
+      item.apiKeyPrefix = rec.apiKeyPrefix;
+    }
+    result.push(item);
+  }
+  return result.length > 0 ? result : undefined;
 }

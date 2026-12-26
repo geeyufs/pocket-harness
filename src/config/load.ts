@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
-import { parseBoolean, pickBoolean, pickCompactBuffer, pickCompactionEffort, pickJsonObject, pickModelCatalog, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
+import { parseBoolean, pickBoolean, pickCompactBuffer, pickCompactionEffort, pickJsonObject, pickModelCatalog, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
 export function shouldUseResponsesChaining(
   config: Pick<HarnessConfig, "apiStyle" | "responsesPreviousResponseId">,
@@ -67,6 +67,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
 
   const availableModelsRaw = pickStringList("availableModels", raw, issues, []);
   const modelCatalog = pickModelCatalog(raw, issues);
+  const webSearchProviders = pickWebSearchProviders(raw, issues);
   const maxSteps = pickNumber("maxSteps", raw, issues, { integer: true, min: 1 });
   const parsed: HarnessConfig = {
     baseUrl: pickString("baseUrl", raw, issues) ?? "",
@@ -138,6 +139,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
       pickNumber("shellTimeoutMs", raw, issues, { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS }) ?? 120_000,
     webSearchUrl:
       pickString("webSearchUrl", raw, issues) ?? "https://html.duckduckgo.com/html/?q={query}",
+    ...(webSearchProviders === undefined ? {} : { webSearchProviders }),
     allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
     dataDir,
     trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, [], {
@@ -231,6 +233,15 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `requestTimeoutMs:   ${config.requestTimeoutMs}`,
     `shellTimeoutMs:     ${config.shellTimeoutMs}`,
     `webSearchUrl:       ${config.webSearchUrl}`,
+    `webSearchProviders: ${
+      config.webSearchProviders && config.webSearchProviders.length > 0
+        ? config.webSearchProviders
+            .map((p) => `${p.type}${p.apiKey ? " (key set)" : ""}${p.model ? ` [${p.model}]` : ""}`)
+            .join(" -> ")
+        : config.webSearchUrl && config.webSearchUrl !== "https://html.duckduckgo.com/html/?q={query}"
+          ? `(from webSearchUrl: ${config.webSearchUrl})`
+          : "(default: duckduckgo -> duckduckgo_lite)"
+    }`,
     `allowLocalWebRequests: ${config.allowLocalWebRequests === true}`,
     `apiKeyHeader:       ${config.apiKeyHeader}`,
     `apiKeyPrefix:       ${JSON.stringify(config.apiKeyPrefix)}`,

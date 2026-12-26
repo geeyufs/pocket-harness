@@ -717,6 +717,318 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
         editor.appendChild(actions);
         wrap.appendChild(editor);
       }
+    } else if (field.type === "web-search-providers") {
+      const PROVIDER_DEFS = [
+        { type: "duckduckgo", label: "DuckDuckGo (Free, no key)", needsKey: false, urlPlaceholder: "Optional custom URL override" },
+        { type: "duckduckgo_lite", label: "DuckDuckGo Lite (Free, no key)", needsKey: false, urlPlaceholder: "Optional custom URL override" },
+        { type: "tavily", label: "Tavily (Free monthly tier)", needsKey: true, keyPlaceholder: "tvly-...", urlPlaceholder: "Default: https://api.tavily.com/search" },
+        { type: "exa", label: "Exa (Free monthly credits)", needsKey: true, keyPlaceholder: "Exa API key", urlPlaceholder: "Default: https://api.exa.ai/search" },
+        { type: "brave", label: "Brave Search", needsKey: true, keyPlaceholder: "Brave subscription token", urlPlaceholder: "Default: https://api.search.brave.com/res/v1/web/search" },
+        { type: "serper", label: "Serper (Google Search)", needsKey: true, keyPlaceholder: "Serper API key", urlPlaceholder: "Default: https://google.serper.dev/search" },
+        { type: "serpapi", label: "SerpApi (Google Search)", needsKey: true, keyPlaceholder: "SerpApi key", urlPlaceholder: "Default: https://serpapi.com/search.json" },
+        { type: "kagi", label: "Kagi Search", needsKey: true, keyPlaceholder: "Kagi API token", urlPlaceholder: "Default: https://kagi.com/api/v0/search" },
+        { type: "gemini", label: "Gemini (Google Search)", needsKey: true, keyPlaceholder: "Google AI Studio API key", hasModel: true, modelPlaceholder: "Default: gemini-3.5-flash-lite", urlPlaceholder: "Optional endpoint override" },
+        { type: "custom", label: "Custom URL / Self-hosted (e.g. SearXNG)", needsKey: false, optionalKey: true, needsUrl: true, keyPlaceholder: "Optional API key", urlPlaceholder: "https://example.com/search?q={query}" },
+      ];
+      const defByType = new Map(PROVIDER_DEFS.map((d) => [d.type, d]));
+      const inheritedList = Array.isArray(effectiveFallback)
+        ? effectiveFallback.filter((item) => item && typeof item === "object" && typeof item.type === "string")
+        : [];
+      // Seed editable rows ONLY from the active scope's own value so inherited Personal API keys are never copied into Project settings.
+      const rawList = Array.isArray(currentVal) ? currentVal : [];
+      const rows = rawList
+        .filter((item) => item && typeof item === "object" && typeof item.type === "string")
+        .map((item) => ({
+          type: item.type,
+          apiKey: typeof item.apiKey === "string" ? item.apiKey : "",
+          url: typeof item.url === "string" ? item.url : "",
+          model: typeof item.model === "string" ? item.model : "",
+          apiKeyHeader: typeof item.apiKeyHeader === "string" ? item.apiKeyHeader : "",
+          apiKeyPrefix: typeof item.apiKeyPrefix === "string" ? item.apiKeyPrefix : "",
+          hasApiKeyPrefix: typeof item.apiKeyPrefix === "string",
+        }));
+
+      const commitProviders = () => {
+        if (rows.length === 0) {
+          draft[field.key] = [];
+        } else {
+          draft[field.key] = rows.map((r) => {
+            const out = { type: r.type };
+            if (r.apiKey.trim().length > 0) out.apiKey = r.apiKey.trim();
+            if (r.url.trim().length > 0) out.url = r.url.trim();
+            if (r.model.trim().length > 0) out.model = r.model.trim();
+            if (r.apiKeyHeader.trim().length > 0) out.apiKeyHeader = r.apiKeyHeader.trim();
+            if (r.hasApiKeyPrefix) out.apiKeyPrefix = r.apiKeyPrefix;
+            return out;
+          });
+        }
+        setDirty(true);
+      };
+
+      const editor = document.createElement("div");
+      editor.className = "ws-editor";
+
+      const listHost = document.createElement("div");
+      listHost.className = "ws-list";
+
+      const drawProviderRows = () => {
+        listHost.innerHTML = "";
+        if (rows.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "field-help";
+          if (currentVal === undefined && inheritedList.length > 0) {
+            const names = inheritedList.map((p) => (defByType.get(p.type)?.label || p.type)).join(" -> ");
+            empty.textContent =
+              "Inheriting " +
+              inheritedList.length +
+              " provider(s) from another settings layer (" +
+              names +
+              "). Add providers here to define a separate list for this scope without copying keys.";
+          } else {
+            const fallbackUrl =
+              typeof draft.webSearchUrl === "string" && draft.webSearchUrl.trim().length > 0
+                ? draft.webSearchUrl.trim()
+                : typeof getInheritedFallback("webSearchUrl") === "string"
+                  ? String(getInheritedFallback("webSearchUrl")).trim()
+                  : "";
+            if (fallbackUrl.length > 0 && fallbackUrl !== "https://html.duckduckgo.com/html/?q={query}") {
+              empty.textContent = "Using Fallback Web Search URL Template: " + fallbackUrl;
+            } else {
+              empty.textContent = "Using built-in default: DuckDuckGo -> DuckDuckGo Lite.";
+            }
+          }
+          listHost.appendChild(empty);
+          return;
+        }
+        rows.forEach((rowData, idx) => {
+          const def = defByType.get(rowData.type) || PROVIDER_DEFS[0];
+          const card = document.createElement("div");
+          card.className = "ws-card";
+
+          const topRow = document.createElement("div");
+          topRow.className = "ws-card-top";
+
+          const rank = document.createElement("span");
+          rank.className = "pill";
+          rank.textContent = idx === 0 ? "#1 Primary" : "#" + (idx + 1) + " Fallback";
+          topRow.appendChild(rank);
+
+          const typeSel = document.createElement("select");
+          for (const d of PROVIDER_DEFS) {
+            const opt = document.createElement("option");
+            opt.value = d.type;
+            opt.textContent = d.label;
+            typeSel.appendChild(opt);
+          }
+          typeSel.value = rowData.type;
+          typeSel.addEventListener("change", () => {
+            if (rowData.type !== typeSel.value) {
+              rowData.type = typeSel.value;
+              // Clear credentials, endpoint, and provider-specific fields so keys never leak to another provider.
+              rowData.apiKey = "";
+              rowData.url = "";
+              rowData.model = "";
+              rowData.apiKeyHeader = "";
+              rowData.apiKeyPrefix = "";
+              rowData.hasApiKeyPrefix = false;
+              commitProviders();
+              drawProviderRows();
+            }
+          });
+          topRow.appendChild(typeSel);
+
+          const controls = document.createElement("div");
+          controls.className = "ws-card-controls";
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.className = "btn ghost";
+          upBtn.textContent = "Up";
+          upBtn.disabled = idx === 0;
+          upBtn.addEventListener("click", () => {
+            if (idx === 0) return;
+            const tmp = rows[idx - 1];
+            rows[idx - 1] = rows[idx];
+            rows[idx] = tmp;
+            commitProviders();
+            drawProviderRows();
+          });
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.className = "btn ghost";
+          downBtn.textContent = "Down";
+          downBtn.disabled = idx === rows.length - 1;
+          downBtn.addEventListener("click", () => {
+            if (idx >= rows.length - 1) return;
+            const tmp = rows[idx + 1];
+            rows[idx + 1] = rows[idx];
+            rows[idx] = tmp;
+            commitProviders();
+            drawProviderRows();
+          });
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn ghost";
+          delBtn.textContent = "Remove";
+          delBtn.addEventListener("click", () => {
+            rows.splice(idx, 1);
+            commitProviders();
+            drawProviderRows();
+          });
+          controls.appendChild(upBtn);
+          controls.appendChild(downBtn);
+          controls.appendChild(delBtn);
+          topRow.appendChild(controls);
+          card.appendChild(topRow);
+
+          if (def.needsKey || def.optionalKey) {
+            const keyRow = document.createElement("div");
+            keyRow.className = "input-row";
+            const keyInp = document.createElement("input");
+            keyInp.type = "password";
+            keyInp.autocomplete = "off";
+            keyInp.placeholder = def.keyPlaceholder || "API Key";
+            keyInp.value = rowData.apiKey;
+            keyInp.addEventListener("input", () => {
+              rowData.apiKey = keyInp.value;
+              commitProviders();
+            });
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = "btn";
+            toggleBtn.textContent = "Show";
+            toggleBtn.addEventListener("click", () => {
+              const showing = keyInp.type === "text";
+              keyInp.type = showing ? "password" : "text";
+              toggleBtn.textContent = showing ? "Show" : "Hide";
+            });
+            keyRow.appendChild(keyInp);
+            keyRow.appendChild(toggleBtn);
+            card.appendChild(keyRow);
+          }
+
+          const urlInp = document.createElement("input");
+          urlInp.type = "text";
+          urlInp.placeholder = def.needsUrl
+            ? (def.urlPlaceholder || "https://example.com/search?q={query}")
+            : "Optional endpoint override (" + (def.urlPlaceholder || "default") + ")";
+          urlInp.value = rowData.url;
+          urlInp.addEventListener("input", () => {
+            rowData.url = urlInp.value;
+            commitProviders();
+          });
+          card.appendChild(urlInp);
+
+          if (def.hasModel) {
+            const modelInp = document.createElement("input");
+            modelInp.type = "text";
+            modelInp.placeholder = def.modelPlaceholder || "gemini-3.5-flash-lite";
+            modelInp.value = rowData.model;
+            modelInp.addEventListener("input", () => {
+              rowData.model = modelInp.value;
+              commitProviders();
+            });
+            card.appendChild(modelInp);
+          }
+
+          if (def.type === "custom") {
+            const hdrRow = document.createElement("div");
+            hdrRow.className = "ws-custom-row";
+            const hdrInp = document.createElement("input");
+            hdrInp.type = "text";
+            hdrInp.placeholder = "Key header (default: Authorization)";
+            hdrInp.value = rowData.apiKeyHeader;
+            hdrInp.addEventListener("input", () => {
+              rowData.apiKeyHeader = hdrInp.value;
+              commitProviders();
+            });
+            const pfxInp = document.createElement("input");
+            pfxInp.type = "text";
+            pfxInp.placeholder = "Key prefix (default: Bearer ; leave blank for none)";
+            pfxInp.value = rowData.apiKeyPrefix;
+            pfxInp.addEventListener("input", () => {
+              rowData.apiKeyPrefix = pfxInp.value;
+              rowData.hasApiKeyPrefix = true;
+              commitProviders();
+            });
+            hdrRow.appendChild(hdrInp);
+            hdrRow.appendChild(pfxInp);
+            card.appendChild(hdrRow);
+          }
+
+          listHost.appendChild(card);
+        });
+      };
+
+      drawProviderRows();
+      editor.appendChild(listHost);
+
+      const actionBar = document.createElement("div");
+      actionBar.className = "ws-actions";
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "btn";
+      addBtn.textContent = "+ Add search provider";
+      addBtn.addEventListener("click", () => {
+        const nextType = rows.length === 0 ? "tavily" : "duckduckgo";
+        rows.push({
+          type: nextType,
+          apiKey: "",
+          url: "",
+          model: "",
+          apiKeyHeader: "",
+          apiKeyPrefix: "",
+          hasApiKeyPrefix: false,
+        });
+        commitProviders();
+        drawProviderRows();
+      });
+      actionBar.appendChild(addBtn);
+
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "btn";
+      testBtn.textContent = "Test search";
+      const testStatus = document.createElement("div");
+      testStatus.className = "test-status";
+      testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing...";
+        testStatus.className = "test-status";
+        testStatus.textContent = "Running test search...";
+        try {
+          const res = await api("/api/test-web-search", {
+            method: "POST",
+            body: JSON.stringify({ scope: activeScope, draft }),
+          });
+          const fbNote =
+            Array.isArray(res.fallbackFrom) && res.fallbackFrom.length > 0
+              ? " (fell back from " + res.fallbackFrom.join(", ") + ")"
+              : "";
+          const topNote = res.topTitle ? ' — top hit: "' + res.topTitle + '"' : "";
+          testStatus.className = "test-status ok";
+          testStatus.textContent =
+            "Passed via " +
+            res.label +
+            fbNote +
+            ": " +
+            res.resultCount +
+            " result(s) in " +
+            res.latencyMs +
+            " ms" +
+            topNote +
+            ".";
+        } catch (err) {
+          testStatus.className = "test-status err";
+          testStatus.textContent = err.message;
+        } finally {
+          testBtn.disabled = false;
+          testBtn.textContent = "Test search";
+        }
+      });
+      actionBar.appendChild(testBtn);
+      editor.appendChild(actionBar);
+      editor.appendChild(testStatus);
+      wrap.appendChild(editor);
     } else if (field.type === "effort-map") {
       const editor = document.createElement("div");
       editor.className = "kv-editor";

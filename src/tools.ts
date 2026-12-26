@@ -14,3 +14,5 @@ export { prepareEdit, executeTool, toolResultForAcp, parseToolArguments, toolKin
 export { classifyShellGitCommand, evaluateGitCommandPreview, isVerifiedGitPreviewStillFresh, unquoteGitPath } from "./tools/git/preview.js";
 export type { ClassifiedShellGitCommand, GitPreviewOutcome, GitPreviewRequest, MarkedGitSubcommand, PendingGitPreview, VerifiedGitPreview } from "./tools/git/preview.js";
 export { parseWebFetchArgs, webFetchSiteKey } from "./tools/web/html.js";
+export { clearWebPageCache } from "./tools/web/cache.js";
+export { executeWebSearchQuery, WEB_SEARCH_PROVIDER_LABELS } from "./tools/web/search.js";

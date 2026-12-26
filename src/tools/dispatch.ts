@@ -12,7 +12,8 @@ import { type PreparedEdit, prepareFileDeletion, prepareFileTransfer, toolEditBa
 import { toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput } from "./shell/jobs.js";
 import { toolRunScript, toolShell } from "./shell/script.js";
 import { toolInspectGit } from "./git/inspect.js";
-import { toolWebFetch, toolWebSearch } from "./web/fetch.js";
+import { toolWebFetch } from "./web/fetch.js";
+import { toolWebSearch } from "./web/search.js";
 
 export async function executeTool(
   name: string,

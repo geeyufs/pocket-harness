@@ -254,6 +254,11 @@ export function describeToolCall(
           url: input.url,
           ...(input.format === undefined ? {} : { format: input.format }),
           ...(input.timeoutMs === undefined ? {} : { timeout_ms: input.timeoutMs }),
+          ...(input.offset === undefined ? {} : { offset: input.offset }),
+          ...(input.maxChars === undefined ? {} : { max_chars: input.maxChars }),
+          ...(input.search === undefined ? {} : { search: input.search }),
+          ...(input.fullPage === undefined ? {} : { full_page: input.fullPage }),
+          ...(input.noCache === undefined ? {} : { no_cache: input.noCache }),
         },
         requiresPermission: true,
       };
@@ -267,6 +272,8 @@ export function describeToolCall(
         rawInput: {
           query: input.query,
           ...(input.limit === undefined ? {} : { limit: input.limit }),
+          ...(input.allowedDomains === undefined ? {} : { allowed_domains: input.allowedDomains }),
+          ...(input.blockedDomains === undefined ? {} : { blocked_domains: input.blockedDomains }),
         },
         requiresPermission: false,
       };

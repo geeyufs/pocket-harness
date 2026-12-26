@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { isNoConfigEnv, resolveDefaultDataDir, type ApiStyle, type CompactionEffortSetting, type HarnessConfig, type ReasoningEffort, type SavedModelMetadata } from "../config.js";
+import { isNoConfigEnv, resolveDefaultDataDir, type ApiStyle, type CompactionEffortSetting, type HarnessConfig, type ReasoningEffort, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import { listRunningAgents, type RunningAgentInfo } from "../runningAgents.js";
 import { APP_TITLE, VERSION } from "../version.js";
 import { ALL_CONFIG_KEYS, isPlainObject, normalizeEffectiveValue, readJsonFile, resolveRawKeyValue, validateAndSanitizePatch } from "./validation.js";
@@ -16,6 +16,7 @@ export interface ConfigUiOptions {
   runningAgentsDir?: string;
   env?: NodeJS.ProcessEnv;
   providerCatalogUrl?: string;
+  searchTestProviderTimeoutMs?: number;
   onReady?: (info: { url: string; port: number; token: string }) => void;
   onSaved?: () => void;
 }
@@ -241,6 +242,11 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
       typeof sanitized.webSearchUrl === "string"
         ? sanitized.webSearchUrl
         : "https://html.duckduckgo.com/html/?q={query}",
+    ...(Array.isArray(sanitized.webSearchProviders) && sanitized.webSearchProviders.length > 0
+      ? { webSearchProviders: sanitized.webSearchProviders as WebSearchProviderConfig[] }
+      : {}),
+    allowLocalWebRequests:
+      typeof sanitized.allowLocalWebRequests === "boolean" ? sanitized.allowLocalWebRequests : false,
     dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : resolveDefaultDataDir(),
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,

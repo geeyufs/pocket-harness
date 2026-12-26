@@ -1509,3 +1509,266 @@ test("standalone settings save during an ACP session and explain that restart is
     dirs.cleanup();
   }
 });
+
+test("config UI validates, saves, and tests webSearchProviders with fallback and allowLocalWebRequests", async () => {
+  const dirs = makeTempDirs();
+  const mockSearch = http.createServer((req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (parsed.pathname === "/blocked") {
+      res.writeHead(202, { "Content-Type": "text/html" });
+      res.end("<html><body>Unfortunately, bots use DuckDuckGo too.</body></html>");
+      return;
+    }
+    if (parsed.pathname === "/ok") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [{ title: "Fallback Hit", url: "https://example.com/ok", content: "Works" }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSearch.listen(0, "127.0.0.1", resolve));
+  const searchBase = `http://127.0.0.1:${mockSearch.address().port}`;
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+  try {
+    // Reject invalid provider type and missing custom URL and invalid webSearchUrl
+    const badProvider = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          webSearchProviders: [{ type: "nonexistent" }],
+        },
+      }),
+    });
+    assert.equal(badProvider.status, 400);
+
+    const badCustom = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          webSearchProviders: [{ type: "custom" }],
+        },
+      }),
+    });
+    assert.equal(badCustom.status, 400);
+
+    const badUrl = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: { webSearchUrl: "file:///etc/passwd" },
+      }),
+    });
+    assert.equal(badUrl.status, 400);
+
+    // Save valid multi-provider chain + allowLocalWebRequests
+    const providers = [
+      { type: "duckduckgo", url: `${searchBase}/blocked?q={query}` },
+      { type: "tavily", url: `${searchBase}/ok`, apiKey: "tvly-test-key" },
+    ];
+    const saved = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          webSearchProviders: providers,
+          allowLocalWebRequests: true,
+        },
+      }),
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.body.effective.webSearchProviders, providers);
+    assert.equal(saved.body.effective.allowLocalWebRequests, true);
+
+    // Test search endpoint verifies fallback works live
+    const tested = await apiFetch(server, "/api/test-web-search", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          webSearchProviders: providers,
+          allowLocalWebRequests: true,
+        },
+        query: "hello",
+      }),
+    });
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.ok, true);
+    assert.equal(tested.body.provider, "tavily");
+    assert.deepEqual(tested.body.fallbackFrom, ["DuckDuckGo"]);
+    assert.equal(tested.body.topTitle, "Fallback Hit");
+  } finally {
+    await server.close();
+    await new Promise((resolve) => mockSearch.close(resolve));
+    dirs.cleanup();
+  }
+});
+
+test("config UI search test times out a hanging primary provider and exercises fallback", async () => {
+  const dirs = makeTempDirs();
+  const sockets = new Set();
+  const mockSearch = http.createServer((req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (parsed.pathname === "/hang") {
+      // Intentionally never respond.
+      return;
+    }
+    if (parsed.pathname === "/fallback") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [{ title: "Recovered After Hang", url: "https://example.com/recovered", content: "ok" }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  mockSearch.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => mockSearch.listen(0, "127.0.0.1", resolve));
+  const searchBase = `http://127.0.0.1:${mockSearch.address().port}`;
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+    searchTestProviderTimeoutMs: 400,
+  });
+  try {
+    const tested = await apiFetch(server, "/api/test-web-search", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          webSearchProviders: [
+            { type: "duckduckgo", url: `${searchBase}/hang?q={query}` },
+            { type: "tavily", url: `${searchBase}/fallback`, apiKey: "tvly-key" },
+          ],
+          allowLocalWebRequests: true,
+        },
+        query: "hello",
+      }),
+    });
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.ok, true);
+    assert.equal(tested.body.provider, "tavily");
+    assert.deepEqual(tested.body.fallbackFrom, ["DuckDuckGo"]);
+    assert.equal(tested.body.topTitle, "Recovered After Hang");
+  } finally {
+    for (const s of sockets) s.destroy();
+    await server.close();
+    await new Promise((resolve) => mockSearch.close(resolve));
+    dirs.cleanup();
+  }
+});
+
+test("config UI normalizes env webSearchProviders and isolates /api/test-web-search in clean-slate mode", async () => {
+  const dirs = makeTempDirs();
+  let savedLocalHits = 0;
+  let envFallbackHits = 0;
+  const mockSearch = http.createServer((_req, res) => {
+    savedLocalHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ results: [{ title: "Saved Hit", url: "https://example.com/s", content: "ok" }] }));
+  });
+  const envFallbackSearch = http.createServer((_req, res) => {
+    envFallbackHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ results: [{ title: "Env Fallback Hit", url: "https://example.com/e", content: "ok" }] }));
+  });
+  await new Promise((resolve) => mockSearch.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => envFallbackSearch.listen(0, "127.0.0.1", resolve));
+  const searchBase = `http://127.0.0.1:${mockSearch.address().port}`;
+  const envFallbackBase = `http://127.0.0.1:${envFallbackSearch.address().port}`;
+  // Deliberately save provider with `url` before `type` to test key-order-independent clean-slate stripping.
+  const savedProviders = [{ url: `${searchBase}/search?q={query}`, type: "custom" }];
+  fs.writeFileSync(
+    path.join(dirs.userDir, "config.json"),
+    JSON.stringify({ webSearchProviders: savedProviders, allowLocalWebRequests: true }, null, 2),
+  );
+
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {
+      POCKET_HARNESS_NO_CONFIG: "1",
+      POCKET_HARNESS_WEB_SEARCH_PROVIDERS: JSON.stringify([{ type: "duckduckgo_lite" }]),
+    },
+  });
+  const serverAllowLocalEnv = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {
+      POCKET_HARNESS_NO_CONFIG: "1",
+      POCKET_HARNESS_ALLOW_LOCAL_WEB_REQUESTS: "1",
+      POCKET_HARNESS_WEB_SEARCH_URL: `${envFallbackBase}/search?q={query}`,
+    },
+  });
+  const serverNoEnv = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {
+      POCKET_HARNESS_NO_CONFIG: "1",
+      POCKET_HARNESS_WEB_SEARCH_URL: `${envFallbackBase}/blocked?q={query}`,
+    },
+  });
+  try {
+    const state = await apiFetch(server, "/api/config");
+    assert.equal(state.status, 200);
+    assert.deepEqual(state.body.effective.webSearchProviders, [{ type: "duckduckgo_lite" }]);
+
+    // Even when env allows local requests, submitting an unchanged saved provider (with reordered keys)
+    // and an unrelated invalid saved setting (maxSteps: -5) must strip them and use the env fallback cleanly.
+    const unchangedProviderRes = await apiFetch(serverAllowLocalEnv, "/api/test-web-search", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          maxSteps: -5,
+          webSearchProviders: [{ type: "custom", url: `${searchBase}/search?q={query}` }],
+          allowLocalWebRequests: true,
+        },
+        query: "hello",
+      }),
+    });
+    assert.equal(unchangedProviderRes.status, 200);
+    assert.equal(savedLocalHits, 0, "unchanged saved provider with reordered keys must be stripped in clean-slate mode");
+    assert.equal(envFallbackHits, 1, "stripped saved provider must fall back to clean-slate env provider");
+
+    // Submitting unchanged saved allowLocalWebRequests: true with a freshly entered local provider under POCKET_HARNESS_NO_CONFIG=1 must be blocked.
+    const testRes = await apiFetch(serverNoEnv, "/api/test-web-search", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          webSearchProviders: [{ type: "custom", url: `${searchBase}/fresh?q={query}` }],
+          allowLocalWebRequests: true,
+        },
+        query: "hello",
+      }),
+    });
+    assert.equal(testRes.status, 502);
+    assert.match(testRes.body.error, /Blocked web request/i);
+    assert.equal(savedLocalHits, 0, "clean-slate test must not contact saved local provider");
+  } finally {
+    await server.close();
+    await serverAllowLocalEnv.close();
+    await serverNoEnv.close();
+    await new Promise((resolve) => mockSearch.close(resolve));
+    await new Promise((resolve) => envFallbackSearch.close(resolve));
+    dirs.cleanup();
+  }
+});

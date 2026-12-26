@@ -307,8 +307,14 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
           help: "Default time limit for running terminal commands.",
         },
         {
+          key: "webSearchProviders",
+          label: "Web Search Providers & Fallback Order",
+          type: "web-search-providers",
+          help: "Search services tried in order from top to bottom. If one is blocked, hits a limit, or fails, the harness automatically falls back to the next one. Leave empty to use DuckDuckGo with automatic DuckDuckGo Lite fallback.",
+        },
+        {
           key: "webSearchUrl",
-          label: "Web Search URL Template",
+          label: "Fallback Web Search URL Template",
           type: "combo",
           defaultLabel: "Default (DuckDuckGo HTML)",
           options: [
@@ -316,7 +322,14 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
             ["https://lite.duckduckgo.com/lite/?q={query}", "DuckDuckGo Lite"],
           ],
           placeholder: "https://example.com/search?q={query}",
-          help: "Search address used by the web search tool. {query} is replaced with the search text.",
+          help: "Used when no providers are listed above. {query} is replaced with the search text.",
+        },
+        {
+          key: "allowLocalWebRequests",
+          label: "Allow Local & Private Network Web Requests",
+          type: "boolean",
+          defaultVal: false,
+          help: "Allow web fetch and web search to reach localhost or private network addresses (useful for local dev servers or self-hosted search like SearXNG).",
         },
       ],
     },

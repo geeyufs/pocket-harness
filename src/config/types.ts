@@ -43,6 +43,38 @@ export function parseCompactionEffortSetting(value: unknown): CompactionEffortSe
 
 export type ApiStyle = "chat" | "responses";
 
+export const WEB_SEARCH_PROVIDER_TYPES = [
+  "duckduckgo",
+  "duckduckgo_lite",
+  "tavily",
+  "exa",
+  "brave",
+  "serper",
+  "serpapi",
+  "kagi",
+  "gemini",
+  "custom",
+] as const;
+
+export type WebSearchProviderType = (typeof WEB_SEARCH_PROVIDER_TYPES)[number];
+
+export interface WebSearchProviderConfig {
+  type: WebSearchProviderType;
+  apiKey?: string;
+  url?: string;
+  model?: string;
+  apiKeyHeader?: string;
+  apiKeyPrefix?: string;
+}
+
+export function parseWebSearchProviderType(value: unknown): WebSearchProviderType | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase().replace(/[\s-]+/gu, "_");
+  return (WEB_SEARCH_PROVIDER_TYPES as readonly string[]).includes(normalized)
+    ? (normalized as WebSearchProviderType)
+    : undefined;
+}
+
 export type ChatMaxTokensField = "max_tokens" | "max_completion_tokens";
 
 export interface ChatModelCompatibility {
@@ -128,6 +160,7 @@ export interface HarnessConfig {
   requestTimeoutMs: number;
   shellTimeoutMs: number;
   webSearchUrl: string;
+  webSearchProviders?: WebSearchProviderConfig[];
   allowLocalWebRequests?: boolean;
   dataDir: string;
   trustedExtensionDirs?: string[];

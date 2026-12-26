@@ -8,7 +8,8 @@ import { renderHtml } from "../configUiPage.js";
 import { writeTokenLog } from "../debugLog.js";
 import { formatModelUsageLog, sentRequestModel, streamChatCompletion } from "../llm.js";
 import { windowsSystem32Path } from "../shell.js";
-import { buildChildEnv, isNoConfigEnv, projectRoot, userConfigDir, type HarnessConfig } from "../config.js";
+import { buildChildEnv, isNoConfigEnv, projectRoot, userConfigDir, type HarnessConfig, type WebSearchProviderConfig } from "../config.js";
+import { executeWebSearchQuery } from "../tools.js";
 import { acquireBakeryLock } from "../fileLock.js";
 import { listRunningAgents, runIfNoRunningAgents } from "../runningAgents.js";
 import { APP_TITLE } from "../version.js";
@@ -251,6 +252,130 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         return;
       }
 
+      if (request.method === "POST" && pathname === "/api/test-web-search") {
+        let body: unknown;
+        try {
+          body = await readJsonBody(request);
+        } catch (error) {
+          sendJson(response, 400, { error: error instanceof Error ? error.message : "Invalid JSON." });
+          return;
+        }
+        if (!isPlainObject(body) || (body.scope !== "personal" && body.scope !== "project") || !isPlainObject(body.draft)) {
+          sendJson(response, 400, { error: "Missing config scope and draft to test." });
+          return;
+        }
+        const WEB_SEARCH_TEST_KEYS = ["webSearchProviders", "webSearchUrl", "allowLocalWebRequests"] as const;
+        const skipSavedFiles = isNoConfigEnv(env);
+        const personalJsonFile = readJsonFile(path.join(userDir, "config.json"));
+        const projectJsonFile = readJsonFile(path.join(projectDir, "config.json"));
+        const savedScopeData =
+          body.scope === "personal" ? personalJsonFile.data : projectJsonFile.data;
+        const scopedRawDraft: Record<string, unknown> = {};
+        for (const key of WEB_SEARCH_TEST_KEYS) {
+          if (!Object.hasOwn(body.draft, key)) continue;
+          if (
+            skipSavedFiles &&
+            Object.hasOwn(savedScopeData, key) &&
+            JSON.stringify(body.draft[key]) === JSON.stringify(savedScopeData[key])
+          ) {
+            continue;
+          }
+          scopedRawDraft[key] = body.draft[key];
+        }
+        const { sanitized, errors } = validateAndSanitizePatch(scopedRawDraft);
+        if (errors.length > 0) {
+          sendJson(response, 400, { error: errors.join(" ") });
+          return;
+        }
+        let effectiveDraft = sanitized;
+        if (skipSavedFiles) {
+          const savedWebSubset: Record<string, unknown> = {};
+          for (const key of WEB_SEARCH_TEST_KEYS) {
+            if (Object.hasOwn(savedScopeData, key)) savedWebSubset[key] = savedScopeData[key];
+          }
+          const normalizedSaved = validateAndSanitizePatch(savedWebSubset).sanitized;
+          effectiveDraft = {};
+          for (const [key, value] of Object.entries(sanitized)) {
+            if (
+              Object.hasOwn(normalizedSaved, key) &&
+              JSON.stringify(value) === JSON.stringify(normalizedSaved[key])
+            ) {
+              continue;
+            }
+            effectiveDraft[key] = value;
+          }
+        }
+        const effectivePersonal =
+          body.scope === "personal" ? effectiveDraft : skipSavedFiles ? {} : personalJsonFile.data;
+        const effectiveProject =
+          body.scope === "project" ? effectiveDraft : skipSavedFiles ? {} : projectJsonFile.data;
+        const resolveKey = (key: string): unknown => {
+          const resolved = resolveRawKeyValue(key, env, effectiveProject, effectivePersonal);
+          return resolved.value === undefined
+            ? undefined
+            : normalizeEffectiveValue(key, resolved.value, resolved.fromEnvString);
+        };
+        const rawProviders = resolveKey("webSearchProviders");
+        const rawUrl = resolveKey("webSearchUrl");
+        const rawAllowLocal = resolveKey("allowLocalWebRequests");
+        const validatedCandidate = validateAndSanitizePatch({
+          ...(rawProviders === undefined ? {} : { webSearchProviders: rawProviders }),
+          ...(rawUrl === undefined ? {} : { webSearchUrl: rawUrl }),
+          ...(rawAllowLocal === undefined ? {} : { allowLocalWebRequests: rawAllowLocal }),
+        });
+        if (validatedCandidate.errors.length > 0) {
+          sendJson(response, 400, { error: validatedCandidate.errors.join(" ") });
+          return;
+        }
+        const testQuery =
+          typeof body.query === "string" && body.query.trim().length > 0
+            ? body.query.trim()
+            : "nodejs documentation";
+        const started = Date.now();
+        const searchConfig = {
+          webSearchUrl:
+            typeof validatedCandidate.sanitized.webSearchUrl === "string"
+              ? validatedCandidate.sanitized.webSearchUrl
+              : "https://html.duckduckgo.com/html/?q={query}",
+          ...(Array.isArray(validatedCandidate.sanitized.webSearchProviders)
+            ? {
+                webSearchProviders: validatedCandidate.sanitized
+                  .webSearchProviders as WebSearchProviderConfig[],
+              }
+            : {}),
+          allowLocalWebRequests: validatedCandidate.sanitized.allowLocalWebRequests === true,
+        };
+        const providerCount =
+          searchConfig.webSearchProviders !== undefined && searchConfig.webSearchProviders.length > 0
+            ? searchConfig.webSearchProviders.length
+            : 2;
+        const perProviderTimeoutMs = options.searchTestProviderTimeoutMs ?? 8_000;
+        const overallTimeoutMs = Math.max(25_000, providerCount * perProviderTimeoutMs + 5_000);
+        try {
+          const outcome = await executeWebSearchQuery(
+            { query: testQuery, limit: 3 },
+            searchConfig,
+            AbortSignal.timeout(overallTimeoutMs),
+            { providerTimeoutMs: perProviderTimeoutMs },
+          );
+          sendJson(response, 200, {
+            ok: true,
+            provider: outcome.provider,
+            label: outcome.label,
+            latencyMs: Date.now() - started,
+            resultCount: outcome.results.length,
+            topTitle: outcome.results[0]?.title,
+            topUrl: outcome.results[0]?.url,
+            fallbackFrom: outcome.failures.map((f) => f.label),
+          });
+        } catch (error) {
+          sendJson(response, 502, {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return;
+      }
+
       if (request.method === "POST" && (pathname === "/api/test-connection" || pathname === "/api/test-model")) {
         let body: unknown;
         try {
@@ -275,11 +400,12 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
         if (skipSavedFiles) {
           const savedScopeData =
             body.scope === "personal" ? personalJsonFile.data : projectJsonFile.data;
+          const normalizedSaved = validateAndSanitizePatch(savedScopeData).sanitized;
           effectiveDraft = {};
           for (const [key, value] of Object.entries(sanitized)) {
             if (
-              Object.hasOwn(savedScopeData, key) &&
-              JSON.stringify(value) === JSON.stringify(savedScopeData[key])
+              Object.hasOwn(normalizedSaved, key) &&
+              JSON.stringify(value) === JSON.stringify(normalizedSaved[key])
             ) {
               continue;
             }

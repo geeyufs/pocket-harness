@@ -586,4 +586,44 @@ export const CONFIG_UI_STYLES = `  :root {
   }
   .chip button:hover {
     color: var(--err);
+  }
+  .ws-editor,
+  .ws-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ws-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .ws-card-top {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .ws-card-top select {
+    flex: 1 1 220px;
+  }
+  .ws-card-controls {
+    display: inline-flex;
+    gap: 4px;
+    margin-left: auto;
+  }
+  .ws-custom-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .ws-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
   }`;

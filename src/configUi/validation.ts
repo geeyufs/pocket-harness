@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { MAX_TIMER_DELAY_MS, REASONING_EFFORTS, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata } from "../config.js";
+import { MAX_TIMER_DELAY_MS, REASONING_EFFORTS, WEB_SEARCH_PROVIDER_TYPES, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import type { FieldOverrideInfo } from "./state.js";
 
 export const ALL_CONFIG_KEYS = [
@@ -33,6 +33,8 @@ export const ALL_CONFIG_KEYS = [
   "requestTimeoutMs",
   "shellTimeoutMs",
   "webSearchUrl",
+  "webSearchProviders",
+  "allowLocalWebRequests",
   "apiKeyHeader",
   "apiKeyPrefix",
   "apiKeyQueryParam",
@@ -62,6 +64,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "includeStreamUsage",
   "responsesPreviousResponseId",
   "replayReasoningItems",
+  "allowLocalWebRequests",
   "fullAccess",
   "efficientMode",
   "debug",
@@ -183,6 +186,14 @@ export function normalizeEffectiveValue(key: string, value: unknown, fromEnvStri
   }
   if (key === "compactionEffort") {
     return parseCompactionEffortSetting(value) ?? value;
+  }
+  if (key === "webSearchProviders") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // Leave invalid env string as-is for validation reporting.
+    }
   }
   return value;
 }
@@ -593,6 +604,88 @@ export function validateAndSanitizePatch(
   checkNumber("requestTimeoutMs", { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS });
   checkNumber("shellTimeoutMs", { integer: true, min: 1000, max: MAX_TIMER_DELAY_MS });
   checkString("webSearchUrl");
+  if (typeof sanitized.webSearchUrl === "string") {
+    try {
+      const parsedUrl = new URL(sanitized.webSearchUrl.replaceAll("{query}", "test"));
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        errors.push("Web Search URL must start with http:// or https://.");
+      }
+    } catch {
+      errors.push("Web Search URL is not a valid web address.");
+    }
+  }
+  if (input.webSearchProviders !== undefined && input.webSearchProviders !== null && input.webSearchProviders !== "") {
+    let parsed: unknown = input.webSearchProviders;
+    if (typeof parsed === "string") {
+      try {
+        parsed = JSON.parse(parsed.trim());
+      } catch (error) {
+        errors.push(`webSearchProviders must be valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+        parsed = null;
+      }
+    }
+    if (parsed !== null) {
+      if (!Array.isArray(parsed)) {
+        errors.push("webSearchProviders must be a list of search provider entries.");
+      } else {
+        const list: WebSearchProviderConfig[] = [];
+        for (let i = 0; i < parsed.length; i++) {
+          const entry = parsed[i];
+          if (!isPlainObject(entry)) {
+            errors.push(`Search provider #${i + 1} must be an object.`);
+            continue;
+          }
+          const type = parseWebSearchProviderType(entry.type);
+          if (type === undefined) {
+            errors.push(
+              `Search provider #${i + 1} has an invalid type. Must be one of: ${WEB_SEARCH_PROVIDER_TYPES.join(", ")}.`,
+            );
+            continue;
+          }
+          const clean: WebSearchProviderConfig = { type };
+          if (typeof entry.apiKey === "string" && entry.apiKey.trim().length > 0) {
+            clean.apiKey = entry.apiKey.trim();
+          } else if (entry.apiKey !== undefined && entry.apiKey !== null && typeof entry.apiKey !== "string") {
+            errors.push(`Search provider #${i + 1} API key must be text.`);
+            continue;
+          }
+          if (typeof entry.url === "string" && entry.url.trim().length > 0) {
+            const trimmedUrl = entry.url.trim();
+            try {
+              const parsedUrl = new URL(trimmedUrl.replaceAll("{query}", "test"));
+              if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+                errors.push(`Search provider #${i + 1} URL must start with http:// or https://.`);
+                continue;
+              }
+              clean.url = trimmedUrl;
+            } catch {
+              errors.push(`Search provider #${i + 1} URL is not a valid web address.`);
+              continue;
+            }
+          } else if (entry.url !== undefined && entry.url !== null && typeof entry.url !== "string") {
+            errors.push(`Search provider #${i + 1} URL must be text.`);
+            continue;
+          }
+          if (type === "custom" && !clean.url) {
+            errors.push(`Custom search provider #${i + 1} requires a URL.`);
+            continue;
+          }
+          if (typeof entry.model === "string" && entry.model.trim().length > 0) {
+            clean.model = entry.model.trim();
+          }
+          if (typeof entry.apiKeyHeader === "string" && entry.apiKeyHeader.trim().length > 0) {
+            clean.apiKeyHeader = entry.apiKeyHeader.trim();
+          }
+          if (typeof entry.apiKeyPrefix === "string") {
+            clean.apiKeyPrefix = entry.apiKeyPrefix;
+          }
+          list.push(clean);
+        }
+        sanitized.webSearchProviders = list;
+      }
+    }
+  }
+  checkBoolean("allowLocalWebRequests");
 
   checkString("apiKeyHeader");
   checkString("apiKeyPrefix", true);

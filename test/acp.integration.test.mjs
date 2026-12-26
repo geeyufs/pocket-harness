@@ -7,6 +7,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { PNG } from "pngjs";
 import { SessionStore } from "../dist/sessionStore.js";
 import { createAcpApp, makeAcpHost } from "../dist/acp.js";
 
@@ -1346,20 +1347,24 @@ test("ACP Responses prompts support additional audio and embedded document types
       { type: "input_text", text: "Compare these" },
       { type: "input_file", filename: "report.docx", file_data: "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,BAUG" },
     ]);
+    const pngData = PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(4, 255) }).toString("base64");
     const normalizedPrompt = [
       { type: "resource", resource: { uri: "file:///voice.ogg", mimeType: "AUDIO/OGG; codecs=opus", blob: "AQID" } },
       { type: "resource", resource: { uri: "file:///note", mimeType: "APPLICATION/PDF; charset=utf-8", blob: "BAUG" } },
       { type: "resource", resource: { uri: "file:///table", mimeType: "text/csv; charset=windows-1250", blob: "BAUG" } },
-      { type: "resource", resource: { uri: "file:///shot", mimeType: "IMAGE/PNG; name=shot.png", blob: "AAEC" } },
+      { type: "resource", resource: { uri: "file:///shot", mimeType: "IMAGE/PNG; name=shot.png", blob: pngData } },
     ];
     assert.equal((await client.request("session/prompt", { sessionId, prompt: normalizedPrompt })).stopReason, "end_turn");
     const normalizedRequest = model.calls.filter((call) => Array.isArray(call.input)).at(-1);
-    assert.deepEqual(normalizedRequest.input.at(-1).content, [
+    const normalizedContent = normalizedRequest.input.at(-1).content;
+    assert.deepEqual(normalizedContent.slice(0, -1), [
       { type: "input_audio", audio_url: "data:audio/ogg;base64,AQID" },
       { type: "input_file", filename: "note.pdf", file_data: "data:application/pdf;base64,BAUG" },
       { type: "input_file", filename: "table.csv", file_data: "data:text/csv;charset=windows-1250;base64,BAUG" },
-      { type: "input_image", image_url: "data:image/png;base64,AAEC" },
     ]);
+    const normalizedImage = normalizedContent.at(-1);
+    assert.equal(normalizedImage.type, "input_image");
+    assert.match(normalizedImage.image_url, /^data:image\/jpeg;base64,/);
     await assert.rejects(client.request("session/prompt", { sessionId, prompt: [{ type: "audio", mimeType: "audio/pcm", data: "AQID" }] }), /WAV, MP3/);
     await client.request("session/close", { sessionId });
     const replayStart = client.notifications.length;
@@ -1369,7 +1374,7 @@ test("ACP Responses prompts support additional audio and embedded document types
       { type: "resource", resource: { uri: "file:///voice.ogg", mimeType: "AUDIO/OGG; codecs=opus", blob: "AQID" } },
       { type: "resource", resource: { uri: "file:///note", mimeType: "APPLICATION/PDF; charset=utf-8", blob: "BAUG" } },
       { type: "resource", resource: { uri: "file:///table", mimeType: "text/csv; charset=windows-1250", blob: "BAUG" } },
-      { type: "image", data: "AAEC", mimeType: "IMAGE/PNG; name=shot.png" },
+      { type: "image", data: normalizedImage.image_url.split(",")[1], mimeType: "image/jpeg" },
     ]);
   } finally {
     await client.close();
@@ -2469,11 +2474,12 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     );
 
     const describeStart = client.notifications.length;
+    const pngData = PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(4, 255) }).toString("base64");
     const describeResult = await client.request("session/prompt", {
       sessionId,
       prompt: [
         { type: "text", text: "Describe image" },
-        { type: "image", mimeType: "image/png", data: "AAAA" },
+        { type: "image", mimeType: "image/png", data: pngData },
       ],
     });
     assert.equal(describeResult.stopReason, "end_turn");
@@ -2484,10 +2490,9 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     const describeUser = describeCall.messages
       .filter((message) => message.role === "user")
       .at(-1);
-    assert.deepEqual(describeUser.content, [
-      { type: "text", text: "Describe image" },
-      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
-    ]);
+    assert.deepEqual(describeUser.content[0], { type: "text", text: "Describe image" });
+    assert.equal(describeUser.content[1].type, "image_url");
+    assert.match(describeUser.content[1].image_url.url, /^data:image\/jpeg;base64,/);
 
     let elicitationRequest;
     client.elicitationHandler = (request) => {
@@ -2800,7 +2805,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
           message.method === "session/update" &&
           message.params.update.sessionUpdate === "user_message_chunk" &&
           message.params.update.content.type === "image" &&
-          message.params.update.content.data === "AAAA",
+          `data:${message.params.update.content.mimeType};base64,${message.params.update.content.data}` === describeUser.content[1].image_url.url,
       ),
     );
 
@@ -3197,11 +3202,13 @@ test("truncated and refused turns with persisted assistant text do not publish a
   }
 });
 
-test("ACP rejects invalid base64 and oversized image prompt blocks", async () => {
+test("ACP validates image block size and passes unreadable uploads to the model as file references", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-img-validate-ws-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-acp-img-validate-data-"));
+  const permRequests = [];
+  const model = await startFakeModel();
   const client = connectInProcessAcp({
-    baseUrl: "http://127.0.0.1:9/v1",
+    baseUrl: model.baseUrl,
     apiKey: "test-key",
     model: "fake-model",
     apiStyle: "chat",
@@ -3212,6 +3219,12 @@ test("ACP rejects invalid base64 and oversized image prompt blocks", async () =>
     shellTimeoutMs: 5000,
     maxSteps: 4,
     dataDir,
+  }, (method, params) => {
+    if (method === "session/request_permission") {
+      permRequests.push(params);
+      return { outcome: { outcome: "selected", optionId: "reject-once" } };
+    }
+    return {};
   });
   try {
     await client.request("initialize", t3InitializeParams());
@@ -3226,12 +3239,23 @@ test("ACP rejects invalid base64 and oversized image prompt blocks", async () =>
     await assert.rejects(
       client.request("session/prompt", {
         sessionId,
-        prompt: [{ type: "image", mimeType: "image/png", data: "A".repeat(28 * 1024 * 1024) }],
+        prompt: [{ type: "image", mimeType: "image/png", data: "A".repeat(172 * 1024 * 1024) }],
       }),
-      /byte limit/i,
+      /134217728 byte limit/i,
     );
+    const over64Res = await client.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "image", mimeType: "image/png", data: "A".repeat(88 * 1024 * 1024) }],
+    });
+    assert.equal(over64Res.stopReason, "end_turn");
+    assert.equal(permRequests.length, 0);
+    assert.equal(model.calls.length, 1);
+    const user = model.calls[0].messages.findLast((message) => message.role === "user");
+    assert.ok(user.content.every((part) => part.type === "text"));
+    assert.match(messageText(user), /User uploaded an image.*could not decode/);
   } finally {
     await client.close();
+    await model.close();
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }

@@ -1,11 +1,17 @@
+import { isAbortError } from "../abort.js";
 import { configIssues, type HarnessConfig } from "../config.js";
 import { discoverCommands, expandCustomCommand } from "../extensibility.js";
+import { compressImageBufferAsync } from "../imageCompress.js";
+import { isCompressibleImageMime } from "../imageDecoders.js";
 import { sentRequestModel } from "../llm.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { StoredCursor } from "../sessionStore.js";
+import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.js";
+import { detectImageMimeType, readBoundedFileBuffer } from "../tools/read/common.js";
 import { TurnFileRecorder } from "../turnFiles.js";
-import type { AgentHost, PromptContent, StopReason, WireContentPart } from "../types.js";
+import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
+import { base64DecodedBytes, cleanupTempSessionImages, DROPPED_IMAGE_HISTORY_NOTICE, formatImageHandoffNote, linkOrAllowExternalImageFile, saveTempSessionImage } from "./oversizedImages.js";
 import type { AgentRuntime } from "./runtime.js";
 import { type AgentSession, CancelledWithOutputError, errorMessage, HarnessError, type HookOutcome, MAX_CHECKPOINTS } from "./types.js";
 
@@ -58,10 +64,103 @@ export async function preparePromptTurn(
   if (textOnly && (promptImages.length > 0 || prompt.parts?.some((part) => part.type === "image"))) {
     throw new HarnessError(`Model "${activeModel}" does not support image input. Remove the image or choose a model that supports images.`);
   }
+  type ProcessedPromptImage =
+    | { kind: "image"; data: string; mimeType: string; note?: string }
+    | { kind: "handoff"; text: string };
+  const createdTempFiles: string[] = [];
+  let committedTempFiles = false;
+  try {
+  let processedPromptImages: ProcessedPromptImage[] = [];
+  let compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
+  try {
+    const tempDir = rt.store.tempImageDirectory(session.id);
+    const processPromptImage = async (image: WireImage): Promise<ProcessedPromptImage> => {
+      const sourcePath = image.data.length === 0 ? image.sourcePath : undefined;
+      let bytes = base64DecodedBytes(image.data);
+      let buffer: Buffer | undefined;
+      if (sourcePath !== undefined) {
+        const read = await readBoundedFileBuffer(sourcePath, MAX_READ_RAW_IMAGE_BYTES, signal);
+        if (read.kind === "ok") {
+          buffer = read.buffer;
+          bytes = buffer.length;
+        } else {
+          bytes = Math.max(read.bytesRead, image.rawBytes ?? 0);
+        }
+      } else if (bytes <= MAX_READ_RAW_IMAGE_BYTES) {
+        buffer = Buffer.from(image.data, "base64");
+      }
+      const mimeType = (buffer === undefined ? undefined : detectImageMimeType(buffer.subarray(0, 32))) ??
+        image.mimeType;
+      if (buffer === undefined) {
+        return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
+      }
+      if (isCompressibleImageMime(mimeType)) {
+        const compressed = await compressImageBufferAsync(buffer, mimeType, { forceConvert: true, signal });
+        if (compressed.converted && compressed.rawBytes <= MAX_READ_IMAGE_BYTES) {
+          return {
+            kind: "image",
+            data: compressed.data,
+            mimeType: compressed.mimeType,
+            note: compressed.note,
+          };
+        }
+        if (compressed.converted || compressed.exceedsResolutionLimit) {
+          return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
+        }
+      }
+
+      let filePath: string;
+      if (sourcePath !== undefined) {
+        const linked = await linkOrAllowExternalImageFile(tempDir, sourcePath, mimeType, session.workspace, signal);
+        if (linked.createdTempFile !== undefined) createdTempFiles.push(linked.createdTempFile);
+        filePath = linked.filePath;
+      } else {
+        filePath = await saveTempSessionImage(tempDir, buffer, mimeType, session.workspace, signal);
+        createdTempFiles.push(filePath);
+      }
+      return { kind: "handoff", text: formatImageHandoffNote(filePath, mimeType, bytes) };
+    };
+
+    if (prompt.parts !== undefined) {
+      const settled = await Promise.allSettled(
+        prompt.parts.map(async (part) => {
+          if (part.type !== "image") return { part };
+          const processed = await processPromptImage(part);
+          if (processed.kind === "handoff") {
+            return { part: { type: "text" as const, text: processed.text }, isHandoff: true as const };
+          }
+          return {
+            part: { type: "image" as const, data: processed.data, mimeType: processed.mimeType },
+            note: processed.note,
+          };
+        }),
+      );
+      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
+      if (firstRejected !== undefined) throw firstRejected.reason;
+      compressedPromptParts = settled.map(
+        (item) => (item as PromiseFulfilledResult<{ part: WireContentPart; note?: string; isHandoff?: true }>).value,
+      );
+    } else if (promptImages.length > 0) {
+      const settled = await Promise.allSettled(promptImages.map(processPromptImage));
+      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
+      if (firstRejected !== undefined) throw firstRejected.reason;
+      processedPromptImages = settled.map((item) => (item as PromiseFulfilledResult<ProcessedPromptImage>).value);
+    }
+  } catch (error) {
+    if (promptCancelled() || isAbortError(error)) {
+      return { kind: "stop", stopReason: "cancelled" };
+    }
+    throw error;
+  }
+  if (promptCancelled()) {
+    return { kind: "stop", stopReason: "cancelled" };
+  }
   rt.context.repairSessionHistory(session);
   await rt.store.assertAttachmentCapacityAsync(session.id, session, [
-    ...(prompt.parts ?? []),
-    ...promptImages.map((image) => ({ type: "image" as const, ...image })),
+    ...(compressedPromptParts?.map((entry) => entry.part) ?? []),
+    ...processedPromptImages
+      .filter((entry): entry is Extract<ProcessedPromptImage, { kind: "image" }> => entry.kind === "image")
+      .map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
   ]);
   if (!hasAttachments) {
     const commandText = userText.trim();
@@ -198,28 +297,62 @@ export async function preparePromptTurn(
   if (session.title === undefined) {
     session.title = titleFromPrompt(prompt.wrappedRequestText ?? originalUserText);
   }
-  let promptParts = prompt.parts;
-  if (promptParts !== undefined) {
+  let promptParts = compressedPromptParts?.map((entry) => entry.part);
+  let modelPromptParts: WireContentPart[] | undefined;
+  if (compressedPromptParts !== undefined) {
+    modelPromptParts = [];
+    for (const entry of compressedPromptParts) {
+      const part =
+        entry.part.type === "text" && entry.isHandoff !== true && textBeforeHooks !== originalUserText
+          ? { type: "text" as const, text: textBeforeHooks }
+          : structuredClone(entry.part);
+      modelPromptParts.push(part);
+      if (entry.note !== undefined) {
+        modelPromptParts.push({ type: "text", text: entry.note });
+      }
+    }
     if (textBeforeHooks !== originalUserText) {
-      promptParts = promptParts.map((part) => part.type === "text" ? { type: "text", text: textBeforeHooks } : part);
+      promptParts = compressedPromptParts.map((entry) =>
+        entry.part.type === "text" && entry.isHandoff !== true
+          ? { type: "text" as const, text: textBeforeHooks }
+          : structuredClone(entry.part),
+      );
     } else {
-      promptParts = [...promptParts];
+      promptParts = [...promptParts!];
     }
     if (promptHook.output.length > 0) {
-      promptParts.push({ type: "text", text: `Additional context from hooks:\n${promptHook.output}` });
+      const hookPart = { type: "text" as const, text: `Additional context from hooks:\n${promptHook.output}` };
+      promptParts.push(hookPart);
+      modelPromptParts.push(hookPart);
     }
   }
   const effectiveParts: WireContentPart[] | undefined =
     promptParts !== undefined
       ? structuredClone(promptParts)
-      : promptImages.length > 0
+      : processedPromptImages.length > 0
         ? [
             ...(userText.length > 0 ? [{ type: "text" as const, text: userText }] : []),
-            ...promptImages.map((image) => ({
-              type: "image" as const,
-              data: image.data,
-              mimeType: image.mimeType,
-            })),
+            ...processedPromptImages.map((entry): WireContentPart =>
+              entry.kind === "image"
+                ? { type: "image" as const, data: entry.data, mimeType: entry.mimeType }
+                : { type: "text" as const, text: entry.text },
+            ),
+          ]
+        : undefined;
+  const effectiveModelParts: WireContentPart[] | undefined =
+    modelPromptParts !== undefined
+      ? modelPromptParts
+      : processedPromptImages.length > 0
+        ? [
+            ...(userText.length > 0 ? [{ type: "text" as const, text: userText }] : []),
+            ...processedPromptImages.flatMap((entry): WireContentPart[] =>
+              entry.kind === "image"
+                ? [
+                    { type: "image" as const, data: entry.data, mimeType: entry.mimeType },
+                    ...(entry.note === undefined ? [] : [{ type: "text" as const, text: entry.note }]),
+                  ]
+                : [{ type: "text" as const, text: entry.text }],
+            ),
           ]
         : undefined;
   const userEntry = transcriptEntry("user", userText, effectiveParts);
@@ -235,8 +368,9 @@ export async function preparePromptTurn(
   session.transcript.push(userEntry);
   session.messages.push({
     role: "user",
-    content: effectiveParts !== undefined ? structuredClone(effectiveParts) : userText,
+    content: effectiveModelParts !== undefined ? effectiveModelParts : userText,
   });
+  committedTempFiles = true;
   await rt.checkpoints.deleteUndoneSubagents(session);
   if (promptCancelled()) {
     await rt.core.persistSessionAsync(session, host);
@@ -263,4 +397,9 @@ export async function preparePromptTurn(
   }
 
   return { kind: "ready", sessionCfg, turnFiles, promptCancelled };
+  } finally {
+    if (!committedTempFiles && createdTempFiles.length > 0) {
+      await cleanupTempSessionImages(createdTempFiles);
+    }
+  }
 }

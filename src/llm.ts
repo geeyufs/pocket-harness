@@ -3,4 +3,4 @@ export { toTokenUsage, addTokenUsage } from "./llm/stream.js";
 export type { LlmToolCall, LlmUsage, LlmResult, LlmDelta } from "./llm/stream.js";
 export { providerUrl, providerRequestHeaders } from "./llm/request.js";
 export { hasVisibleWireContent, normalizeMimeType, normalizeAudioMime } from "./llm/chat.js";
-export { streamChatCompletion, sentRequestModel, formatModelUsageLog, toolCallsToWire } from "./llm/client.js";
+export { streamChatCompletion, omitUnsupportedImages, sentRequestModel, formatModelUsageLog, toolCallsToWire } from "./llm/client.js";

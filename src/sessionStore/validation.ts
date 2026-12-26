@@ -410,6 +410,10 @@ export function parseStoredSession(value: unknown): StoredSession {
     Number.isFinite(record.tokenEstimateRatio) && record.tokenEstimateRatio > 0
       ? { tokenEstimateRatio: record.tokenEstimateRatio }
       : {}),
+    ...(typeof record.learnedRequestByteLimit === "number" &&
+    Number.isFinite(record.learnedRequestByteLimit) && record.learnedRequestByteLimit > 0
+      ? { learnedRequestByteLimit: Math.floor(record.learnedRequestByteLimit) }
+      : {}),
     ...(parseCacheUsage(record.lastCacheUsage) === undefined
       ? {}
       : { lastCacheUsage: parseCacheUsage(record.lastCacheUsage)! }),
@@ -542,6 +546,7 @@ export function metaFromSession(session: StoredSession): Record<string, unknown>
   if (session.providerPromptTokens !== undefined) meta.providerPromptTokens = session.providerPromptTokens;
   if (session.providerPromptMessageCount !== undefined) meta.providerPromptMessageCount = session.providerPromptMessageCount;
   if (session.tokenEstimateRatio !== undefined) meta.tokenEstimateRatio = session.tokenEstimateRatio;
+  if (session.learnedRequestByteLimit !== undefined) meta.learnedRequestByteLimit = session.learnedRequestByteLimit;
   if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;
   if (session.tokenUsage !== undefined) meta.tokenUsage = session.tokenUsage;
   if (session.todos !== undefined) meta.todos = session.todos;

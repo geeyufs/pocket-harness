@@ -57,6 +57,7 @@ export interface StoredSession {
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
   tokenEstimateRatio?: number;
+  learnedRequestByteLimit?: number;
   lastCacheUsage?: CacheUsage;
   tokenUsage?: TokenUsage;
   todos?: PlanItem[];

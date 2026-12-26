@@ -24,6 +24,10 @@ export interface ChatContinuation {
 export interface WireImage {
   mimeType: string;
   data: string;
+  /** Local path for an attachment that will be read at prompt time. */
+  sourcePath?: string;
+  /** Raw file size at the time a deferred attachment was selected. */
+  rawBytes?: number;
 }
 
 export type WireContentPart =

@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { compressImageBufferAsync } from "../../imageCompress.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, errorMessage, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES } from "../common.js";
 import { deleteCachedWebPage, getCachedWebPage, setCachedWebPage, WEB_CACHE_TTL_MS, type CachedWebPage } from "./cache.js";
@@ -481,7 +482,7 @@ export async function toolWebFetch(
   if (page.kind === "image") {
     if (page.tooLarge) {
       throw new Error(
-        `Fetched image (${page.mimeType}) exceeds the ${maxLimitMb} MB limit${page.contentLength !== undefined ? ` (${formatByteSize(page.contentLength)})` : ""}.`,
+        `Fetched image (${page.mimeType}) exceeds the ${maxLimitMb} MB limit${page.contentLength !== undefined ? ` (${formatByteSize(page.contentLength)})` : ""}. Use the shell tool (for example with ffmpeg, python/Pillow, or ImageMagick) to download and resize or convert it to a smaller JPEG first.`,
       );
     }
     if (context.supportsImages === false) {
@@ -489,21 +490,27 @@ export async function toolWebFetch(
         `URL returned an image (${page.mimeType}, ${formatByteSize(page.bytes.byteLength)}). The current model does not support image input.`,
       );
     }
-    const data = page.bytes.toString("base64");
-    const output = `URL: ${page.finalUrl}\nStatus: ${page.status}${fromCache ? " (cached)" : ""}\nContent-Type: ${page.mimeType}\nSize: ${formatByteSize(page.bytes.byteLength)} (${page.bytes.byteLength} bytes)\n\nFetched image (${page.mimeType}).`;
+    const compressed = await compressImageBufferAsync(page.bytes, page.mimeType, {
+      signal: context.signal,
+    });
+    const sizeLine = compressed.converted
+      ? `Size: ${formatByteSize(compressed.rawBytes)} (${compressed.rawBytes} bytes; original ${page.mimeType}, ${formatByteSize(page.bytes.byteLength)})`
+      : `Size: ${formatByteSize(page.bytes.byteLength)} (${page.bytes.byteLength} bytes)`;
+    const noteSuffix = compressed.note === undefined ? "" : ` ${compressed.note}`;
+    const output = `URL: ${page.finalUrl}\nStatus: ${page.status}${fromCache ? " (cached)" : ""}\nContent-Type: ${compressed.mimeType}\n${sizeLine}\n\nFetched image (${compressed.mimeType}).${noteSuffix}`;
     return {
       output,
       isError: false,
-      images: [{ mimeType: page.mimeType, data }],
+      images: [{ mimeType: compressed.mimeType, data: compressed.data }],
       acpContent: [
         { type: "content", content: { type: "text", text: output } },
-        { type: "content", content: { type: "image", mimeType: page.mimeType, data } },
+        { type: "content", content: { type: "image", mimeType: compressed.mimeType, data: compressed.data } },
       ],
       rawOutput: {
         url: page.finalUrl,
         status: page.status,
-        contentType: page.mimeType,
-        bytes: page.bytes.byteLength,
+        contentType: compressed.mimeType,
+        bytes: compressed.rawBytes,
         cached: fromCache,
         output: boundRawOutputText(output),
       },

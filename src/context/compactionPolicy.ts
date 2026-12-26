@@ -42,6 +42,10 @@ export const MAX_ARCHIVED_IMAGE_CHARS = 64 * 1024;
 
 export const MAX_ARCHIVED_IMAGE_TOTAL_CHARS = 512 * 1024;
 
+export const MIN_LEARNED_REQUEST_BYTES = 16 * 1024;
+
+export const REQUEST_BYTES_HYSTERESIS_RATIO = 0.55;
+
 export const DEFAULT_ARCHIVED_MESSAGE_LIMIT = 200;
 
 export const COMPACTION_SYSTEM_PROMPT = [
@@ -275,4 +279,39 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
     chars += JSON.stringify(message.chatContinuation).length;
   }
   return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
+}
+
+export function estimateMessageBytes(message: WireMessage): number {
+  let bytes = 64;
+  if (typeof message.content === "string") {
+    bytes += Buffer.byteLength(message.content, "utf8");
+  } else if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      if (part.type === "text") {
+        bytes += Buffer.byteLength(part.text, "utf8") + 40;
+      } else {
+        // Base64 strings are ASCII, serialized inside data:<mime>;base64,<data>.
+        bytes += part.data.length + part.mimeType.length + 96;
+        if (part.type === "file") {
+          bytes += Buffer.byteLength(part.filename, "utf8") + 32;
+        }
+      }
+    }
+  }
+  if (message.tool_calls !== undefined) {
+    for (const call of message.tool_calls) {
+      bytes +=
+        Buffer.byteLength(call.id, "utf8") +
+        Buffer.byteLength(call.function.name, "utf8") +
+        Buffer.byteLength(call.function.arguments, "utf8") +
+        80;
+    }
+  }
+  if (message.reasoning_items !== undefined) {
+    bytes += Buffer.byteLength(JSON.stringify(message.reasoning_items), "utf8");
+  }
+  if (message.chatContinuation !== undefined) {
+    bytes += Buffer.byteLength(JSON.stringify(message.chatContinuation), "utf8");
+  }
+  return bytes;
 }

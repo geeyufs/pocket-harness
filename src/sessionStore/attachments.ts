@@ -108,6 +108,36 @@ export class SessionStoreAttachments {
     }
   }
 
+  async copyTempImagesAsync(sourceId: string, targetId: string): Promise<void> {
+    const source = this.rt.paths.tempImageDirectory(sourceId);
+    const target = this.rt.paths.tempImageDirectory(targetId);
+    let entries: fs.Dirent[];
+    try {
+      if (!(await fs.promises.lstat(source)).isDirectory()) return;
+      entries = await fs.promises.readdir(source, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const files = entries.filter((entry) => entry.isFile());
+    if (files.length === 0) return;
+    try {
+      await fs.promises.mkdir(target, { recursive: true, mode: 0o700 });
+      for (const file of files) {
+        const fromFile = path.join(source, file.name);
+        const toFile = path.join(target, file.name);
+        try {
+          await fs.promises.link(fromFile, toFile);
+        } catch {
+          await fs.promises.copyFile(fromFile, toFile, fs.constants.COPYFILE_EXCL);
+        }
+      }
+    } catch (error) {
+      await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
   async attachmentInventoryAsync(id: string): Promise<Map<string, number>> {
     const dir = this.rt.paths.attachmentDir(id);
     let names: string[];

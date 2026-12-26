@@ -1,9 +1,11 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
-import type { HarnessConfig } from "../config.js";
-import { PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, estimateMessageTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
+import { MIN_LEARNED_REQUEST_BYTES, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, estimateMessageTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { sentRequestModel } from "../llm.js";
+import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
 import { beginCompactionTransaction, errorMessage, newId } from "./helpers.js";
-import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_ACTIVE_COMPACTION_INPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, type PrecomputeInFlight } from "./types.js";
+import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_ACTIVE_COMPACTION_INPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, MIN_ACTIVE_COMPACTION_BATCH_TOKENS, type PrecomputeInFlight } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class AutoCompactionManager {
@@ -269,7 +271,7 @@ export class AutoCompactionManager {
         batchTokens = 0;
       } else {
         batchTokens += exchangeTokens;
-        if (batchTokens >= PRUNE_MIN_SAVING_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
+        if (batchTokens >= MIN_ACTIVE_COMPACTION_BATCH_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
       }
       exchangeTokens = 0;
       exchangeHasAttachment = false;
@@ -342,25 +344,89 @@ export class AutoCompactionManager {
     requestConfig: HarnessConfig,
     tools: readonly ToolDefinition[],
   ): Promise<void> {
-    if (this.rt.context.configForSession(session).autoCompact === false) return;
+    const autoCompactEnabled = this.rt.context.configForSession(session).autoCompact !== false;
+    const maxRequestBytes = this.rt.context.effectiveMaxRequestBytes(session);
+    const useResponsesChain =
+      shouldUseResponsesChaining(requestConfig) &&
+      session.responsesChainingDisabled !== true &&
+      session.providerResponseState !== undefined;
+    const proactivePruneSlice = {
+      minMessageIndex: useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
+      requestConfig,
+      respectChaining: useResponsesChain,
+    };
+    const needsProactiveImagePrune =
+      modelSupportsImages(requestConfig, sentRequestModel(requestConfig)) !== false &&
+      this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+        requestConfig,
+        respectChaining: useResponsesChain,
+      }) > maxRequestBytes;
     const policy = this.rt.context.compactionSettings(session);
     const initialEstimate = this.rt.context.currentContextTokens(session, tools);
-    if (initialEstimate <= policy.threshold) {
-      this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+    const needsTokenCompaction = autoCompactEnabled && initialEstimate > policy.threshold;
+
+    if (!needsTokenCompaction) {
+      if (needsProactiveImagePrune) {
+        const transaction = beginCompactionTransaction(session, host);
+        const targetBytes = Math.max(
+          MIN_LEARNED_REQUEST_BYTES,
+          Math.floor(maxRequestBytes * REQUEST_BYTES_HYSTERESIS_RATIO),
+        );
+        const prunedImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
+          protectLatestToolImageMessages: 1,
+          ...proactivePruneSlice,
+        });
+        if (prunedImages.changed) {
+          const usedAfterPrune = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
+          session.contextUsedTokens = usedAfterPrune;
+          try {
+            await this.rt.core.persistSessionAsync(session, host);
+          } catch (error) {
+            await transaction.rollback(error);
+            throw error;
+          }
+          host.debug?.(
+            `Pruned ${prunedImages.prunedImageCount} older tool image(s) (~${Math.round(prunedImages.savedBytes / 1024)} KB) to stay within the ${Math.round(maxRequestBytes / 1024)} KB request size budget.`,
+          );
+          await this.rt.context.emitUsage(host, session, usedAfterPrune);
+        }
+      }
+      if (autoCompactEnabled) {
+        this.maybeSchedulePrecompute(session, host, requestConfig, tools);
+      }
       return;
     }
 
     const transaction = beginCompactionTransaction(session, host);
     const compactionHost = transaction.host;
+    let prunedImagesProactively = false;
+    if (needsProactiveImagePrune) {
+      const targetBytes = Math.max(
+        MIN_LEARNED_REQUEST_BYTES,
+        Math.floor(maxRequestBytes * REQUEST_BYTES_HYSTERESIS_RATIO),
+      );
+      const prunedImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
+        protectLatestToolImageMessages: 1,
+        ...proactivePruneSlice,
+      });
+      if (prunedImages.changed) {
+        prunedImagesProactively = true;
+        host.debug?.(
+          `Pruned ${prunedImages.prunedImageCount} older tool image(s) (~${Math.round(prunedImages.savedBytes / 1024)} KB) to stay within the ${Math.round(maxRequestBytes / 1024)} KB request size budget.`,
+        );
+      }
+    }
     let compacted = false;
     try {
-      compacted = await this.compactOlderCompletedTurns(
-        session,
-        policy.keepRecentTokens,
-        compactionHost,
-        signal,
-        requestConfig,
-      );
+      if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
+        compacted = await this.compactOlderCompletedTurns(
+          session,
+          policy.keepRecentTokens,
+          compactionHost,
+          signal,
+          requestConfig,
+        );
+      }
       throwIfAborted(signal);
     } catch (error) {
       if (signal.aborted || error instanceof MediaCompactionError) {
@@ -395,8 +461,10 @@ export class AutoCompactionManager {
       }
     }
     let usedAfterAutoCompact: number | undefined;
-    if (compacted || pruned) {
-      this.rt.context.clearProviderMeasurement(session);
+    if (compacted || pruned || prunedImagesProactively) {
+      this.rt.context.clearProviderMeasurement(session, {
+        preserveResponseChain: !compacted && !pruned && proactivePruneSlice.minMessageIndex > 0,
+      });
       usedAfterAutoCompact = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterAutoCompact;
       try {
@@ -407,7 +475,7 @@ export class AutoCompactionManager {
       }
     }
     await transaction.publish();
-    if (compacted || pruned) {
+    if (compacted || pruned || prunedImagesProactively) {
       await this.rt.context.emitUsage(host, session, usedAfterAutoCompact!);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }

@@ -138,6 +138,40 @@ export class Workspace {
 
   t3AttachmentsDir?: string;
   private readonly readableSkillDirs = new Set<string>();
+  private readonly readableExtraDirs = new Set<string>();
+  private readonly readableExtraFiles = new Set<string>();
+
+  allowReadableDir(dir: string): void {
+    try {
+      const canonical = canonicalizeForContainment(dir);
+      if (!this.contains(canonical) && fs.statSync(canonical).isDirectory()) {
+        this.readableExtraDirs.add(canonical);
+      }
+    } catch {
+      // Ignore missing or inaccessible directories.
+    }
+  }
+
+  allowReadableFile(filePath: string): void {
+    try {
+      const canonical = canonicalizeForContainment(filePath);
+      if (!this.contains(canonical) && fs.statSync(canonical).isFile()) {
+        this.readableExtraFiles.add(canonical);
+      }
+    } catch {
+      // Ignore missing or inaccessible files.
+    }
+  }
+
+  private isReadableExtraPath(canonical: string): boolean {
+    if (this.readableExtraFiles.has(canonical)) return true;
+    for (const dir of this.readableExtraDirs) {
+      if (pathIsWithinRoot(canonical, dir) && path.relative(dir, canonical) !== "") {
+        return true;
+      }
+    }
+    return false;
+  }
 
   allowReadableSkillDir(dir: string): void {
     try {
@@ -180,7 +214,7 @@ export class Workspace {
       if (this.isT3Attachment(canonical)) return canonical;
     }
     if (
-      this.readableSkillDirs.size > 0 &&
+      (this.readableSkillDirs.size > 0 || this.readableExtraDirs.size > 0 || this.readableExtraFiles.size > 0) &&
       typeof inputPath === "string" &&
       inputPath.trim().length > 0 &&
       !inputPath.includes("\0")
@@ -195,7 +229,7 @@ export class Workspace {
         } catch (error) {
           throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
         }
-        if (this.isReadableSkillPath(canonical)) return canonical;
+        if (this.isReadableExtraPath(canonical) || this.isReadableSkillPath(canonical)) return canonical;
       }
     }
     return this.resolve(inputPath, "read");

@@ -304,6 +304,7 @@ export class SessionManager {
         workspace.allowReadableSkillDir(path.dirname(loaded.path));
       }
     }
+    workspace.allowReadableDir(this.rt.store.tempImageDirectory(stored.id));
     const systemPrompt = buildSystemPrompt(workspace, effectiveSystemPrompt, {
       fullAccess,
       efficientMode: effectiveEfficientMode,
@@ -642,6 +643,9 @@ export class SessionManager {
       ...(source.tokenEstimateRatio === undefined
         ? {}
         : { tokenEstimateRatio: source.tokenEstimateRatio }),
+      ...(source.learnedRequestByteLimit === undefined
+        ? {}
+        : { learnedRequestByteLimit: source.learnedRequestByteLimit }),
       ...(source.lastCacheUsage === undefined ? {} : { lastCacheUsage: { ...source.lastCacheUsage } }),
       messages: structuredClone(forkedSourceMessages),
       archivedMessages: forkedArchived,
@@ -667,6 +671,38 @@ export class SessionManager {
       deleted: false,
     };
     await this.rt.store.copyShellOutputAsync(source.id, session.id);
+    await this.rt.store.copyTempImagesAsync(source.id, session.id);
+    const sourceTempDir = this.rt.store.tempImageDirectory(source.id);
+    const forkTempDir = this.rt.store.tempImageDirectory(session.id);
+    session.workspace.allowReadableDir(forkTempDir);
+    if (sourceTempDir !== forkTempDir) {
+      const rewriteTempDir = (text: string): string =>
+        text.includes(sourceTempDir) ? text.replaceAll(sourceTempDir, forkTempDir) : text;
+      const rewriteMessages = (messages: WireMessage[]): void => {
+        for (const msg of messages) {
+          if (typeof msg.content === "string") {
+            msg.content = rewriteTempDir(msg.content);
+          } else if (Array.isArray(msg.content)) {
+            for (const part of msg.content) {
+              if (part.type === "text") part.text = rewriteTempDir(part.text);
+            }
+          }
+        }
+      };
+      rewriteMessages(session.messages);
+      rewriteMessages(session.archivedMessages);
+      if (session.historySummary !== undefined) {
+        session.historySummary = rewriteTempDir(session.historySummary);
+      }
+      for (const entry of session.transcript) {
+        if (typeof entry.text === "string") entry.text = rewriteTempDir(entry.text);
+        if (Array.isArray(entry.parts)) {
+          for (const part of entry.parts) {
+            if (part.type === "text") part.text = rewriteTempDir(part.text);
+          }
+        }
+      }
+    }
     if (options?.persist !== false) {
       await this.rt.store.saveAsync(toStoredSession(session));
     }
@@ -735,6 +771,7 @@ export class SessionManager {
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
     session.tokenEstimateRatio = undefined;
+    session.learnedRequestByteLimit = undefined;
     session.providerResponseState = undefined;
     session.responsesChainingDisabled = false;
     session.reasoningIncludeDisabled = false;

@@ -12,6 +12,18 @@ import { runChatOnce } from "./chat.js";
 import { runResponsesOnce } from "./responses.js";
 export { sentRequestModel };
 
+export function omitUnsupportedImages(config: HarnessConfig, messages: WireMessage[]): WireMessage[] {
+  if (modelSupportsImages(config, sentRequestModel(config)) !== false) return messages;
+  return messages.map((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image")
+    ? {
+        ...message,
+        content: message.content.map((part): WireContentPart => part.type === "image"
+          ? { type: "text", text: "[An image was omitted because the selected model does not support image input.]" }
+          : part),
+      }
+    : message);
+}
+
 export async function streamChatCompletion(
   config: HarnessConfig,
   messages: WireMessage[],
@@ -19,16 +31,7 @@ export async function streamChatCompletion(
   signal: AbortSignal,
   onDelta: (delta: LlmDelta) => void | Promise<void>,
 ): Promise<LlmResult> {
-  const requestMessages = modelSupportsImages(config, sentRequestModel(config)) === false
-    ? messages.map((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image")
-      ? {
-          ...message,
-          content: message.content.map((part): WireContentPart => part.type === "image"
-            ? { type: "text", text: "[An image was omitted because the selected model does not support image input.]" }
-            : part),
-        }
-      : message)
-    : messages;
+  const requestMessages = omitUnsupportedImages(config, messages);
   const style = config.apiStyle ?? "chat";
   const retries = config.requestRetries ?? 0;
   const baseDelay = config.requestRetryDelayMs ?? 500;

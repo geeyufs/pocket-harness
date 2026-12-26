@@ -11,6 +11,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 const BUILD_DIR = path.join(ROOT_DIR, "build");
 const ENTRY_POINT = path.join(ROOT_DIR, "src", "cli.ts");
+const WORKER_ENTRY_POINT = path.join(ROOT_DIR, "src", "imageCompressWorker.ts");
 const SEA_SENTINEL_FUSE = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
 
 const binaryName = process.platform === "win32" ? "pocket-harness.exe" : "pocket-harness";
@@ -81,6 +82,7 @@ function assertBinaryHasSeaFuse(binaryPath) {
 async function compile() {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compile-"));
   const bundlePath = path.join(tempDir, "cli.cjs");
+  const workerBundlePath = path.join(tempDir, "imageCompressWorker.cjs");
   const blobPath = path.join(tempDir, "sea-prep.blob");
   const seaConfigPath = path.join(tempDir, "sea-config.json");
   const stagedBinaryPath = path.join(tempDir, binaryName);
@@ -98,12 +100,30 @@ async function compile() {
         "empty-import-meta": "silent",
       },
     });
+    await esbuild.build({
+      entryPoints: [WORKER_ENTRY_POINT],
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node22",
+      outfile: workerBundlePath,
+      logLevel: "warning",
+      logOverride: {
+        "empty-import-meta": "silent",
+      },
+    });
 
     const seaConfig = {
       main: bundlePath,
       output: blobPath,
       disableExperimentalSEAWarning: true,
       useCodeCache: true,
+      assets: {
+        "imageCompressWorker.cjs": workerBundlePath,
+        "webp_dec.wasm": path.join(ROOT_DIR, "node_modules", "@jsquash", "webp", "codec", "dec", "webp_dec.wasm"),
+        "avif_dec.wasm": path.join(ROOT_DIR, "node_modules", "@jsquash", "avif", "codec", "dec", "avif_dec.wasm"),
+        "jxl_dec.wasm": path.join(ROOT_DIR, "node_modules", "@jsquash", "jxl", "codec", "dec", "jxl_dec.wasm"),
+      },
     };
     fs.writeFileSync(seaConfigPath, `${JSON.stringify(seaConfig, null, 2)}\n`, "utf8");
 

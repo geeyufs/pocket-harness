@@ -47,6 +47,7 @@ export class SessionStoreMutations {
           fs.promises.rm(this.rt.paths.attachmentDir(id), { recursive: true, force: true }),
           fs.promises.rm(this.rt.paths.shellOutputDirectory(id), { recursive: true, force: true }),
           fs.promises.rm(this.rt.paths.turnFileDirectory(id), { recursive: true, force: true }),
+          fs.promises.rm(this.rt.paths.tempImageDirectory(id), { recursive: true, force: true }),
         ]);
         this.rt.cache.delete(id);
         this.rt.largeStrings.clear();

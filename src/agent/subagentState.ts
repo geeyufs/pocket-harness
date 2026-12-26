@@ -111,6 +111,7 @@ export class SubagentStateManager {
       child.systemPrompt = updated.systemPrompt;
       child.operatorModeInjected = updated.injected;
     }
+    const modelChanged = child.model !== session.model;
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
     child.supportsImages = session.supportsImages;
@@ -119,6 +120,14 @@ export class SubagentStateManager {
     if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;
     if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
     if (session.maxOutputTokens !== undefined) child.maxOutputTokens = session.maxOutputTokens;
+    if (modelChanged) {
+      child.learnedRequestByteLimit = session.learnedRequestByteLimit;
+    } else if (session.learnedRequestByteLimit !== undefined) {
+      child.learnedRequestByteLimit =
+        child.learnedRequestByteLimit === undefined
+          ? session.learnedRequestByteLimit
+          : Math.min(child.learnedRequestByteLimit, session.learnedRequestByteLimit);
+    }
     child.mcpTools = [...session.mcpTools];
     child.extensionsLoaded = session.extensionsLoaded;
     if (session.hooks !== undefined) child.hooks = [...session.hooks];

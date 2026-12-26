@@ -1,9 +1,9 @@
 import * as path from "node:path";
-import type { HarnessConfig } from "../config.js";
-import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
+import { DEFAULT_MAX_REQUEST_BYTES, MIN_MAX_REQUEST_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
+import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
 import { loadSkillsByPaths, mergeDiscoveredSkills, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { extractLoadedNestedInstructions } from "./sessions.js";
-import { addTokenUsage } from "../llm.js";
+import { addTokenUsage, omitUnsupportedImages } from "../llm.js";
 import { writeSessionsLog } from "../debugLog.js";
 import { TOOL_DEFINITIONS } from "../tools.js";
 import type { AgentHost, McpToolBinding, TokenUsage, ToolDefinition, WireMessage } from "../types.js";
@@ -167,10 +167,15 @@ export class ContextUsageManager {
     };
   }
 
-  clearProviderMeasurement(session: AgentSession): void {
+  clearProviderMeasurement(
+    session: AgentSession,
+    options?: { preserveResponseChain?: boolean },
+  ): void {
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
-    session.providerResponseState = undefined;
+    if (options?.preserveResponseChain !== true) {
+      session.providerResponseState = undefined;
+    }
   }
 
   repairSessionHistory(session: AgentSession): void {
@@ -419,6 +424,43 @@ export class ContextUsageManager {
 
   estimatedContextTokens(session: AgentSession, tools: readonly ToolDefinition[]): number {
     return this.localContextTokens(session, tools) * Math.max(1, session.tokenEstimateRatio ?? 1);
+  }
+
+  effectiveMaxRequestBytes(session: AgentSession): number {
+    const configured = this.configForSession(session).maxRequestBytes;
+    const base =
+      configured !== undefined && Number.isFinite(configured) && configured > 0
+        ? Math.max(MIN_MAX_REQUEST_BYTES, Math.floor(configured))
+        : DEFAULT_MAX_REQUEST_BYTES;
+    const learned = session.learnedRequestByteLimit;
+    if (learned !== undefined && Number.isFinite(learned) && learned > 0) {
+      return Math.max(MIN_LEARNED_REQUEST_BYTES, Math.min(base, Math.floor(learned)));
+    }
+    return base;
+  }
+
+  estimatedRequestBytes(
+    session: AgentSession,
+    tools: readonly ToolDefinition[],
+    summaryCtx?: ConversationSummaryContext,
+    options?: { requestConfig?: HarnessConfig; respectChaining?: boolean },
+  ): number {
+    const cfg = options?.requestConfig ?? this.sessionConfig(session);
+    const useChaining =
+      options?.respectChaining === true &&
+      shouldUseResponsesChaining(cfg) &&
+      session.responsesChainingDisabled !== true &&
+      session.providerResponseState !== undefined;
+    const messages = useChaining
+      ? session.messages.slice(session.providerResponseState!.nextInputIndex)
+      : session.messages;
+    return estimateRequestBytes(
+      session.systemPrompt,
+      session.historySummary,
+      omitUnsupportedImages(cfg, messages),
+      tools,
+      summaryCtx ?? this.summaryContext(session),
+    );
   }
 
   archivedMessageLimit(session?: AgentSession): number {

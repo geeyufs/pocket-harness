@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
+import { DEFAULT_MAX_REQUEST_BYTES, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
 import { parseBoolean, pickBoolean, pickCompactBuffer, pickCompactionEffort, pickJsonObject, pickModelCatalog, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
 export function shouldUseResponsesChaining(
@@ -69,6 +69,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
   const modelCatalog = pickModelCatalog(raw, issues);
   const webSearchProviders = pickWebSearchProviders(raw, issues);
   const maxSteps = pickNumber("maxSteps", raw, issues, { integer: true, min: 1 });
+  const maxRequestBytes = pickNumber("maxRequestBytes", raw, issues, { integer: true, min: MIN_MAX_REQUEST_BYTES });
   const parsed: HarnessConfig = {
     baseUrl: pickString("baseUrl", raw, issues) ?? "",
     apiKey: pickString("apiKey", raw, issues) ?? "",
@@ -108,6 +109,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
     precomputeCompaction: pickBoolean("precomputeCompaction", raw, issues) ?? true,
     compactBuffer: pickCompactBuffer(raw, issues),
+    ...(maxRequestBytes === undefined ? {} : { maxRequestBytes }),
     archivedMessageLimit:
       pickNumber("archivedMessageLimit", raw, issues, {
         integer: true,
@@ -230,6 +232,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,
     `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
+    `maxRequestBytes:    ${config.maxRequestBytes ?? `(${DEFAULT_MAX_REQUEST_BYTES} default, adapts downward on HTTP 413)`}`,
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(50% of kept tail, or window/32 if tail is 0)"}`,

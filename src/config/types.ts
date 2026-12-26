@@ -2,6 +2,9 @@ import type { CompactBuffer } from "../context.js";
 
 export const MAX_TIMER_DELAY_MS = 24 * 24 * 60 * 60 * 1000;
 
+export const DEFAULT_MAX_REQUEST_BYTES = 6 * 1024 * 1024;
+export const MIN_MAX_REQUEST_BYTES = 256 * 1024;
+
 export const REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
@@ -149,6 +152,7 @@ export interface HarnessConfig {
   autoCompact: boolean;
   precomputeCompaction: boolean;
   compactBuffer: CompactBuffer | undefined;
+  maxRequestBytes?: number;
   archivedMessageLimit: number;
   keepRecentTokens: CompactBuffer | undefined;
   summaryMaxTokens: CompactBuffer | undefined;

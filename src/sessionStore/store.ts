@@ -89,6 +89,10 @@ export class SessionStore {
     return this.rt.paths.shellOutputDirectory(id);
   }
 
+  tempImageDirectory(id: string): string {
+    return this.rt.paths.tempImageDirectory(id);
+  }
+
   saveTurnFiles(id: string, turnId: string, text: string | undefined): Promise<void> {
     return this.rt.attachments.saveTurnFiles(id, turnId, text);
   }
@@ -103,6 +107,10 @@ export class SessionStore {
 
   copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
     return this.rt.attachments.copyShellOutputAsync(sourceId, targetId);
+  }
+
+  copyTempImagesAsync(sourceId: string, targetId: string): Promise<void> {
+    return this.rt.attachments.copyTempImagesAsync(sourceId, targetId);
   }
 
   assertAttachmentCapacityAsync(id: string, value: { messages: WireMessage[]; archivedMessages: WireMessage[]; transcript: TranscriptEntry[] }, parts: readonly WireContentPart[] = []): Promise<void> {

@@ -2,7 +2,8 @@ import { abortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsForModel } from "../compaction.js";
 import type { HarnessConfig } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCompactionUserMessage, collectGroundingFacts, estimateMessageTokens, estimateRequestTokens, estimateTokens, resolveSummaryMaxTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCompactionUserMessage, collectGroundingFacts, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, resolveSummaryMaxTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText } from "../context.js";
+import { compressImageBase64Async } from "../imageCompress.js";
 import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion } from "../llm.js";
 import {
   classifyReadFileInstructionCall,
@@ -13,6 +14,7 @@ import { writeTokenLog } from "../debugLog.js";
 import { truncateMiddle } from "../tools.js";
 import type { AgentHost, StopReason, ToolDefinition, WireContent, WireContentPart, WireMessage } from "../types.js";
 import { beginCompactionTransaction, emitModelUsage, errorMessage, newId } from "./helpers.js";
+import { DROPPED_IMAGE_HISTORY_NOTICE } from "./oversizedImages.js";
 import { type AgentSession, type AutomaticCompactionAttempt, HarnessError, isCompactionSizeFailure, isPrunedToolOutput, MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MAX_COMPACTION_OUTPUT_RETRIES, MediaCompactionError, MIN_COMPACTION_OUTPUT_TOKENS } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
@@ -544,6 +546,306 @@ export class CompactionManager {
     }
     if (changed) this.resetPrecompute(session, true);
     return changed;
+  }
+
+  pruneOldToolImages(
+    session: AgentSession,
+    targetBytes: number,
+    tools: readonly ToolDefinition[],
+    options: {
+      protectLatestToolImageMessages?: number;
+      minMessageIndex?: number;
+      requestConfig?: HarnessConfig;
+      respectChaining?: boolean;
+    } = {},
+  ): { changed: boolean; prunedImageCount: number; savedBytes: number } {
+    const startIndex = Math.max(0, options.minMessageIndex ?? 0);
+    const imageMessageIndices: number[] = [];
+    for (let index = startIndex; index < session.messages.length; index++) {
+      const message = session.messages[index]!;
+      if (
+        message.role === "user" &&
+        message.origin === "tool" &&
+        Array.isArray(message.content) &&
+        message.content.some((part) => part.type === "image")
+      ) {
+        imageMessageIndices.push(index);
+      }
+    }
+    const protectCount = Math.max(0, options.protectLatestToolImageMessages ?? 1);
+    const eligibleCount = Math.max(0, imageMessageIndices.length - protectCount);
+    if (eligibleCount === 0) return { changed: false, prunedImageCount: 0, savedBytes: 0 };
+
+    let currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+      ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
+      ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
+    });
+    if (currentBytes <= targetBytes) return { changed: false, prunedImageCount: 0, savedBytes: 0 };
+
+    let changed = false;
+    let prunedImageCount = 0;
+    let savedBytes = 0;
+    for (let i = 0; i < eligibleCount && currentBytes > targetBytes; i++) {
+      const index = imageMessageIndices[i]!;
+      const message = session.messages[index]!;
+      if (!Array.isArray(message.content)) continue;
+      let removedInMessage = 0;
+      const nextParts: WireContentPart[] = message.content.map((part) => {
+        if (part.type !== "image") return part;
+        removedInMessage += 1;
+        return { type: "text", text: DROPPED_IMAGE_HISTORY_NOTICE };
+      });
+      if (removedInMessage === 0) continue;
+      const prunedMessage: WireMessage = { ...message, content: nextParts };
+      const beforeBytes = estimateMessageBytes(message);
+      const afterBytes = estimateMessageBytes(prunedMessage);
+      const saving = Math.max(0, beforeBytes - afterBytes);
+      if (saving === 0) continue;
+      this.rt.context.appendArchivedMessages(session, [message]);
+      session.messages[index] = prunedMessage;
+      currentBytes = Math.max(0, currentBytes - saving);
+      savedBytes += saving;
+      prunedImageCount += removedInMessage;
+      changed = true;
+    }
+    if (changed) {
+      this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
+      this.resetPrecompute(session, true);
+    }
+    return { changed, prunedImageCount, savedBytes };
+  }
+
+  async recompressImagesForPayloadLimit(
+    session: AgentSession,
+    targetBytes: number,
+    tools: readonly ToolDefinition[],
+    signal?: AbortSignal,
+    options: {
+      minMessageIndex?: number;
+      requestConfig?: HarnessConfig;
+      respectChaining?: boolean;
+    } = {},
+  ): Promise<{ changed: boolean; recompressedCount: number; savedBytes: number }> {
+    const startIndex = Math.max(0, options.minMessageIndex ?? 0);
+    const imageLocations: Array<{ messageIndex: number; partIndex: number; base64Len: number }> = [];
+    for (let messageIndex = startIndex; messageIndex < session.messages.length; messageIndex++) {
+      const message = session.messages[messageIndex]!;
+      if (!Array.isArray(message.content)) continue;
+      for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
+        const part = message.content[partIndex]!;
+        if (part.type === "image") {
+          imageLocations.push({ messageIndex, partIndex, base64Len: part.data.length });
+        }
+      }
+    }
+    if (imageLocations.length === 0) {
+      return { changed: false, recompressedCount: 0, savedBytes: 0 };
+    }
+    const currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+      ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
+      ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
+    });
+    if (currentBytes <= targetBytes) {
+      return { changed: false, recompressedCount: 0, savedBytes: 0 };
+    }
+    const totalImageBase64Bytes = imageLocations.reduce((sum, item) => sum + item.base64Len, 0);
+    const nonImageBytes = Math.max(0, currentBytes - totalImageBase64Bytes);
+    const availableBase64Budget = Math.max(0, targetBytes - nonImageBytes);
+    // Base64 expands raw bytes by 4/3, so convert base64 budget back to raw bytes per image.
+    const perImageRawBudget = Math.max(
+      1,
+      Math.floor(((availableBase64Budget / imageLocations.length) * 3) / 4),
+    );
+
+    let changed = false;
+    let recompressedCount = 0;
+    let savedBytes = 0;
+    const byMessage = new Map<number, number[]>();
+    for (const loc of imageLocations) {
+      const list = byMessage.get(loc.messageIndex) ?? [];
+      list.push(loc.partIndex);
+      byMessage.set(loc.messageIndex, list);
+    }
+
+    for (const [messageIndex, partIndices] of byMessage) {
+      const message = session.messages[messageIndex]!;
+      if (!Array.isArray(message.content)) continue;
+      const nextParts: WireContentPart[] = [];
+      let messageChanged = false;
+      const partIndexSet = new Set(partIndices);
+      for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
+        const part = message.content[partIndex]!;
+        if (part.type !== "image" || !partIndexSet.has(partIndex)) {
+          nextParts.push(part);
+          continue;
+        }
+        const currentRawBytes = Math.floor((part.data.length * 3) / 4);
+        const compressed = await compressImageBase64Async(part.data, part.mimeType, {
+          maxOutputBytes: Math.max(1, Math.min(perImageRawBudget, Math.floor(currentRawBytes * 0.65))),
+          quality: 68,
+          smallPngKeepBytes: 0,
+          signal,
+        });
+        if (compressed.data.length < part.data.length) {
+          nextParts.push({
+            type: "image",
+            mimeType: compressed.mimeType,
+            data: compressed.data,
+          });
+          if (compressed.note !== undefined) {
+            nextParts.push({ type: "text", text: compressed.note });
+          }
+          messageChanged = true;
+          recompressedCount += 1;
+        } else {
+          nextParts.push(part);
+        }
+      }
+      if (!messageChanged) continue;
+      const nextMessage: WireMessage = { ...message, content: nextParts };
+      const beforeBytes = estimateMessageBytes(message);
+      const afterBytes = estimateMessageBytes(nextMessage);
+      const saving = Math.max(0, beforeBytes - afterBytes);
+      if (saving === 0) continue;
+      this.rt.context.appendArchivedMessages(session, [message]);
+      session.messages[messageIndex] = nextMessage;
+      savedBytes += saving;
+      changed = true;
+    }
+
+    if (changed) {
+      this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
+      this.resetPrecompute(session, true);
+    }
+    return { changed, recompressedCount, savedBytes };
+  }
+
+  pruneOldestUserImageMessageForPayloadLimit(
+    session: AgentSession,
+    targetBytes: number,
+    tools: readonly ToolDefinition[],
+    options: {
+      minMessageIndex?: number;
+      requestConfig?: HarnessConfig;
+      respectChaining?: boolean;
+    } = {},
+  ): boolean {
+    const startIndex = Math.max(0, options.minMessageIndex ?? 0);
+    const index = session.messages.findIndex((message, index) =>
+      index >= startIndex &&
+      message.role === "user" &&
+      message.origin !== "tool" &&
+      Array.isArray(message.content) &&
+      message.content.some((part) => part.type === "image"),
+    );
+    if (index === -1) return false;
+
+    const currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+      ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
+      ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
+    });
+    if (currentBytes <= targetBytes) return false;
+
+    const message = session.messages[index]!;
+    if (!Array.isArray(message.content)) return false;
+    const content: WireContentPart[] = message.content.map((part) =>
+      part.type === "image" ? { type: "text", text: DROPPED_IMAGE_HISTORY_NOTICE } : part,
+    );
+    this.rt.context.appendArchivedMessages(session, [message]);
+    session.messages[index] = { ...message, content };
+    this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
+    this.resetPrecompute(session, true);
+    return true;
+  }
+
+  pruneOldToolOutputsByBytes(
+    session: AgentSession,
+    targetBytes: number,
+    tools: readonly ToolDefinition[],
+    options: {
+      protectLatestToolMessages?: number;
+      minSavingsBytes?: number;
+      minMessageIndex?: number;
+      requestConfig?: HarnessConfig;
+      respectChaining?: boolean;
+    } = {},
+  ): { changed: boolean; prunedCount: number; savedBytes: number } {
+    const startIndex = Math.max(0, options.minMessageIndex ?? 0);
+    const protectedSkillCallIds = new Set<string>();
+    for (const message of session.messages) {
+      if (message.role !== "assistant" || message.tool_calls === undefined) continue;
+      for (const toolCall of message.tool_calls) {
+        if (toolCall.function.name === "skill") protectedSkillCallIds.add(toolCall.id);
+      }
+    }
+    const lastAssistantIndex = session.messages.findLastIndex(
+      (message) => message.role === "assistant",
+    );
+    const lastAssistantWithCallsIndex = session.messages.findLastIndex(
+      (message) => message.role === "assistant" && (message.tool_calls?.length ?? 0) > 0,
+    );
+    const hasPendingToolBatch =
+      lastAssistantWithCallsIndex >= 0 && lastAssistantIndex === lastAssistantWithCallsIndex;
+    const protectLatest = options.protectLatestToolMessages;
+    const candidates: Array<{ index: number; message: WireMessage; bytes: number }> = [];
+    for (let index = startIndex; index < session.messages.length; index++) {
+      const message = session.messages[index]!;
+      if (message.role !== "tool") continue;
+      // Protect all tool outputs belonging to the latest unseen parallel tool batch by default.
+      if (protectLatest === undefined && hasPendingToolBatch && index > lastAssistantWithCallsIndex) {
+        continue;
+      }
+      if (message.tool_call_id !== undefined && protectedSkillCallIds.has(message.tool_call_id)) {
+        continue;
+      }
+      const content = wireContentText(message.content);
+      if (isPrunedToolOutput(content)) continue;
+      candidates.push({ index, message, bytes: Buffer.byteLength(content, "utf8") });
+    }
+    const eligible =
+      protectLatest === undefined
+        ? candidates
+        : candidates.slice(0, Math.max(0, candidates.length - Math.max(0, protectLatest)));
+    if (eligible.length === 0) return { changed: false, prunedCount: 0, savedBytes: 0 };
+
+    let currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+      ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
+      ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
+    });
+    if (currentBytes <= targetBytes) return { changed: false, prunedCount: 0, savedBytes: 0 };
+
+    // Prune largest eligible tool outputs first to free bytes while disturbing as few messages as possible.
+    eligible.sort((left, right) => right.bytes - left.bytes);
+    const minSavingsBytes = Math.max(1, options.minSavingsBytes ?? 512);
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+    let changed = false;
+    let prunedCount = 0;
+    let savedBytes = 0;
+    for (const candidate of eligible) {
+      if (currentBytes <= targetBytes) break;
+      const content = wireContentText(candidate.message.content);
+      const tokens = Math.ceil(estimateTokens(content) * tokenScale);
+      const placeholder = `[Earlier tool output omitted to fit context. Original length: ${content.length} chars (~${tokens} tokens). Re-read the file or re-run the command before relying on exact details from it.]`;
+      const saving = candidate.bytes - Buffer.byteLength(placeholder, "utf8");
+      if (saving < minSavingsBytes) continue;
+      this.rt.context.appendArchivedMessages(session, [candidate.message]);
+      const {
+        loadedInstructionPaths: _loadedInstructionPaths,
+        discoveredSkillPaths: _discoveredSkillPaths,
+        skillOutputLength: _skillOutputLength,
+        ...prunedMessage
+      } = candidate.message;
+      session.messages[candidate.index] = { ...prunedMessage, content: placeholder };
+      currentBytes = Math.max(0, currentBytes - saving);
+      savedBytes += saving;
+      prunedCount += 1;
+      changed = true;
+    }
+    if (changed) {
+      this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
+      this.resetPrecompute(session, true);
+    }
+    return { changed, prunedCount, savedBytes };
   }
 
   olderCompletedTurns(

@@ -1,4 +1,5 @@
 import test from "node:test";
+import { PNG } from "pngjs";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -386,8 +387,7 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     );
 
     const pngPath = path.join(workspace, "tiny.png");
-    const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
-    fs.writeFileSync(pngPath, Buffer.from(pngData, "base64"));
+    fs.writeFileSync(pngPath, PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(4, 255) }));
     const image = await runCli(
       ["run", "--cwd", workspace, "--image", pngPath, "Describe", "cli", "image"],
       env,
@@ -401,7 +401,7 @@ test("CLI lists and resumes sessions, attaches images, and declines questions wi
     assert.ok(Array.isArray(imageUser.content));
     assert.ok(
       imageUser.content.some(
-        (part) => part.type === "image_url" && part.image_url.url === `data:image/png;base64,${pngData}`,
+        (part) => part.type === "image_url" && part.image_url.url.startsWith("data:image/jpeg;base64,"),
       ),
     );
     const missingImage = await runCli(

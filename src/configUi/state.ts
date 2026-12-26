@@ -228,6 +228,7 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
     precomputeCompaction:
       typeof sanitized.precomputeCompaction === "boolean" ? sanitized.precomputeCompaction : true,
     compactBuffer: sanitized.compactBuffer as HarnessConfig["compactBuffer"],
+    ...(typeof sanitized.maxRequestBytes === "number" ? { maxRequestBytes: sanitized.maxRequestBytes } : {}),
     archivedMessageLimit:
       typeof sanitized.archivedMessageLimit === "number" ? sanitized.archivedMessageLimit : 200,
     keepRecentTokens: sanitized.keepRecentTokens as HarnessConfig["keepRecentTokens"],

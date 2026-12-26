@@ -49,6 +49,7 @@ export const MAX_LINE_COUNT_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_READ_SCAN_BYTES = 8 * 1024 * 1024;
 
 export const MAX_READ_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_READ_RAW_IMAGE_BYTES = 256 * 1024 * 1024;
 
 const MAX_DIFF_CHARS = 2_000_000;
 

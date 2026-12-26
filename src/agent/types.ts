@@ -33,6 +33,8 @@ export const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
 
 export const MAX_ACTIVE_COMPACTION_INPUT_TOKENS = 32_768;
 
+export const MIN_ACTIVE_COMPACTION_BATCH_TOKENS = 2_000;
+
 export const MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS = 8_192;
 
 export const ACTIVE_TURN_COMPACTION_INSTRUCTIONS = [
@@ -94,6 +96,7 @@ export interface SessionCheckpoint {
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
   tokenEstimateRatio?: number;
+  learnedRequestByteLimit?: number;
   title?: string;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
@@ -203,6 +206,7 @@ export interface AgentSession {
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
   tokenEstimateRatio?: number;
+  learnedRequestByteLimit?: number;
   precomputedCompaction?: PrecomputedCompaction;
   precomputeInFlight?: PrecomputeInFlight;
   automaticCompactionAttempts?: Map<number, AutomaticCompactionAttempt>;

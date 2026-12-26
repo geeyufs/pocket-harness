@@ -1,3 +1,4 @@
+import { compressImageBase64Async } from "../imageCompress.js";
 import { truncateMiddle } from "../tools.js";
 import type { McpCallOutcome, ToolContent, ToolKind, WireImage } from "../types.js";
 import { checkMcpImage, isRecord, MAX_ACP_TEXT, MAX_MCP_ACP_BLOCKS, MAX_MCP_ACP_TEXT_CHARS, MAX_MCP_RAW_OUTPUT_CHARS, MAX_MCP_RESULT_IMAGE_CHARS, MAX_MODEL_TOOL_TEXT, type McpRemoteTool } from "./types.js";
@@ -95,7 +96,11 @@ export function boundMcpOutcome(outcome: McpCallOutcome): McpCallOutcome {
   };
 }
 
-export function convertMcpCallResult(rawResult: unknown, toolName: string): McpCallOutcome {
+export async function convertMcpCallResult(
+  rawResult: unknown,
+  toolName: string,
+  signal?: AbortSignal,
+): Promise<McpCallOutcome> {
   const result = isRecord(rawResult) ? rawResult : {};
   const content = Array.isArray(result.content) ? result.content : [];
   const textParts: string[] = [];
@@ -117,11 +122,16 @@ export function convertMcpCallResult(rawResult: unknown, toolName: string): McpC
         textParts.push(omitted);
         acpContent.push({ type: "content", content: { type: "text", text: omitted } });
       } else {
-        textParts.push(`[image returned: ${mimeType}]`);
-        images.push({ mimeType, data: block.data });
+        const compressed = await compressImageBase64Async(block.data, mimeType, { signal });
+        textParts.push(
+          compressed.note === undefined
+            ? `[image returned: ${compressed.mimeType}]`
+            : `[image returned: ${compressed.mimeType}] ${compressed.note}`,
+        );
+        images.push({ mimeType: compressed.mimeType, data: compressed.data });
         acpContent.push({
           type: "content",
-          content: { type: "image", data: block.data, mimeType },
+          content: { type: "image", data: compressed.data, mimeType: compressed.mimeType },
         });
       }
     } else if (block.type === "audio") {
@@ -145,9 +155,17 @@ export function convertMcpCallResult(rawResult: unknown, toolName: string): McpC
             textParts.push(omitted);
             acpContent.push({ type: "content", content: { type: "text", text: omitted } });
           } else {
-            textParts.push(`[Image resource: ${uri} (${mimeType})]`);
-            images.push({ mimeType, data: resource.blob });
-            acpContent.push({ type: "content", content: { type: "image", mimeType, data: resource.blob } });
+            const compressed = await compressImageBase64Async(resource.blob, mimeType, { signal });
+            textParts.push(
+              compressed.note === undefined
+                ? `[Image resource: ${uri} (${compressed.mimeType})]`
+                : `[Image resource: ${uri} (${compressed.mimeType})] ${compressed.note}`,
+            );
+            images.push({ mimeType: compressed.mimeType, data: compressed.data });
+            acpContent.push({
+              type: "content",
+              content: { type: "image", mimeType: compressed.mimeType, data: compressed.data },
+            });
           }
         } else {
           textParts.push(`[Binary resource: ${uri} (${mimeType})]`);
@@ -208,7 +226,11 @@ export function textOutcome(text: string, rawOutput?: unknown, isError = false):
   });
 }
 
-export function convertResourceReadResult(rawResult: unknown, uri: string): McpCallOutcome {
+export async function convertResourceReadResult(
+  rawResult: unknown,
+  uri: string,
+  signal?: AbortSignal,
+): Promise<McpCallOutcome> {
   const result = isRecord(rawResult) ? rawResult : {};
   const contents = Array.isArray(result.contents) ? result.contents : [];
   const textParts: string[] = [];
@@ -240,13 +262,22 @@ export function convertResourceReadResult(rawResult: unknown, uri: string): McpC
           textParts.push(omitted);
           acpContent.push({ type: "content", content: { type: "text", text: omitted } });
         } else {
-          sanitizedContents.push(block);
-          images.push({ mimeType, data: block.blob });
-          const note = `[Image resource: ${blockUri} (${mimeType})]`;
+          const compressed = await compressImageBase64Async(block.blob, mimeType, { signal });
+          if (compressed.converted) {
+            sanitized = true;
+            sanitizedContents.push({ ...block, mimeType: compressed.mimeType, blob: compressed.data });
+          } else {
+            sanitizedContents.push(block);
+          }
+          images.push({ mimeType: compressed.mimeType, data: compressed.data });
+          const note =
+            compressed.note === undefined
+              ? `[Image resource: ${blockUri} (${compressed.mimeType})]`
+              : `[Image resource: ${blockUri} (${compressed.mimeType})] ${compressed.note}`;
           textParts.push(note);
           acpContent.push({
             type: "content",
-            content: { type: "image", mimeType, data: block.blob },
+            content: { type: "image", mimeType: compressed.mimeType, data: compressed.data },
           });
         }
       } else {
@@ -277,7 +308,11 @@ export function convertResourceReadResult(rawResult: unknown, uri: string): McpC
   };
 }
 
-export function convertPromptResult(rawResult: unknown, name: string): McpCallOutcome {
+export async function convertPromptResult(
+  rawResult: unknown,
+  name: string,
+  signal?: AbortSignal,
+): Promise<McpCallOutcome> {
   const result = isRecord(rawResult) ? rawResult : {};
   const messages = Array.isArray(result.messages) ? result.messages : [];
   const parts: string[] = [`Prompt ${name}:`];
@@ -311,9 +346,22 @@ export function convertPromptResult(rawResult: unknown, name: string): McpCallOu
         sanitizedMessages.push({ ...message, content: { type: "text", text: omitted } });
         parts.push(`${role}:\n${omitted}`);
       } else {
-        sanitizedMessages.push(message);
-        images.push({ mimeType, data: content.data });
-        parts.push(`${role}:\n[image: ${mimeType}]`);
+        const compressed = await compressImageBase64Async(content.data, mimeType, { signal });
+        if (compressed.converted) {
+          sanitized = true;
+          sanitizedMessages.push({
+            ...message,
+            content: { ...content, mimeType: compressed.mimeType, data: compressed.data },
+          });
+        } else {
+          sanitizedMessages.push(message);
+        }
+        images.push({ mimeType: compressed.mimeType, data: compressed.data });
+        parts.push(
+          compressed.note === undefined
+            ? `${role}:\n[image: ${compressed.mimeType}]`
+            : `${role}:\n[image: ${compressed.mimeType}] ${compressed.note}`,
+        );
       }
     } else if (content.type === "resource" && isRecord(content.resource)) {
       const resource = content.resource;
@@ -338,9 +386,25 @@ export function convertPromptResult(rawResult: unknown, name: string): McpCallOu
           });
           parts.push(`${role}:\n${omitted}`);
         } else {
-          sanitizedMessages.push(message);
-          images.push({ mimeType: resource.mimeType, data: resource.blob });
-          parts.push(`${role}:\n[image: ${resource.mimeType}]`);
+          const compressed = await compressImageBase64Async(resource.blob, resource.mimeType, { signal });
+          if (compressed.converted) {
+            sanitized = true;
+            sanitizedMessages.push({
+              ...message,
+              content: {
+                ...content,
+                resource: { ...resource, mimeType: compressed.mimeType, blob: compressed.data },
+              },
+            });
+          } else {
+            sanitizedMessages.push(message);
+          }
+          images.push({ mimeType: compressed.mimeType, data: compressed.data });
+          parts.push(
+            compressed.note === undefined
+              ? `${role}:\n[image: ${compressed.mimeType}]`
+              : `${role}:\n[image: ${compressed.mimeType}] ${compressed.note}`,
+          );
         }
       } else {
         sanitizedMessages.push(message);

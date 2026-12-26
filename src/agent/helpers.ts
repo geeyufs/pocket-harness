@@ -36,6 +36,7 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
     lastCompaction: session.lastCompaction === undefined ? undefined : { ...session.lastCompaction },
     providerPromptTokens: session.providerPromptTokens,
     providerPromptMessageCount: session.providerPromptMessageCount,
+    learnedRequestByteLimit: session.learnedRequestByteLimit,
     providerResponseState: session.providerResponseState,
     compactionOutputCap: session.compactionOutputCap,
   };
@@ -75,6 +76,7 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
         session.contextUsedTokens = original.contextUsedTokens;
         session.providerPromptTokens = original.providerPromptTokens;
         session.providerPromptMessageCount = original.providerPromptMessageCount;
+        session.learnedRequestByteLimit = original.learnedRequestByteLimit;
         session.providerResponseState = original.providerResponseState;
         session.compactionOutputCap = original.compactionOutputCap;
       }
@@ -321,6 +323,7 @@ export function toStoredSession(session: AgentSession): StoredSession {
     ...(session.providerPromptTokens === undefined ? {} : { providerPromptTokens: session.providerPromptTokens }),
     ...(session.providerPromptMessageCount === undefined ? {} : { providerPromptMessageCount: session.providerPromptMessageCount }),
     ...(session.tokenEstimateRatio === undefined ? {} : { tokenEstimateRatio: session.tokenEstimateRatio }),
+    ...(session.learnedRequestByteLimit === undefined ? {} : { learnedRequestByteLimit: session.learnedRequestByteLimit }),
     ...(session.lastCacheUsage === undefined ? {} : { lastCacheUsage: session.lastCacheUsage }),
     ...(session.tokenUsage === undefined ? {} : { tokenUsage: session.tokenUsage }),
     ...(session.todos === undefined ? {} : { todos: session.todos }),

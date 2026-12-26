@@ -1,4 +1,5 @@
 import test from "node:test";
+import { PNG } from "pngjs";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -283,7 +284,15 @@ test("OpenRouter enables Claude caching and preserves request overrides", async 
 test("a text-only model rejects new images and can continue a session with earlier images", async () => {
   const workspace = tempDir("image-compat-ws");
   const dataDir = tempDir("image-compat-data");
-  const server = await startRecordingServer((_, response) => sendChatOk(response));
+  let rejectTextRequest = false;
+  const server = await startRecordingServer((_, response) => {
+    if (rejectTextRequest) {
+      response.writeHead(413, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Payload too large" } }));
+      return;
+    }
+    sendChatOk(response);
+  });
   try {
     const config = makeConfig(server.baseUrl, dataDir, {
       model: "vision", modelCatalog: { vision: { supportsImages: true }, text: { supportsImages: false } },
@@ -293,7 +302,8 @@ test("a text-only model rejects new images and can continue a session with earli
     const events = [];
     const host = makeHost(events);
     const signal = new AbortController().signal;
-    const image = { mimeType: "image/png", data: "aGk=" };
+    const png = PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(4, 255) });
+    const image = { mimeType: "image/png", data: png.toString("base64") };
     await core.prompt(session, { text: "Remember this image", images: [image] }, host, signal);
     core.setSessionModel(session, "text");
     const count = session.messages.length;
@@ -306,6 +316,31 @@ test("a text-only model rejects new images and can continue a session with earli
     assert.match(JSON.stringify(server.requests[1].body.messages), /An image was omitted/);
     assert.ok(session.transcript.some((entry) => entry.parts?.some((part) => part.type === "image")));
     assert.ok(events.some((event) => event.type === "message_delta" && event.text.includes("Earlier images will be omitted")));
+
+    const originalImageMessage = structuredClone(session.messages.find((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image")));
+    assert.ok(originalImageMessage);
+    rejectTextRequest = true;
+    await assert.rejects(
+      core.prompt(session, { text: "Continue with a large text request. ".repeat(1000) }, host, signal),
+      (error) => error.status === 413,
+    );
+    const rejectedRequests = server.requests.slice(2);
+    assert.ok(rejectedRequests.length > 0);
+    for (const { body } of rejectedRequests) {
+      const messages = JSON.stringify(body.messages);
+      assert.match(messages, /An image was omitted because the selected model does not support image input/);
+      assert.doesNotMatch(messages, /image_url|This image was dropped because of size limits/);
+    }
+    const retainedImageMessage = session.messages.find((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image"));
+    assert.deepEqual(retainedImageMessage, originalImageMessage);
+    assert.equal(session.learnedRequestByteLimit, undefined);
+
+    rejectTextRequest = false;
+    core.setSessionModel(session, "vision");
+    await core.prompt(session, { text: "Look at the earlier image" }, host, signal);
+    assert.match(JSON.stringify(server.requests.at(-1).body.messages), /image_url/);
   } finally {
     await server.close();
     removeDir(workspace);

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { formatPostCompactionLiveState, withConversationSummary } from "../context.js";
+import { formatPostCompactionLiveState, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
 import {
   collectAmbientInstructions,
   fetchConfiguredRemoteInstructions,
@@ -12,10 +12,12 @@ import {
   renderInstructionUpdate,
   type InstructionFile,
 } from "../instructions.js";
-import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, sentRequestModel, streamChatCompletion, toolCallsToWire, type LlmResult } from "../llm.js";
+import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, type LlmResult } from "../llm.js";
 import { writeTokenLog } from "../debugLog.js";
+import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
-import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import { attachTrailingLiveStateFallback, beginCompactionTransaction, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import { renderImageSizeNotices } from "./oversizedImages.js";
 import { type AgentSession, STREAM_CHECKPOINT_INTERVAL_MS } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -140,6 +142,8 @@ export class PromptRunner {
         const stepId = newId("msg");
         const thoughtId = newId("thought");
         let result: LlmResult | undefined;
+        let payloadSizeRecoveries = 0;
+        let userImageOmissions = 0;
         let overflowRecoveries = 0;
         let localRequestTokens = 0;
         let remoteRefreshedThisStep = false;
@@ -282,9 +286,10 @@ export class PromptRunner {
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             session.providerResponseState !== undefined;
-          const messagesForRequest = useResponsesChain
-            ? session.messages.slice(session.providerResponseState!.nextInputIndex)
-            : session.messages;
+          const messagesForRequest = renderImageSizeNotices(
+            session.messages,
+            useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
+          );
           const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
           const sendAutoReasoningInclude =
             (requestConfig.apiStyle ?? "chat") === "responses" &&
@@ -562,7 +567,107 @@ export class PromptRunner {
               );
               continue;
             }
-            if (partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
+            const payloadTooLarge = error instanceof LlmError && error.status === 413;
+            if (
+              payloadTooLarge &&
+              partialReply === undefined &&
+              (payloadSizeRecoveries < 3 || userImageOmissions < 3)
+            ) {
+              const chainSliceOptions = {
+                minMessageIndex: useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
+                requestConfig,
+                respectChaining: useResponsesChain,
+              };
+              const estimateActiveBytes = () =>
+                this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+                  requestConfig,
+                  respectChaining: useResponsesChain,
+                });
+              const currentBytes = estimateActiveBytes();
+              const learnedLimit = Math.max(
+                MIN_LEARNED_REQUEST_BYTES,
+                Math.min(
+                  session.learnedRequestByteLimit ?? Number.POSITIVE_INFINITY,
+                  Math.floor(currentBytes * 0.85),
+                ),
+              );
+              const targetBytes = Math.max(
+                1,
+                Math.floor(Math.min(currentBytes, learnedLimit) * REQUEST_BYTES_HYSTERESIS_RATIO),
+              );
+              const transaction = beginCompactionTransaction(session, host);
+              const sendsImages = modelSupportsImages(modelCallConfig, sentRequestModel(modelCallConfig)) !== false;
+              let usedAfterPrune: number | undefined;
+              try {
+                let prunedForSize = false;
+                let recompressedForSize = false;
+                if (payloadSizeRecoveries < 3) {
+                  if (sendsImages) {
+                    const prunedOldImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
+                      protectLatestToolImageMessages: 1,
+                      ...chainSliceOptions,
+                    });
+                    prunedForSize = prunedOldImages.changed;
+                    if (estimateActiveBytes() > learnedLimit) {
+                      const recompressed = await this.rt.compaction.recompressImagesForPayloadLimit(
+                        session,
+                        targetBytes,
+                        tools,
+                        signal,
+                        chainSliceOptions,
+                      );
+                      recompressedForSize = recompressed.changed;
+                      if (recompressedForSize) prunedForSize = true;
+                    }
+                  }
+                  if (estimateActiveBytes() > learnedLimit) {
+                    const prunedOutputs = this.rt.compaction.pruneOldToolOutputsByBytes(session, targetBytes, tools, chainSliceOptions);
+                    if (prunedOutputs.changed) prunedForSize = true;
+                  }
+                  if (sendsImages && !recompressedForSize && estimateActiveBytes() > learnedLimit) {
+                    const prunedLatestImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
+                      protectLatestToolImageMessages: 0,
+                      ...chainSliceOptions,
+                    });
+                    if (prunedLatestImages.changed) prunedForSize = true;
+                  }
+                }
+                if (
+                  sendsImages &&
+                  userImageOmissions < 3 &&
+                  !recompressedForSize &&
+                  (!prunedForSize || estimateActiveBytes() > learnedLimit || payloadSizeRecoveries >= 3) &&
+                  this.rt.compaction.pruneOldestUserImageMessageForPayloadLimit(session, targetBytes, tools, chainSliceOptions)
+                ) {
+                  userImageOmissions += 1;
+                  prunedForSize = true;
+                }
+                throwIfAborted(signal);
+                if (prunedForSize) {
+                  session.learnedRequestByteLimit = learnedLimit;
+                  this.rt.context.clearProviderMeasurement(session, {
+                    preserveResponseChain: chainSliceOptions.minMessageIndex > 0,
+                  });
+                  usedAfterPrune = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
+                  session.contextUsedTokens = usedAfterPrune;
+                  await this.rt.core.persistSessionAsync(session, host);
+                }
+              } catch (recoveryError) {
+                await transaction.rollback(recoveryError);
+                throw recoveryError;
+              }
+              if (usedAfterPrune !== undefined) {
+                payloadSizeRecoveries += 1;
+                host.debug?.(
+                  `Model rejected request with HTTP 413; reduced request payload (learned byte cap ~${Math.round(learnedLimit / 1024)} KB) and retrying without compaction.`,
+                );
+                await this.rt.context.emitUsage(host, session, usedAfterPrune);
+                continue;
+              }
+              await transaction.rollback(error);
+            }
+            // A 413 can come from a request size limit before the model sees the prompt.
+            if (payloadTooLarge || partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
             overflowRecoveries += 1;
             host.debug?.(
               `Model reported context overflow; forcing compaction and retrying once: ${errorMessage(error)}`,
@@ -584,6 +689,9 @@ export class PromptRunner {
             clearTimeout(checkpointTimer);
             await checkpointSave;
           }
+        }
+        if (result === undefined) {
+          break;
         }
         stepNumber += 1;
         if (requestConfig.sessionsLog && result.usage !== undefined) {

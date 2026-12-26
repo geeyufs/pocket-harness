@@ -30,9 +30,13 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
   ".gif": "image/gif",
   ".webp": "image/webp",
   ".bmp": "image/bmp",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+  ".avif": "image/avif",
+  ".jxl": "image/jxl",
 };
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_RAW_IMAGE_BYTES = 256 * 1024 * 1024;
 
 export const USAGE = `${APP_TITLE} ${VERSION}
 
@@ -278,36 +282,15 @@ export function readImageAttachment(
   if (stat.size === 0) {
     throw new CliError(`Image file is empty: ${imagePath}`);
   }
-  if (stat.size > MAX_IMAGE_BYTES) {
-    throw new CliError(
-      `Image file ${imagePath} is too large (${stat.size} bytes, limit ${MAX_IMAGE_BYTES}).`,
-    );
-  }
-  let buffer: Buffer;
-  try {
-    buffer = fs.readFileSync(resolved);
-  } catch (error) {
-    throw new CliError(
-      `Could not read image ${imagePath}: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  if (buffer.length === 0) {
-    throw new CliError(`Image file is empty: ${imagePath}`);
-  }
-  if (buffer.length > MAX_IMAGE_BYTES) {
-    throw new CliError(
-      `Image file ${imagePath} is too large (${buffer.length} bytes, limit ${MAX_IMAGE_BYTES}).`,
-    );
-  }
   const mimeType = IMAGE_MIME_TYPES[path.extname(resolved).toLowerCase()];
-  if (mimeType === undefined) {
+  if (stat.size > MAX_RAW_IMAGE_BYTES) {
     throw new CliError(
-      `Unsupported image type for ${imagePath}. Supported extensions: .png, .jpg, .jpeg, .gif, .webp, .bmp`,
+      `Image file ${imagePath} is too large (${stat.size} bytes, limit ${MAX_RAW_IMAGE_BYTES}).`,
     );
   }
   return {
     name: imagePath,
-    image: { mimeType, data: buffer.toString("base64") },
+    image: { mimeType: mimeType ?? "application/octet-stream", data: "", sourcePath: resolved, rawBytes: stat.size },
   };
 }
 

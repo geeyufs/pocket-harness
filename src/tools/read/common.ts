@@ -327,5 +327,52 @@ export function detectImageMimeType(head: Buffer): string | undefined {
   ) {
     return "image/webp";
   }
+  if (
+    head.length >= 18 &&
+    head[0] === 0x42 &&
+    head[1] === 0x4d &&
+    head[6] === 0x00 &&
+    head[7] === 0x00 &&
+    head[8] === 0x00 &&
+    head[9] === 0x00
+  ) {
+    const dibSize = head.readUInt32LE(14);
+    if (dibSize === 12 || dibSize === 40 || dibSize === 52 || dibSize === 56 || dibSize === 108 || dibSize === 124) {
+      return "image/bmp";
+    }
+  }
+  if (
+    head.length >= 4 &&
+    ((head[0] === 0x49 && head[1] === 0x49 && head[2] === 0x2a && head[3] === 0x00) ||
+      (head[0] === 0x4d && head[1] === 0x4d && head[2] === 0x00 && head[3] === 0x2a))
+  ) {
+    return "image/tiff";
+  }
+  if (head.length >= 16 && head.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = head.subarray(8, 12).toString("ascii");
+    if (brand === "avif" || brand === "avis") return "image/avif";
+    for (let off = 16; off + 4 <= head.length; off += 4) {
+      const compat = head.subarray(off, off + 4).toString("ascii");
+      if (compat === "avif" || compat === "avis") return "image/avif";
+    }
+  }
+  if (
+    (head.length >= 2 && head[0] === 0xff && head[1] === 0x0a) ||
+    (head.length >= 12 &&
+      head[0] === 0x00 &&
+      head[1] === 0x00 &&
+      head[2] === 0x00 &&
+      head[3] === 0x0c &&
+      head[4] === 0x4a &&
+      head[5] === 0x58 &&
+      head[6] === 0x4c &&
+      head[7] === 0x20 &&
+      head[8] === 0x0d &&
+      head[9] === 0x0a &&
+      head[10] === 0x87 &&
+      head[11] === 0x0a)
+  ) {
+    return "image/jxl";
+  }
   return undefined;
 }

@@ -550,7 +550,7 @@ export abstract class McpConnectionBase {
     return await this.runInteractive(signal, elicit, async () => {
       const result = await this.request("tools/call", { name: toolName, arguments: args },
         { signal, ...(scope === undefined ? {} : { scope }) });
-      return boundMcpOutcome(convertMcpCallResult(result, toolName));
+      return boundMcpOutcome(await convertMcpCallResult(result, toolName, signal));
     }, callerSessionId ?? scope?.sessionId);
   }
 

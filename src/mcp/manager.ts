@@ -214,7 +214,7 @@ export class McpManager {
             "resources",
           );
           const rawResult = await connection.readResource(uri, signal, scope, elicit);
-          return boundMcpOutcome(convertResourceReadResult(rawResult, uri));
+          return boundMcpOutcome(await convertResourceReadResult(rawResult, uri, signal));
         },
       });
     }
@@ -315,7 +315,7 @@ export class McpManager {
             "prompts",
           );
           const rawResult = await connection.getPrompt(name, promptArguments, signal, scope, elicit);
-          return boundMcpOutcome(convertPromptResult(rawResult, name));
+          return boundMcpOutcome(await convertPromptResult(rawResult, name, signal));
         },
       });
     }

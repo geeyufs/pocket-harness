@@ -42,7 +42,8 @@ export function asLocations(locations: ToolLocation[]): acp.ToolCallLocation[] {
   return locations as unknown as acp.ToolCallLocation[];
 }
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+// Bound each inline image before prompt setup decodes and compresses it.
+const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
 
 function base64DecodedBytes(data: string): number {
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;

@@ -3,9 +3,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { throwIfAborted } from "../../abort.js";
+import { compressImageBufferAsync } from "../../imageCompress.js";
 import { languageForFile } from "../../outline.js";
 import type { ToolContext, ToolResult } from "../../types.js";
-import { booleanArg, DEFAULT_READ_LINES, detectUtf16Bom, formatT3FileExcerptText, integerArg, isChunkValidUtf8, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES, MAX_READ_LINES, MAX_READ_SCAN_BYTES, stringArg, ToolInputError } from "../common.js";
+import { booleanArg, DEFAULT_READ_LINES, detectUtf16Bom, formatT3FileExcerptText, integerArg, isChunkValidUtf8, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES, MAX_READ_LINES, MAX_READ_RAW_IMAGE_BYTES, MAX_READ_SCAN_BYTES, stringArg, ToolInputError } from "../common.js";
 import { detectImageMimeType, incompleteUtf8SuffixLength, readBoundedFileBuffer, readWholeDecodedFile, utf8PrefixWithinChars } from "./common.js";
 import { buildFileOutlineResult, buildFileSymbolResult } from "./outline.js";
 import { buildFileMetadataResult } from "./metadata.js";
@@ -106,11 +107,11 @@ export async function toolReadFile(
 
   let headSlice: Buffer | undefined;
   if (stat.isFile() && stat.size >= 2) {
-    const head = Buffer.alloc(12);
+    const head = Buffer.alloc(32);
     const peekHandle = await fs.promises.open(filePath, "r");
     let headBytes = 0;
     try {
-      const readRes = await peekHandle.read(head, 0, Math.min(12, stat.size), 0);
+      const readRes = await peekHandle.read(head, 0, Math.min(32, stat.size), 0);
       headBytes = readRes.bytesRead;
     } finally {
       await peekHandle.close();
@@ -150,9 +151,9 @@ export async function toolReadFile(
           `${display} is an image (${imageMime}); "offset", "limit", "cursor", "outline", and "symbol" are not supported for image files.`,
         );
       }
-      if (stat.size > MAX_READ_IMAGE_BYTES) {
+      if (stat.size > MAX_READ_RAW_IMAGE_BYTES) {
         throw new Error(
-          `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit (${stat.size} bytes).`,
+          `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_RAW_IMAGE_BYTES / (1024 * 1024))} MB raw read limit (${stat.size} bytes).`,
         );
       }
       const chunks: Buffer[] = [];
@@ -162,14 +163,14 @@ export async function toolReadFile(
         const chunkBuf = Buffer.alloc(64 * 1024);
         while (true) {
           throwIfAborted(context.signal);
-          const remaining = MAX_READ_IMAGE_BYTES - totalBytes + 1;
+          const remaining = MAX_READ_RAW_IMAGE_BYTES - totalBytes + 1;
           const toRead = Math.min(chunkBuf.length, remaining);
           const { bytesRead } = await imgHandle.read(chunkBuf, 0, toRead, null);
           if (bytesRead === 0) break;
           totalBytes += bytesRead;
-          if (totalBytes > MAX_READ_IMAGE_BYTES) {
+          if (totalBytes > MAX_READ_RAW_IMAGE_BYTES) {
             throw new Error(
-              `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit.`,
+              `${display} is an image (${imageMime}) larger than the ${Math.round(MAX_READ_RAW_IMAGE_BYTES / (1024 * 1024))} MB raw read limit.`,
             );
           }
           chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
@@ -178,20 +179,39 @@ export async function toolReadFile(
         await imgHandle.close();
       }
       const bytes = Buffer.concat(chunks, totalBytes);
-      const data = bytes.toString("base64");
-      const output = `Image ${display} (${imageMime}, ${bytes.length} bytes).`;
+      const compressed = await compressImageBufferAsync(bytes, imageMime, { signal: context.signal });
+      if (compressed.rawBytes > MAX_READ_IMAGE_BYTES) {
+        throw new Error(
+          `${display} is an image (${compressed.mimeType}) that remains larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit after compression (${compressed.rawBytes} bytes).`,
+        );
+      }
+      const originalDims =
+        compressed.originalWidth !== undefined && compressed.originalHeight !== undefined
+          ? `${compressed.originalWidth}x${compressed.originalHeight}, `
+          : "";
+      const finalDims =
+        compressed.width !== undefined && compressed.height !== undefined
+          ? `${compressed.width}x${compressed.height}, `
+          : "";
+      const oversizedNote =
+        bytes.length > MAX_READ_IMAGE_BYTES
+          ? ` The file on disk (${(bytes.length / (1024 * 1024)).toFixed(1)} MB) exceeded 20 MB and was automatically compressed for viewing; the original file on disk was not modified.`
+          : "";
+      const output = compressed.converted
+        ? `Image ${display} (${compressed.mimeType}, ${finalDims}${compressed.rawBytes} bytes; original on disk: ${imageMime}, ${originalDims}${bytes.length} bytes).${oversizedNote}${compressed.note === undefined ? "" : ` ${compressed.note}`}`
+        : `Image ${display} (${imageMime}, ${bytes.length} bytes).`;
       return {
         output,
         isError: false,
-        images: [{ mimeType: imageMime, data }],
+        images: [{ mimeType: compressed.mimeType, data: compressed.data }],
         acpContent: [
           { type: "content", content: { type: "text", text: output } },
-          { type: "content", content: { type: "image", mimeType: imageMime, data } },
+          { type: "content", content: { type: "image", mimeType: compressed.mimeType, data: compressed.data } },
         ],
         rawOutput: {
           path: filePath,
-          mimeType: imageMime,
-          bytes: bytes.length,
+          mimeType: compressed.mimeType,
+          bytes: compressed.rawBytes,
           output,
         },
       };

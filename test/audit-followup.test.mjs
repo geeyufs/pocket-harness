@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as http from "node:http";
 import { spawnSync } from "node:child_process";
+import { PNG } from "pngjs";
 
 import { HarnessCore } from "../dist/agent.js";
 import { MAX_TIMER_DELAY_MS, loadConfig } from "../dist/config.js";
@@ -486,15 +487,25 @@ test("web_fetch converts malformed repeated tags without blocking and removes sc
 test("prompt images share attachment quota and checkpoints remain recoverable", async () => {
   const root = tempDir();
   try {
-    const imageA = { type: "image", mimeType: "image/png", data: Buffer.alloc(3000, 1).toString("base64") };
-    const imageB = { type: "image", mimeType: "image/png", data: Buffer.alloc(3000, 2).toString("base64") };
+    const [imageA, imageB] = [1, 2].map((seed) => {
+      const png = new PNG({ width: 32, height: 32 });
+      let state = seed;
+      for (let offset = 0; offset < png.data.length; offset += 4) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        png.data[offset] = state >>> 24;
+        png.data[offset + 1] = state >>> 16;
+        png.data[offset + 2] = state >>> 8;
+        png.data[offset + 3] = 255;
+      }
+      return { type: "image", mimeType: "image/png", data: PNG.sync.write(png).toString("base64") };
+    });
     const now = new Date().toISOString();
     const session = { id: "images", cwd: root, createdAt: now, updatedAt: now, messages: [{ role: "user", content: [imageA] }], archivedMessages: [], transcript: [{ id: "one", role: "user", text: "", parts: [imageA] }] };
     const store = new SessionStore(root, { snapshotFsync: false, maxAttachmentBytes: 4000, maxSessionAttachmentBytes: 4000 });
     await store.assertAttachmentCapacityAsync(session.id, { ...session, messages: [], transcript: [] }, [imageA, imageA]);
     await store.saveAsync(session);
     assert.equal(fs.readdirSync(path.join(root, "sessions", "images.attachments")).length, 1);
-    assert.doesNotMatch(fs.readFileSync(path.join(root, "sessions", "images.json"), "utf8"), /AQEBAQEBAQEB/);
+    assert.ok(!fs.readFileSync(path.join(root, "sessions", "images.json"), "utf8").includes(imageA.data));
     await store.saveCursorAsync(session.id, "cursor", session);
     assert.equal((await store.loadCursorAsync(session.id, "cursor")).transcript[0].parts[0].data, imageA.data);
     const config = { baseUrl: "http://127.0.0.1:1/v1", apiKey: "test", model: "test", autoCompact: false, requestTimeoutMs: 1000, shellTimeoutMs: 1000, dataDir: root, debug: false };

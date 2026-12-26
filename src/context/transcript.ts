@@ -6,7 +6,7 @@ import {
 } from "../instructions.js";
 import { truncateMiddle } from "../tools.js";
 import type { PlanItem, ToolDefinition, WireContentPart, WireMessage } from "../types.js";
-import { type CompactBuffer, COMPACTION_SYSTEM_PROMPT, type CompactionJobSummary, type CompactionMetadata, type CompactionSkillSummary, type CompactionSubagentSummary, type CompactionTranscriptLevel, type CompactionTrigger, type ConversationSummaryContext, DEFAULT_CONTEXT_WINDOW, estimateMessageTokens, estimateTokens, MAX_ARCHIVED_IMAGE_CHARS, MAX_ARCHIVED_IMAGE_TOTAL_CHARS, type PostCompactionLiveState, TRANSCRIPT_CLIP_CHARS, TRANSCRIPT_LEVELS, wireContentImages, wireContentText } from "./compactionPolicy.js";
+import { type CompactBuffer, COMPACTION_SYSTEM_PROMPT, type CompactionJobSummary, type CompactionMetadata, type CompactionSkillSummary, type CompactionSubagentSummary, type CompactionTranscriptLevel, type CompactionTrigger, type ConversationSummaryContext, DEFAULT_CONTEXT_WINDOW, estimateMessageBytes, estimateMessageTokens, estimateTokens, MAX_ARCHIVED_IMAGE_CHARS, MAX_ARCHIVED_IMAGE_TOTAL_CHARS, type PostCompactionLiveState, TRANSCRIPT_CLIP_CHARS, TRANSCRIPT_LEVELS, wireContentImages, wireContentText } from "./compactionPolicy.js";
 
 const MAX_SUMMARY_JOBS = 20;
 
@@ -273,6 +273,28 @@ export function estimateRequestTokens(
     tokens += estimateMessageTokens(message);
   }
   return tokens;
+}
+
+export function estimateRequestBytes(
+  systemPrompt: string,
+  historySummary: string | undefined,
+  messages: readonly WireMessage[],
+  tools: readonly ToolDefinition[],
+  summaryContext?: ConversationSummaryContext,
+): number {
+  const liveState = formatPostCompactionLiveState(historySummary, summaryContext);
+  let bytes =
+    Buffer.byteLength(
+      withConversationSummary(systemPrompt, historySummary, summaryContext?.compaction),
+      "utf8",
+    ) +
+    (liveState === undefined ? 0 : Buffer.byteLength(liveState, "utf8") + 64) +
+    Buffer.byteLength(JSON.stringify(tools), "utf8") +
+    256;
+  for (const message of messages) {
+    bytes += estimateMessageBytes(message);
+  }
+  return bytes;
 }
 
 function archivedImageMarker(mimeType: string, data: string, kind: "image" | "audio" | "file"): string {

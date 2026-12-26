@@ -82,6 +82,11 @@ export class SessionStorePaths {
     return path.join(this.rt.sessionsDir, `${id}.turn-files`);
   }
 
+  tempImageDirectory(id: string): string {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    return path.join(this.rt.sessionsDir, `${id}.temp-images`);
+  }
+
     async withLockAsync<T>(id: string, fn: () => Promise<T>): Promise<T> {
     await this.ensureSessionsDirAsync();
     const release = await acquireLockAsync(this.lockPath(id), {

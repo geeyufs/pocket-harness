@@ -29,6 +29,9 @@ export class CheckpointManager {
       ...(session.tokenEstimateRatio === undefined
         ? {}
         : { tokenEstimateRatio: session.tokenEstimateRatio }),
+      ...(session.learnedRequestByteLimit === undefined
+        ? {}
+        : { learnedRequestByteLimit: session.learnedRequestByteLimit }),
       ...(session.title === undefined ? {} : { title: session.title }),
       todos: (session.todos ?? []).map((todo) => ({ ...todo })),
       loadedSkills: (session.loadedSkills ?? []).map((skill) => ({ ...skill })),
@@ -66,6 +69,7 @@ export class CheckpointManager {
     session.providerPromptTokens = checkpoint.providerPromptTokens;
     session.providerPromptMessageCount = checkpoint.providerPromptMessageCount;
     session.tokenEstimateRatio = checkpoint.tokenEstimateRatio;
+    session.learnedRequestByteLimit = checkpoint.learnedRequestByteLimit;
     session.title = checkpoint.title;
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));

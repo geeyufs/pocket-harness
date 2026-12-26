@@ -468,6 +468,35 @@ test("responses API supports non streaming JSON responses and max output complet
   );
 });
 
+test("incomplete Responses replies use the provider's reason for streamed and JSON replies", async () => {
+  for (const streaming of [false, true]) {
+    for (const [reason, expected] of [["content_filter", "content_filter"], ["max_output_tokens", "length"], ["unexpected\nreason", null]]) {
+      await withServer(async (request, response) => {
+        await readRequestBody(request);
+        const body = { status: "incomplete", incomplete_details: { reason }, output: [] };
+        response.writeHead(200, { "Content-Type": streaming ? "text/event-stream" : "application/json" });
+        response.end(streaming ? sse({ type: "response.incomplete", response: body }) : JSON.stringify(body));
+      }, async (baseUrl) => {
+        const result = streamChatCompletion(
+          makeConfig(`${baseUrl}/v1`, { apiStyle: "responses" }),
+          [{ role: "user", content: "hi" }],
+          [],
+          new AbortController().signal,
+          () => {},
+        );
+        if (expected === null) {
+          await assert.rejects(result, {
+            code: "response_incomplete",
+            message: "The provider ended the response with an unrecognized incomplete reason.",
+          });
+        } else {
+          assert.equal((await result).finishReason, expected);
+        }
+      });
+    }
+  }
+});
+
 test("responses refusals set the finish reason even when partial text was emitted", async () => {
   let count = 0;
   await withServer(

@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
@@ -18,6 +19,9 @@ import {
 import { registerRunningAgent } from "../dist/runningAgents.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { startConfigUiServer } from "../dist/configUi.js";
+import { CONFIG_UI_SCRIPT_ACTIONS } from "../dist/configUiPage/scriptActions.js";
+import { CONFIG_UI_SCRIPT_ADVANCED_SETUP } from "../dist/configUiPage/scriptAdvancedSetup.js";
+import { CONFIG_UI_SCRIPT_SIMPLE_SETUP } from "../dist/configUiPage/scriptSimpleSetup.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "dist", "cli.js");
@@ -688,6 +692,7 @@ test("config UI imports endpoint-scoped models.dev compatibility when a v2 shard
 
 test("config UI enriches live provider models with models.dev details without overwriting provider values", async () => {
   const dirs = makeTempDirs();
+  let providerBaseUrl;
   const catalogServer = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
@@ -710,6 +715,7 @@ test("config UI enriches live provider models with models.dev details without ov
               limit: { context: 400000, input: 350000, output: 128000 },
               cost: { input: 5, output: 30, cache_read: 0.5 },
             },
+            "other/flash": { name: "Other Flash", limit: { output: 65536 } },
           },
         },
         deepseek: {
@@ -726,6 +732,13 @@ test("config UI enriches live provider models with models.dev details without ov
             },
           },
         },
+        selected: {
+          name: "Selected provider",
+          api: providerBaseUrl,
+          models: {
+            "vendor/flash": { name: "Selected Flash", limit: { output: 384000 } },
+          },
+        },
       }),
     );
   });
@@ -739,12 +752,13 @@ test("config UI enriches live provider models with models.dev details without ov
         data: [
           { id: "gpt-5" },
           { id: "vendor/deepseek-r1", context_length: 65536 },
+          { id: "flash" },
         ],
       }),
     );
   });
   await new Promise((resolve) => providerServer.listen(0, "127.0.0.1", resolve));
-  const providerPort = providerServer.address().port;
+  providerBaseUrl = `http://127.0.0.1:${providerServer.address().port}/v1`;
 
   const server = await startConfigUiServer({
     projectDir: dirs.projectDir,
@@ -759,13 +773,13 @@ test("config UI enriches live provider models with models.dev details without ov
       body: JSON.stringify({
         scope: "personal",
         draft: {
-          baseUrl: `http://127.0.0.1:${providerPort}/v1`,
+          baseUrl: providerBaseUrl,
           apiKey: "test-key",
         },
       }),
     });
     assert.equal(res.status, 200);
-    assert.equal(res.body.enrichedCount, 2);
+    assert.equal(res.body.enrichedCount, 3);
 
     const gpt5 = res.body.models.find((m) => m.id === "gpt-5");
     assert.equal(gpt5.name, "GPT-5 Flagship");
@@ -789,11 +803,86 @@ test("config UI enriches live provider models with models.dev details without ov
     assert.equal(r1.contextLength, 65536);
     assert.equal(r1.maxOutputTokens, 32768);
     assert.equal(r1.reasoning, true);
+
+    const flash = res.body.models.find((m) => m.id === "flash");
+    assert.equal(flash.name, "Selected Flash");
+    assert.equal(flash.maxOutputTokens, 384000);
   } finally {
     await new Promise((resolve) => catalogServer.close(resolve));
     await new Promise((resolve) => providerServer.close(resolve));
     await server.close();
     dirs.cleanup();
+  }
+});
+
+test("provider setup saves models.dev limits for the current provider without reusing another provider's live models", async () => {
+  const modelId = "deepseek/deepseek-v4.1-flash";
+  const bareModelId = "deepseek-v4.1-flash";
+  const otherBaseUrl = "https://other.example/v1";
+  const commandCodeUrl = "https://api.commandcode.ai/provider/v1";
+  const other = { id: modelId, maxOutputTokens: 65536 };
+  const commandCode = { id: modelId, contextLength: 1_000_000, maxOutputTokens: 384000 };
+  const element = { addEventListener() {} };
+  const context = {
+    URL,
+    draft: { baseUrl: otherBaseUrl, apiStyle: "responses", model: modelId },
+    activeScope: "personal",
+    activeTab: "advanced",
+    selectedProviderId: "other",
+    serverState: null,
+    runningAgents: [],
+    providerCatalog: { providers: [
+      { id: "other", baseUrl: otherBaseUrl, models: [other] },
+      { id: "commandcode", baseUrl: commandCodeUrl, models: [commandCode] },
+    ] },
+    fetchedModels: [{ ...other, maxOutputTokens: 16384 }],
+    advUseModelsDev: true,
+    advModelsDevOverrideId: "",
+    ADVANCED_AUTH_FIELDS: [],
+    getInheritedFallback: () => undefined,
+    document: { getElementById: () => null, querySelectorAll: () => [] },
+    window: { confirm: () => true },
+    scopePersonalBtn: element,
+    scopeProjectBtn: element,
+    searchInput: element,
+    saveBtn: element,
+    closeBtn: element,
+    modelId,
+    bareModelId,
+    commandCodeUrl,
+  };
+  const source = [
+    CONFIG_UI_SCRIPT_SIMPLE_SETUP,
+    CONFIG_UI_SCRIPT_ADVANCED_SETUP,
+    CONFIG_UI_SCRIPT_ACTIONS.replace(/\binit\(\);$/u, ""),
+    `let fetchedModelsKey = getModelDiscoveryKey();
+     const oldLimit = resolveAdvancedModelDetails(modelId).maxOutputTokens;
+     draft.baseUrl = commandCodeUrl + "/";
+     draft.model = bareModelId;
+     const saves = [];
+     api = async (endpoint, options) => {
+       if (endpoint !== "/api/config") throw new Error("Unexpected endpoint: " + endpoint);
+       saves.push(JSON.parse(options.body).values);
+       return {};
+     };
+     clearBanner = loadDraftFromScope = updateScopeChrome = updateRunningAgentsUi = () => {};
+     showBanner = (kind, message) => { if (kind === "err") throw new Error(message); };
+     const renderSections = () => {};
+     (async () => {
+       await saveConfigWithMode("selected");
+       await saveConfigWithMode("all");
+       return JSON.stringify({ oldLimit, saves });
+     })();`,
+  ].join("\n");
+  const { oldLimit, saves } = JSON.parse(await runInNewContext(source, context));
+  assert.equal(oldLimit, 16384);
+  assert.equal(saves.length, 2);
+  assert.deepEqual(saves[0].availableModels, [bareModelId]);
+  const savedLimits = { contextLength: 1_000_000, maxOutputTokens: 384000 };
+  assert.deepEqual(saves[0].modelCatalog, { [bareModelId]: savedLimits });
+  assert.deepEqual(saves[1].modelCatalog, { [modelId]: savedLimits, [bareModelId]: savedLimits });
+  for (const save of saves) {
+    assert.equal(save.maxTokens, undefined);
   }
 });
 

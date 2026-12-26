@@ -33,7 +33,7 @@ export const CONFIG_UI_SCRIPT_ADVANCED_SETUP = `  function findAllModelsDevEntri
       const overridden = findModelsDevByOverrideKey(advModelsDevOverrideId);
       if (overridden) return { ...overridden, id: modelId };
     }
-    const liveMatch = (fetchedModels || []).find((m) => m.id === modelId);
+    const liveMatch = getLiveSetupModels().find((m) => m.id === modelId);
     if (liveMatch) {
       if (!advUseModelsDev && liveMatch.enrichedFromModelsDev) {
         return { id: liveMatch.id, name: liveMatch.id };
@@ -96,16 +96,15 @@ export const CONFIG_UI_SCRIPT_ADVANCED_SETUP = `  function findAllModelsDevEntri
     list.className = "field-list";
 
     // 1. Provider URL
-    list.appendChild(
-      renderField({
-        key: "baseUrl",
-        label: "1. Provider URL",
-        type: "text",
-        required: true,
-        placeholder: "https://api.example.com/v1",
-        help: "Base web address of your custom OpenAI-compatible provider.",
-      }),
-    );
+    const providerField = renderField({
+      key: "baseUrl",
+      label: "1. Provider URL",
+      type: "text",
+      required: true,
+      placeholder: "https://api.example.com/v1",
+      help: "Base web address of your custom OpenAI-compatible provider.",
+    });
+    list.appendChild(providerField);
 
     // 2. API Key
     list.appendChild(
@@ -200,35 +199,24 @@ export const CONFIG_UI_SCRIPT_ADVANCED_SETUP = `  function findAllModelsDevEntri
       setDirty(true);
     });
 
-    const advModelChoices = [];
-    const seenAdvIds = new Set();
-    for (const m of fetchedModels) {
-      if (!seenAdvIds.has(m.id)) {
-        seenAdvIds.add(m.id);
-        advModelChoices.push(m);
+    const CUSTOM = "__custom__";
+    const modelSelect = document.createElement("select");
+    modelSelect.setAttribute("aria-label", "Available models");
+    const refreshModelChoices = () => {
+      const models = advUseModelsDev ? getActiveCandidateModels() : getLiveSetupModels();
+      const choices = new Map(models.map((model) => [model.id, model]));
+      for (const [id, meta] of Object.entries(draft.modelCatalog || {})) {
+        if (!choices.has(id)) choices.set(id, { ...meta, id });
       }
-    }
-    if (draft.modelCatalog && typeof draft.modelCatalog === "object") {
-      for (const [id, meta] of Object.entries(draft.modelCatalog)) {
-        if (!seenAdvIds.has(id)) {
-          seenAdvIds.add(id);
-          advModelChoices.push({ id, ...(meta || {}) });
-        }
-      }
-    }
 
-    if (advModelChoices.length > 0) {
-      const CUSTOM = "__custom__";
-      const modelSelect = document.createElement("select");
-      modelSelect.setAttribute("aria-label", "Loaded or saved models");
+      modelSelect.replaceChildren();
+      modelSelect.hidden = choices.size === 0;
       const blankOpt = document.createElement("option");
       blankOpt.value = "";
       blankOpt.textContent = "Select a model...";
       modelSelect.appendChild(blankOpt);
 
-      const knownIds = new Set();
-      for (const m of advModelChoices) {
-        knownIds.add(m.id);
+      for (const m of choices.values()) {
         const opt = document.createElement("option");
         opt.value = m.id;
         const labelBase = m.name && m.name !== m.id ? m.name + " (" + m.id + ")" : m.id;
@@ -242,35 +230,29 @@ export const CONFIG_UI_SCRIPT_ADVANCED_SETUP = `  function findAllModelsDevEntri
       customOpt.textContent = "Custom model ID...";
       modelSelect.appendChild(customOpt);
 
-      if (currentModelVal && knownIds.has(currentModelVal)) {
-        modelSelect.value = currentModelVal;
-        customInput.style.display = "none";
-      } else {
-        modelSelect.value = currentModelVal ? CUSTOM : "";
-        customInput.style.display = "block";
-      }
+      const modelId = draft.model ?? getInheritedFallback("model") ?? "";
+      const knownModel = choices.has(modelId);
+      modelSelect.value = knownModel ? modelId : modelId ? CUSTOM : "";
+      customInput.style.display = knownModel ? "none" : "block";
+      updateAdvModelDetails(modelId);
+    };
 
-      modelSelect.addEventListener("change", () => {
-        if (modelSelect.value === "") {
-          delete draft.model;
-          customInput.value = "";
-          customInput.style.display = "block";
-          updateAdvModelDetails("");
-          setDirty(true);
-        } else if (modelSelect.value === CUSTOM) {
-          customInput.style.display = "block";
-          customInput.focus();
-          updateAdvModelDetails(customInput.value.trim());
-        } else {
-          draft.model = modelSelect.value;
-          customInput.value = modelSelect.value;
-          customInput.style.display = "none";
-          updateAdvModelDetails(modelSelect.value);
-          setDirty(true);
-        }
-      });
-      modelStack.appendChild(modelSelect);
-    }
+    modelSelect.addEventListener("change", () => {
+      if (modelSelect.value === CUSTOM) {
+        customInput.style.display = "block";
+        customInput.focus();
+        return;
+      }
+      if (modelSelect.value === "") delete draft.model;
+      else draft.model = modelSelect.value;
+      customInput.value = modelSelect.value;
+      customInput.style.display = modelSelect.value ? "none" : "block";
+      updateAdvModelDetails(modelSelect.value);
+      setDirty(true);
+    });
+    providerField.querySelector("input")?.addEventListener("change", refreshModelChoices);
+    refreshModelChoices();
+    modelStack.appendChild(modelSelect);
     modelStack.appendChild(customInput);
     modelField.appendChild(modelStack);
 

@@ -138,37 +138,53 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
   }
 
   function normalizeBaseUrl(url) {
-    return String(url || "").trim().replace(/\\/+$/, "").toLowerCase();
+    const input = String(url || "").trim();
+    try {
+      const parsed = new URL(input);
+      return parsed.origin + parsed.pathname.replace(/\\/+$/, "");
+    } catch {
+      return input.replace(/\\/+$/, "");
+    }
+  }
+
+  function getDraftProviderUrl() {
+    return normalizeBaseUrl(
+      draft.baseUrl !== undefined ? draft.baseUrl : getInheritedFallback("baseUrl"),
+    );
+  }
+
+  function getDraftCatalogProvider() {
+    const baseUrl = getDraftProviderUrl();
+    return baseUrl ? (providerCatalog?.providers || []).find((p) => normalizeBaseUrl(p.baseUrl) === baseUrl) : undefined;
+  }
+
+  function getModelDiscoveryKey() {
+    return JSON.stringify([activeScope, getDraftProviderUrl(), draft.apiStyle ?? getInheritedFallback("apiStyle") ?? "chat"]);
+  }
+
+  function getLiveSetupModels() {
+    return fetchedModelsKey === getModelDiscoveryKey() ? fetchedModels : [];
   }
 
   function detectProviderFromDraft() {
-    if (!providerCatalog || !providerCatalog.providers) return;
-    const currentUrl = normalizeBaseUrl(
-      draft.baseUrl !== undefined ? draft.baseUrl : getInheritedFallback("baseUrl"),
-    );
-    if (!currentUrl) return;
-    const match = providerCatalog.providers.find(
-      (p) => normalizeBaseUrl(p.baseUrl) === currentUrl,
-    );
-    if (match) selectedProviderId = match.id;
+    selectedProviderId = getDraftCatalogProvider()?.id || "";
   }
 
   async function loadProviderCatalog(refresh = false) {
+    if (providerCatalogRequest) return providerCatalogRequest;
     loadingCatalog = true;
-    if (activeTab === "simple") renderSections();
-    try {
-      providerCatalog = await api("/api/providers" + (refresh ? "?refresh=1" : ""));
+    providerCatalogRequest = api("/api/providers" + (refresh ? "?refresh=1" : "")).then((result) => {
+      providerCatalog = result;
       detectProviderFromDraft();
-    } catch (err) {
-      providerCatalog = {
-        source: "fallback",
-        error: err.message,
-        providers: [],
-      };
-    } finally {
+    }).catch((err) => {
+      providerCatalog = { source: "fallback", error: err.message, providers: [] };
+    }).finally(() => {
       loadingCatalog = false;
+      providerCatalogRequest = null;
       if (activeTab === "simple" || activeTab === "advanced") renderSections();
-    }
+    });
+    if (activeTab === "simple") renderSections();
+    return providerCatalogRequest;
   }
 
   function formatModelDetails(modelObj) {
@@ -178,7 +194,7 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
       parts.push("Context: " + modelObj.contextLength.toLocaleString() + " tokens");
     }
     if (modelObj.maxOutputTokens) {
-      parts.push("Max output: " + modelObj.maxOutputTokens.toLocaleString() + " tokens");
+      parts.push("Listed output limit: " + modelObj.maxOutputTokens.toLocaleString() + " tokens");
     }
     if (Array.isArray(modelObj.supportedEfforts) && modelObj.supportedEfforts.length > 0) {
       parts.push("Efforts: " + modelObj.supportedEfforts.join(", "));
@@ -199,10 +215,19 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
 
   function findModelDetails(modelId, candidateModels) {
     if (!modelId) return null;
-    const match = (candidateModels || []).find((m) => m.id === modelId);
+    const lower = String(modelId).toLowerCase();
+    const match = (candidateModels || []).find((m) => m.id.toLowerCase() === lower);
     if (match) return match;
+    const matchingProvider = getDraftCatalogProvider();
+    if (matchingProvider) {
+      const bare = lower.slice(lower.lastIndexOf("/") + 1);
+      const models = matchingProvider.models || [];
+      const preferred = models.find((m) => m.id.toLowerCase() === lower)
+        ?? models.find((m) => m.id.toLowerCase() === bare)
+        ?? models.find((m) => m.id.slice(m.id.lastIndexOf("/") + 1).toLowerCase() === bare);
+      return preferred ? { ...preferred, enrichedFromModelsDev: true } : null;
+    }
     if (providerCatalog && providerCatalog.providers) {
-      const lower = String(modelId).toLowerCase();
       for (const p of providerCatalog.providers) {
         for (const m of p.models || []) {
           if (m.id.toLowerCase() === lower) return { ...m, enrichedFromModelsDev: true };
@@ -241,7 +266,7 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
     card.appendChild(setupNote);
 
     const providers = (providerCatalog && providerCatalog.providers) || [];
-    const selectedProvider = providers.find((p) => p.id === selectedProviderId) || null;
+    const selectedProvider = getDraftCatalogProvider() || null;
 
     if (providerCatalog) {
       const infoLine = document.createElement("div");
@@ -387,9 +412,10 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
     modelTop.appendChild(getModelsBtn);
     modelField.appendChild(modelTop);
 
+    const liveModels = getLiveSetupModels();
     const candidateModels =
-      fetchedModels.length > 0
-        ? fetchedModels
+      liveModels.length > 0
+        ? liveModels
         : selectedProvider && selectedProvider.models
           ? selectedProvider.models
           : [];
@@ -494,7 +520,7 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
     const modelHelp = document.createElement("div");
     modelHelp.className = "field-help";
     modelHelp.textContent =
-      fetchedModels.length > 0
+      liveModels.length > 0
         ? "Showing live models from your provider with details filled in from models.dev."
         : candidateModels.length > 0
           ? "Showing models from models.dev for this provider. Click Get models to fetch live models from your provider."

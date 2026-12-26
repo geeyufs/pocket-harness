@@ -100,7 +100,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
       const newId = entered.trim();
       if (!draft.modelCatalog || typeof draft.modelCatalog !== "object") draft.modelCatalog = {};
       if (!draft.modelCatalog[newId]) {
-        const fromDev = toSavedModelMeta(findModelDetails(newId, fetchedModels));
+        const fromDev = toSavedModelMeta(findModelDetails(newId, getLiveSetupModels()));
         draft.modelCatalog[newId] = fromDev || { name: newId };
       }
       selectedModelSettingsId = newId;
@@ -132,7 +132,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
       fillBtn.className = "btn";
       fillBtn.textContent = "Fill details from models.dev";
       fillBtn.addEventListener("click", () => {
-        const found = toSavedModelMeta(findModelDetails(selectedModelSettingsId, fetchedModels));
+        const found = toSavedModelMeta(findModelDetails(selectedModelSettingsId, []));
         if (!found) {
           showBanner("warn", "No matching entry found on models.dev for " + selectedModelSettingsId + ".");
           return;
@@ -160,7 +160,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
       list.appendChild(toolRow);
 
       // Display Name
-      const addTextRow = (idSuffix, labelText, keyName, placeholderText, isNum) => {
+      const addTextRow = (idSuffix, labelText, keyName, placeholderText, isNum, helpText) => {
         const f = document.createElement("div");
         f.className = "field";
         const lbl = document.createElement("label");
@@ -185,13 +185,20 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
         });
         f.appendChild(lbl);
         f.appendChild(inp);
+        if (helpText) {
+          const help = document.createElement("div");
+          help.className = "field-help";
+          help.textContent = helpText;
+          f.appendChild(help);
+        }
         list.appendChild(f);
       };
 
       addTextRow("name", "Display Name", "name", selectedModelSettingsId, false);
       addTextRow("ctx", "Context Window (tokens)", "contextLength", "e.g. 200000", true);
       addTextRow("in", "Input Limit (tokens)", "inputLimit", "Optional", true);
-      addTextRow("out", "Max Output Tokens", "maxOutputTokens", "e.g. 32768", true);
+      addTextRow("out", "Listed Output Limit (tokens)", "maxOutputTokens", "From the model catalog", true,
+        "Catalog value for this model. Set Global Request Output Limit below to request a specific budget. The provider can apply a lower limit.");
 
       // Per-model Chat Token Limit Field
       const mtfField = document.createElement("div");
@@ -320,7 +327,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
     const fbSummary = document.createElement("summary");
     fbSummary.className = "card-summary";
     fbSummary.innerHTML =
-      "<div><h2>Global Model Fallbacks</h2><p>Optional overrides that apply to all models when no per-model setting is present.</p></div>" +
+      "<div><h2>Global Model Overrides</h2><p>Optional settings applied across models.</p></div>" +
       '<span class="chevron">&#9654;</span>';
     fallbackCard.appendChild(fbSummary);
     const fbList = document.createElement("div");
@@ -370,8 +377,8 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
           },
           {
             id: "model-fallbacks",
-            title: "Model Settings (Global Fallbacks)",
-            description: "Global model fallbacks when no per-model setting is set.",
+            title: "Model Settings (Global Overrides)",
+            description: "Optional settings applied across models.",
             defaultOpen: true,
             fields: MODEL_GLOBAL_FALLBACK_FIELDS,
           },
@@ -457,9 +464,8 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
     if (draft.modelCatalog && typeof draft.modelCatalog === "object") {
       for (const id of Object.keys(draft.modelCatalog)) ids.add(id);
     }
-    for (const m of fetchedModels || []) ids.add(m.id);
-    const providers = (providerCatalog && providerCatalog.providers) || [];
-    const selectedProvider = providers.find((p) => p.id === selectedProviderId);
+    for (const m of getLiveSetupModels()) ids.add(m.id);
+    const selectedProvider = getDraftCatalogProvider();
     if (selectedProvider && Array.isArray(selectedProvider.models)) {
       for (const m of selectedProvider.models) ids.add(m.id);
     }

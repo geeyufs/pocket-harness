@@ -187,6 +187,18 @@ function responseOutputSummary(item: Record<string, unknown>): string {
   return parts.join("");
 }
 
+function incompleteResponsesFinishReason(response: Record<string, unknown> | undefined, finishReason: string | null): string {
+  const details = response?.incomplete_details;
+  const reason = isRecord(details) ? details.reason : undefined;
+  if (reason === "max_output_tokens") return "length";
+  if (reason === "content_filter" || finishReason === "content_filter") return "content_filter";
+  // Some compatible providers signal truncation with only an incomplete event.
+  if (reason === undefined || reason === null) return "length";
+  throw new LlmError("The provider ended the response with an unrecognized incomplete reason.", {
+    code: "response_incomplete",
+  });
+}
+
 function applyCompletedResponsesOutput(
   response: Record<string, unknown>,
   accumulator: StreamAccumulator,
@@ -285,8 +297,8 @@ function applyCompletedResponsesOutput(
     ) {
       await emitRefusalText(accumulator, accumulator.refusal, onDelta, retryGuard);
     }
-    if (typeof response.status === "string" && response.status === "incomplete") {
-      accumulator.finishReason = "length";
+    if (response.status === "incomplete") {
+      accumulator.finishReason = incompleteResponsesFinishReason(response, refused ? "content_filter" : accumulator.finishReason);
     } else if (refused || accumulator.finishReason === "content_filter") {
       accumulator.finishReason = "content_filter";
     } else if (accumulator.calls.size > 0) {
@@ -476,9 +488,10 @@ async function processResponsesStreamEvent(
     return true;
   }
   if (type === "response.incomplete") {
-    if (isRecord(payload.response)) {
+    const response = isRecord(payload.response) ? payload.response : undefined;
+    if (response !== undefined) {
       const streamedText = accumulator.content;
-      await applyCompletedResponsesOutput(payload.response, accumulator, onDelta, undefined, retryGuard);
+      await applyCompletedResponsesOutput(response, accumulator, onDelta, undefined, retryGuard);
       if (accumulator.content.startsWith(streamedText) && accumulator.content.length > streamedText.length) {
         if (retryGuard !== undefined) retryGuard.unsafe = true;
         recordAccumulatedChars(accumulator, accumulator.content.length - streamedText.length);
@@ -492,7 +505,9 @@ async function processResponsesStreamEvent(
     ) {
       await emitRefusalText(accumulator, accumulator.refusal, onDelta, retryGuard);
     }
-    accumulator.finishReason = "length";
+    if (response?.status !== "incomplete") {
+      accumulator.finishReason = incompleteResponsesFinishReason(response, accumulator.finishReason);
+    }
     return true;
   }
   if (type === "response.failed") {

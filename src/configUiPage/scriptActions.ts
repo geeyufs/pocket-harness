@@ -1,6 +1,7 @@
 // Browser script part 6/6: model discovery/testing actions, scope switching, config saving, and init().
 // Depends on shared state & renderers from parts 1-5.
 export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
+    const discoveryKey = getModelDiscoveryKey();
     const statusEl = document.getElementById("testStatus");
     const getButtons = Array.from(document.querySelectorAll('[data-get-models="1"]'));
     for (const b of getButtons) {
@@ -16,7 +17,12 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
         method: "POST",
         body: JSON.stringify({ scope: activeScope, draft: getTestDraft() }),
       });
+      if (discoveryKey !== getModelDiscoveryKey()) {
+        renderSections();
+        return;
+      }
       fetchedModels = res.models || [];
+      fetchedModelsKey = discoveryKey;
       const enrichNote =
         res.enrichedCount > 0
           ? " (" + res.enrichedCount + " enriched with models.dev details)"
@@ -34,6 +40,10 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
       };
       renderSections();
     } catch (err) {
+      if (discoveryKey !== getModelDiscoveryKey()) {
+        renderSections();
+        return;
+      }
       lastTestStatus = { kind: "err", text: err.message };
       if (statusEl) {
         statusEl.className = "test-status err";
@@ -162,13 +172,18 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
   }
 
   function getActiveCandidateModels() {
-    if (fetchedModels.length > 0) return fetchedModels;
-    const providers = (providerCatalog && providerCatalog.providers) || [];
-    const selectedProvider = providers.find((p) => p.id === selectedProviderId);
-    return selectedProvider && Array.isArray(selectedProvider.models) ? selectedProvider.models : [];
+    const liveModels = getLiveSetupModels();
+    return liveModels.length > 0 ? liveModels : getDraftCatalogProvider()?.models || [];
   }
 
   async function saveConfigWithMode(mode) {
+    const isSetupOverwrite = mode === "selected" || mode === "all";
+    if (isSetupOverwrite && (activeTab !== "advanced" || advUseModelsDev) && !providerCatalog) {
+      const setupTab = activeTab;
+      const setupScope = activeScope;
+      await loadProviderCatalog();
+      if (activeTab !== setupTab || activeScope !== setupScope) return;
+    }
     if (hasRunningAgents()) {
       showBanner("err", "Settings cannot be changed while agents are running. Stop running agents first.");
       return;
@@ -182,7 +197,6 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
     const candidates = getActiveCandidateModels();
 
     const isAdv = activeTab === "advanced";
-    const isSetupOverwrite = mode === "selected" || mode === "all";
     const resolveForSave = (id) =>
       isAdv ? resolveAdvancedModelDetails(id) : findModelDetails(id, candidates);
 

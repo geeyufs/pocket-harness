@@ -236,7 +236,7 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
       detailsEl.className = "field-help";
       detailsEl.style.color = "var(--text)";
       const updateEssModelDetails = (id) => {
-        const info = formatModelDetails(findModelDetails(id, fetchedModels));
+        const info = formatModelDetails(findModelDetails(id, getLiveSetupModels()));
         detailsEl.textContent = info;
         detailsEl.style.display = info ? "block" : "none";
       };
@@ -263,7 +263,8 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
 
       const shownModel = currentVal !== undefined ? String(currentVal) : effectiveFallback ? String(effectiveFallback) : "";
 
-      if (fetchedModels.length > 0) {
+      const liveModels = getLiveSetupModels();
+      if (liveModels.length > 0) {
         const row = document.createElement("div");
         row.className = "input-row";
         const CUSTOM = "__custom__";
@@ -275,7 +276,7 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
         select.appendChild(blankOpt);
 
         const knownIds = new Set();
-        for (const m of fetchedModels) {
+        for (const m of liveModels) {
           knownIds.add(m.id);
           const opt = document.createElement("option");
           opt.value = m.id;

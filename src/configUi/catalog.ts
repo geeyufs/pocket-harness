@@ -387,10 +387,6 @@ export async function fetchProviderCatalog(catalogUrl: string): Promise<Provider
   }
 }
 
-function normalizeUrlForMatch(url: string): string {
-  return url.trim().replace(/\/+$/u, "").toLowerCase();
-}
-
 export function enrichModelsWithCatalog(
   models: CatalogModel[],
   catalog: ProviderCatalogResponse | undefined,
@@ -400,26 +396,25 @@ export function enrichModelsWithCatalog(
     return { models, enrichedCount: 0 };
   }
 
-  const normalizedBase = normalizeUrlForMatch(baseUrl);
+  const normalizedBase = providerEndpoint(baseUrl);
   const matchingProvider = catalog.providers.find(
-    (p) => normalizeUrlForMatch(p.baseUrl) === normalizedBase,
+    (p) => providerEndpoint(p.baseUrl) === normalizedBase,
   );
 
   const preferredExact = new Map<string, SimpleProviderModel>();
+  const preferredSuffix = new Map<string, SimpleProviderModel>();
   const globalExact = new Map<string, SimpleProviderModel>();
   const globalSuffix = new Map<string, SimpleProviderModel>();
 
-  if (matchingProvider) {
-    for (const m of matchingProvider.models) {
-      preferredExact.set(m.id.toLowerCase(), m);
-    }
-  }
   for (const p of catalog.providers) {
     for (const m of p.models) {
       const lower = m.id.toLowerCase();
+      const bare = lower.slice(lower.lastIndexOf("/") + 1);
+      if (p === matchingProvider) {
+        preferredExact.set(lower, m);
+        if (!preferredSuffix.has(bare)) preferredSuffix.set(bare, m);
+      }
       if (!globalExact.has(lower)) globalExact.set(lower, m);
-      const slashIdx = lower.lastIndexOf("/");
-      const bare = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
       if (!globalSuffix.has(bare)) globalSuffix.set(bare, m);
     }
   }
@@ -427,13 +422,9 @@ export function enrichModelsWithCatalog(
   let enrichedCount = 0;
   const enriched: EnrichedCatalogModel[] = models.map((model) => {
     const lower = model.id.toLowerCase();
-    const slashIdx = lower.lastIndexOf("/");
-    const bare = slashIdx >= 0 ? lower.slice(slashIdx + 1) : lower;
-    const match =
-      preferredExact.get(lower) ??
-      globalExact.get(lower) ??
-      preferredExact.get(bare) ??
-      globalSuffix.get(bare);
+    const bare = lower.slice(lower.lastIndexOf("/") + 1);
+    const preferred = preferredExact.get(lower) ?? preferredExact.get(bare) ?? preferredSuffix.get(bare);
+    const match = preferred ?? globalExact.get(lower) ?? globalSuffix.get(bare);
 
     if (!match) return model;
 

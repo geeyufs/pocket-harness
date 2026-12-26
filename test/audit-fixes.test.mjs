@@ -104,7 +104,6 @@ test("incomplete and refused model outputs never run tools or poison the next re
 test("streamed truncation before a tool name returns a stop reason without executing tools", async () => {
   for (const style of ["chat", "responses"]) {
     for (const finish of ["length", "content_filter", "complete"]) {
-      if (style === "responses" && finish === "content_filter") continue;
       const workspace = tempDir();
       const dataDir = tempDir();
       const bodies = [];
@@ -126,7 +125,12 @@ test("streamed truncation before a tool name returns a stop reason without execu
               ]
             : [
                 { type: "response.output_item.added", output_index: 0, item: { type: "function_call", id: "partial" } },
-                { type: finish === "complete" ? "response.completed" : "response.incomplete" },
+                {
+                  type: finish === "complete" ? "response.completed" : "response.incomplete",
+                  ...(finish === "content_filter" ? {
+                    response: { incomplete_details: { reason: "content_filter" } },
+                  } : {}),
+                },
               ];
           response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n");
         }, async (baseUrl) => {

@@ -174,6 +174,7 @@ export class PromptToolBatchManager {
           output,
           images: pendingImages,
           cancelled: false,
+          ...(toolMetadata.pausedForPreview ? { pausedForPreview: true } : {}),
           ...(toolMetadata.success ? { instructionTargets: toolMetadata.instructionTargets ?? [] } : {}),
           ...(toolMetadata.loadedInstructionPaths === undefined ? {} : { loadedInstructionPaths: toolMetadata.loadedInstructionPaths }),
           ...(toolMetadata.skillOutputLength === undefined ? {} : { skillOutputLength: toolMetadata.skillOutputLength }),
@@ -319,6 +320,7 @@ export class PromptToolBatchManager {
       }
 
       let batchCancelled = false;
+      let batchPausedForPreview = false;
       for (let index = 0; index < batch.calls.length; index++) {
         const call = batch.calls[index]!;
         const outcome = outcomes[index]!;
@@ -328,6 +330,7 @@ export class PromptToolBatchManager {
           returnedImages.push({ toolName: call.name, images: outcome.images });
         }
         if (outcome.cancelled) batchCancelled = true;
+        if (outcome.pausedForPreview) batchPausedForPreview = true;
       }
 
       if (batchCancelled || signal.aborted) {
@@ -341,6 +344,19 @@ export class PromptToolBatchManager {
           }
         }
         cancelledDuringTools = true;
+        break;
+      }
+      if (batchPausedForPreview) {
+        for (let remainingBatch = batchIndex + 1; remainingBatch < batches.length; remainingBatch++) {
+          for (const skipped of batches[remainingBatch]!.calls) {
+            session.messages.push({
+              role: "tool",
+              tool_call_id: skipped.id,
+              content:
+                "Deferred: Not executed because an earlier Git command in this turn paused for a consequence preview. Review the preview, confirm or adjust the Git command, and then retry this action if still needed.",
+            });
+          }
+        }
         break;
       }
       if (batchIndex < batches.length - 1) {

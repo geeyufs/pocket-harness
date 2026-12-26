@@ -33,6 +33,11 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
             description:
               "Start the command as a background job and return immediately. Runs without a timeout unless timeout_ms is specified. Use job_wait, job_output, job_kill, or job_list.",
           },
+          preview_id: {
+            type: "string",
+            description:
+              "Single-use confirmation ID from a Git consequence preview. Repeat the exact same command with this ID to proceed.",
+          },
         },
         required: ["command"],
         additionalProperties: false,

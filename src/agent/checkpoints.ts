@@ -47,6 +47,7 @@ export class CheckpointManager {
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
     session.providerResponseState = undefined;
+    session.gitPreviews?.clear();
     this.rt.compaction.resetPrecompute(session, true);
     this.rt.context.repairSessionHistory(session);
   }

@@ -321,6 +321,10 @@ export async function toolShell(args: Record<string, unknown>, context: ToolCont
   const background = booleanArg(args, "background") ?? false;
   const persistent = booleanArg(args, "persistent") ?? false;
   if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
+  const previewId = stringArg(args, "preview_id", { optional: true });
+  if (previewId !== undefined && previewId.trim().length === 0) {
+    throw new ToolInputError("Argument \"preview_id\" cannot be empty.");
+  }
   const timeoutMs = background
     ? integerArg(args, "timeout_ms", {
         optional: true,

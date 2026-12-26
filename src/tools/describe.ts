@@ -433,6 +433,10 @@ export function describeToolCall(
       const background = booleanArg(args, "background");
       const persistent = booleanArg(args, "persistent");
       if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
+      const previewId = stringArg(args, "preview_id", { optional: true });
+      if (previewId !== undefined && previewId.trim().length === 0) {
+        throw new ToolInputError("Argument \"preview_id\" cannot be empty.");
+      }
       return {
         name,
         title: `${background === true ? "Run background" : "Run"} ${quotedPreview(command)}`,
@@ -442,6 +446,7 @@ export function describeToolCall(
           ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
           ...(persistent === undefined ? {} : { persistent }),
           ...(background === undefined ? {} : { background }),
+          ...(previewId === undefined ? {} : { preview_id: previewId }),
         },
         requiresPermission: true,
       };

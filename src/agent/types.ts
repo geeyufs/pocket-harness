@@ -3,7 +3,7 @@ import type { CompactionMetadata, LoadedSkillRef } from "../context.js";
 import type { HookDefinition, PluginTool, SkillInfo } from "../extensibility.js";
 import { LlmError, isContextOverflowError, isOutputLimitError, type LlmToolCall } from "../llm.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
-import type { ShellJobManager } from "../tools.js";
+import type { PendingGitPreview, ShellJobManager } from "../tools.js";
 import { TurnFileRecorder } from "../turnFiles.js";
 import type { ClientSystemPrompt, McpToolBinding, PlanItem, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
 import { Workspace } from "../workspace.js";
@@ -121,6 +121,7 @@ export interface ToolCallMetadata {
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
   skillOutputLength?: number;
+  pausedForPreview?: boolean;
   beforeEdit?: (descriptor: ToolDescriptor) => { text: string; paths: string[] };
   turnFiles?: TurnFileRecorder;
 }
@@ -129,6 +130,7 @@ export interface ToolCallOutcome {
   output: string;
   images: ToolAttachment[];
   cancelled: boolean;
+  pausedForPreview?: boolean;
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
   skillOutputLength?: number;
@@ -195,6 +197,7 @@ export interface AgentSession {
   transcript: TranscriptEntry[];
   mcpTools: McpToolBinding[];
   shellJobs: ShellJobManager;
+  gitPreviews?: Map<string, PendingGitPreview>;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
   discoveredSkills?: SkillInfo[];

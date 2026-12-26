@@ -1,7 +1,7 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import { sentRequestModel, type LlmToolCall } from "../llm.js";
-import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, executeTool, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey } from "../tools.js";
+import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
@@ -299,6 +299,75 @@ export class ToolRunnerManager {
         : undefined;
     const permissionSignal =
       preSpawnAbort === undefined ? signal : AbortSignal.any([signal, preSpawnAbort.signal]);
+
+    let verifiedGitPreview: VerifiedGitPreview | undefined;
+    if (descriptor.name === "shell") {
+      try {
+        const previewStore = session.gitPreviews ?? (session.gitPreviews = new Map());
+        const command = typeof args.command === "string" ? args.command : "";
+        const background = args.background === true;
+        const persistent = args.persistent === true;
+        const previewId = typeof args.preview_id === "string" ? args.preview_id.trim() : undefined;
+        const previewOutcome = await evaluateGitCommandPreview({
+          sessionId: session.id,
+          workspace: session.workspace,
+          command,
+          background,
+          persistent,
+          ...(previewId === undefined ? {} : { previewId }),
+          timeoutMs: this.rt.context.configForSession(session).shellTimeoutMs,
+          signal: permissionSignal,
+          store: previewStore,
+        });
+        if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
+        if (previewOutcome.action === "preview") {
+          if (isForegroundCommand) {
+            session.shellJobs.unregisterForeground(call.id);
+          }
+          if (toolMetadata !== undefined) {
+            toolMetadata.pausedForPreview = true;
+          }
+          const finalOutput =
+            beforeHook.output.trim().length > 0
+              ? `${previewOutcome.output}\n\n${beforeHook.output.trim()}`
+              : previewOutcome.output;
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: "completed",
+            content: textUpdate(finalOutput),
+            rawOutput: previewOutcome.rawOutput,
+          });
+          return finalOutput;
+        }
+        verifiedGitPreview = previewOutcome.verifiedPreview;
+      } catch (error) {
+        if (preSpawnCancelled && !signal.aborted && isAbortError(error)) {
+          return await finishPreSpawnCancel();
+        }
+        if (isForegroundCommand) {
+          session.shellJobs.unregisterForeground(call.id);
+        }
+        if (signal.aborted) {
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: "failed",
+            content: textUpdate("Cancelled."),
+          });
+          throw abortError();
+        }
+        const message = errorMessage(error);
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: "failed",
+          content: textUpdate(`Error: ${message}`),
+        });
+        return `Error: ${message}`;
+      }
+    }
+
     const permissionRequest: PermissionRequest = {
       toolCallId: call.id,
       name: descriptor.name,
@@ -396,6 +465,91 @@ export class ToolRunnerManager {
       if (denied !== undefined) return denied;
       explicitlyApproved = true;
       await rememberApprovedWebSite();
+    }
+    if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
+
+    if (descriptor.name === "shell" && explicitlyApproved) {
+      try {
+        const previewStore = session.gitPreviews ?? (session.gitPreviews = new Map());
+        const command = typeof args.command === "string" ? args.command : "";
+        const background = args.background === true;
+        const persistent = args.persistent === true;
+        const timeoutMs = this.rt.context.configForSession(session).shellTimeoutMs;
+        let staleAfterApproval = false;
+        if (verifiedGitPreview !== undefined) {
+          const stillFresh = await isVerifiedGitPreviewStillFresh(
+            verifiedGitPreview,
+            session.workspace,
+            timeoutMs,
+            permissionSignal,
+          );
+          staleAfterApproval = !stillFresh;
+        } else {
+          staleAfterApproval = true;
+        }
+        if (staleAfterApproval) {
+          const refreshed = await evaluateGitCommandPreview({
+            sessionId: session.id,
+            workspace: session.workspace,
+            command,
+            background,
+            persistent,
+            ...(verifiedGitPreview === undefined
+              ? {}
+              : {
+                  notice:
+                    "Repository state changed while waiting for approval. Review the refreshed preview before proceeding.",
+                }),
+            timeoutMs,
+            signal: permissionSignal,
+            store: previewStore,
+          });
+          if (refreshed.action === "preview") {
+            if (isForegroundCommand) {
+              session.shellJobs.unregisterForeground(call.id);
+            }
+            if (toolMetadata !== undefined) {
+              toolMetadata.pausedForPreview = true;
+            }
+            const finalOutput =
+              beforeHook.output.trim().length > 0
+                ? `${refreshed.output}\n\n${beforeHook.output.trim()}`
+                : refreshed.output;
+            await host.emit({
+              type: "tool_call_update",
+              toolCallId: call.id,
+              status: "completed",
+              content: textUpdate(finalOutput),
+              rawOutput: refreshed.rawOutput,
+            });
+            return finalOutput;
+          }
+        }
+      } catch (error) {
+        if (preSpawnCancelled && !signal.aborted && isAbortError(error)) {
+          return await finishPreSpawnCancel();
+        }
+        if (isForegroundCommand) {
+          session.shellJobs.unregisterForeground(call.id);
+        }
+        if (signal.aborted) {
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: "failed",
+            content: textUpdate("Cancelled."),
+          });
+          throw abortError();
+        }
+        const message = errorMessage(error);
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: "failed",
+          content: textUpdate(`Error: ${message}`),
+        });
+        return `Error: ${message}`;
+      }
     }
     if (preSpawnCancelled && !signal.aborted) return await finishPreSpawnCancel();
 

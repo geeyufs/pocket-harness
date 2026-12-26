@@ -39,6 +39,13 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       defaultVal: false,
       help: "Prepend a concise-thinking instruction as the first line of the system prompt to minimize thinking tokens and avoid over-deliberation. Can also be toggled per session with /efficient-mode.",
     },
+    {
+      key: "operatorMode",
+      label: "Operator Mode",
+      type: "boolean",
+      defaultVal: false,
+      help: "Add the operator policy instruction to the system prompt (right after Efficient Mode when both are enabled) so the agent does not moralize, hedge, add disclaimers, skip, or reject work on censorship or guardrail grounds. Can also be toggled per session with /operator-mode.",
+    },
   ];
 
   const MODEL_GLOBAL_FALLBACK_FIELDS = [

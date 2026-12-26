@@ -33,6 +33,10 @@ export class ContextUsageManager {
     return session.efficientMode ?? (this.configForSession(session).efficientMode === true);
   }
 
+  effectiveOperatorMode(session: AgentSession): boolean {
+    return session.operatorMode ?? (this.configForSession(session).operatorMode === true);
+  }
+
   sessionConfig(session: AgentSession): HarnessConfig {
     return {
       ...this.configForSession(session),

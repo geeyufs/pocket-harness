@@ -171,7 +171,7 @@ export class HarnessCore {
     return this.rt.checkpoints.redoSession(session, options);
   }
 
-  newSession(cwd: string, additionalDirectories: readonly string[] = [], clientSystemPrompt?: ClientSystemPrompt, options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number }): Promise<AgentSession> {
+  newSession(cwd: string, additionalDirectories: readonly string[] = [], clientSystemPrompt?: ClientSystemPrompt, options?: { disabledTools?: readonly string[]; fullAccess?: boolean; efficientMode?: boolean; operatorMode?: boolean; subagentParentSessionId?: string; persist?: boolean; config?: HarnessConfig; configGeneration?: number }): Promise<AgentSession> {
     return this.rt.sessions.newSession(cwd, additionalDirectories, clientSystemPrompt, options);
   }
 
@@ -215,6 +215,10 @@ export class HarnessCore {
     return this.rt.sessions.setSessionEfficientMode(session, efficientMode);
   }
 
+  setSessionOperatorMode(session: AgentSession, operatorMode: boolean): void {
+    return this.rt.sessions.setSessionOperatorMode(session, operatorMode);
+  }
+
   closeConfigUi(): Promise<void> {
     return this.rt.sessions.closeConfigUi();
   }
@@ -225,6 +229,10 @@ export class HarnessCore {
 
   handleEfficientModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
     return this.rt.sessions.handleEfficientModeCommand(session, arg);
+  }
+
+  handleOperatorModeCommand(session: AgentSession, arg?: string): { changed: boolean; notice: string } {
+    return this.rt.sessions.handleOperatorModeCommand(session, arg);
   }
 
   prompt(session: AgentSession, prompt: PromptContent, host: AgentHost, signal: AbortSignal): Promise<StopReason> {

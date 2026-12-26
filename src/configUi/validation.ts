@@ -53,6 +53,7 @@ export const ALL_CONFIG_KEYS = [
   "trustedExtensionDirs",
   "fullAccess",
   "efficientMode",
+  "operatorMode",
   "debug",
   "sessionsLog",
 ] as const;
@@ -72,6 +73,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "liveInstructionUpdates",
   "fullAccess",
   "efficientMode",
+  "operatorMode",
   "debug",
   "sessionsLog",
 ]);
@@ -738,6 +740,7 @@ export function validateAndSanitizePatch(
   checkStringList("trustedExtensionDirs");
   checkBoolean("fullAccess");
   checkBoolean("efficientMode");
+  checkBoolean("operatorMode");
   checkBoolean("debug");
   checkBoolean("sessionsLog");
 

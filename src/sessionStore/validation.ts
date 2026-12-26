@@ -383,6 +383,7 @@ export function parseStoredSession(value: unknown): StoredSession {
     ...(record.planMode === true ? { planMode: true } : {}),
     ...(typeof record.fullAccess === "boolean" ? { fullAccess: record.fullAccess } : {}),
     ...(typeof record.efficientMode === "boolean" ? { efficientMode: record.efficientMode } : {}),
+    ...(typeof record.operatorMode === "boolean" ? { operatorMode: record.operatorMode } : {}),
     ...(parseApprovedWebSites(record.approvedWebSites) === undefined
       ? {}
       : { approvedWebSites: parseApprovedWebSites(record.approvedWebSites)! }),
@@ -531,6 +532,7 @@ export function metaFromSession(session: StoredSession): Record<string, unknown>
   if (session.planMode) meta.planMode = true;
   if (session.fullAccess !== undefined) meta.fullAccess = session.fullAccess;
   if (session.efficientMode !== undefined) meta.efficientMode = session.efficientMode;
+  if (session.operatorMode !== undefined) meta.operatorMode = session.operatorMode;
   if (session.approvedWebSites !== undefined && session.approvedWebSites.length > 0) {
     meta.approvedWebSites = [...session.approvedWebSites];
   }

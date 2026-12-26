@@ -104,6 +104,15 @@ export async function preparePromptTurn(
       await rt.core.persistSessionAsync(session, host);
       return { kind: "stop", stopReason: "end_turn" };
     }
+    const operatorModeMatch = /^\/operator-mode(?:\s+([\s\S]*))?$/u.exec(
+      userRequest(prompt.wrappedRequestText ?? userText).trim(),
+    );
+    if (operatorModeMatch !== null) {
+      const outcome = rt.sessions.handleOperatorModeCommand(session, operatorModeMatch[1]);
+      await host.emit({ type: "message_delta", messageId: newId("msg"), text: outcome.notice });
+      await rt.core.persistSessionAsync(session, host);
+      return { kind: "stop", stopReason: "end_turn" };
+    }
   }
   const compactCommand =
     !hasAttachments

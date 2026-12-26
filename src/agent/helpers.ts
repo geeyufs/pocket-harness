@@ -305,6 +305,7 @@ export function toStoredSession(session: AgentSession): StoredSession {
     ...(session.planMode ? { planMode: true } : {}),
     ...(session.fullAccess === undefined ? {} : { fullAccess: session.fullAccess }),
     ...(session.efficientMode === undefined ? {} : { efficientMode: session.efficientMode }),
+    ...(session.operatorMode === undefined ? {} : { operatorMode: session.operatorMode }),
     ...(session.approvedWebSites !== undefined && session.approvedWebSites.size > 0
       ? { approvedWebSites: [...session.approvedWebSites] }
       : {}),

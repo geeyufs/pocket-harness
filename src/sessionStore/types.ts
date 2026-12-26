@@ -49,6 +49,7 @@ export interface StoredSession {
   fullAccess?: boolean;
   planMode?: boolean;
   efficientMode?: boolean;
+  operatorMode?: boolean;
   approvedWebSites?: string[];
   historySummary?: string;
   lastCompaction?: CompactionMetadata;

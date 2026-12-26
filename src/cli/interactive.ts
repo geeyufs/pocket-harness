@@ -261,7 +261,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       if (trimmed === "/help") {
         const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /operator-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
@@ -285,6 +285,13 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       if (trimmed === "/efficient-mode" || trimmed.startsWith("/efficient-mode ")) {
         const arg = trimmed.slice("/efficient-mode".length).trim();
         const outcome = core.handleEfficientModeCommand(session, arg);
+        if (outcome.changed) await core.persistSessionAsync(session);
+        process.stderr.write(`${outcome.notice}\n`);
+        continue;
+      }
+      if (trimmed === "/operator-mode" || trimmed.startsWith("/operator-mode ")) {
+        const arg = trimmed.slice("/operator-mode".length).trim();
+        const outcome = core.handleOperatorModeCommand(session, arg);
         if (outcome.changed) await core.persistSessionAsync(session);
         process.stderr.write(`${outcome.notice}\n`);
         continue;

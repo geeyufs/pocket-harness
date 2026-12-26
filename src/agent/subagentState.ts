@@ -1,6 +1,6 @@
 import { abortError } from "../abort.js";
 import { mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo } from "../extensibility.js";
-import { applyEfficientModeToPrompt, buildSystemPrompt } from "../prompt.js";
+import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import type { PersistedSubagentState, SessionSummary } from "../sessionStore.js";
 import { truncateMiddle } from "../tools.js";
 import type { StopReason } from "../types.js";
@@ -97,6 +97,19 @@ export class SubagentStateManager {
       );
       child.systemPrompt = updated.systemPrompt;
       child.efficientModeInjected = updated.injected;
+    }
+    if (session.operatorMode !== undefined) {
+      this.rt.sessions.setSessionOperatorMode(child, session.operatorMode);
+    } else {
+      child.operatorMode = undefined;
+      const updated = applyOperatorModeToPrompt(
+        child.systemPrompt,
+        this.rt.context.effectiveOperatorMode(session),
+        child.operatorModeInjected === true,
+        child.efficientModeInjected === true,
+      );
+      child.systemPrompt = updated.systemPrompt;
+      child.operatorModeInjected = updated.injected;
     }
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
@@ -228,11 +241,13 @@ export class SubagentStateManager {
         if (alreadyLoaded !== undefined) return alreadyLoaded;
         this.syncChildFromParent(session, loaded);
         const effectiveEfficientMode = this.rt.context.effectiveEfficientMode(loaded);
+        const effectiveOperatorMode = this.rt.context.effectiveOperatorMode(loaded);
         const childCfg = this.rt.context.configForSession(loaded);
         loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
           disabledTools: loaded.disabledTools,
           fullAccess: loaded.fullAccess === true,
           efficientMode: effectiveEfficientMode,
+          operatorMode: effectiveOperatorMode,
           dataDir: childCfg.dataDir,
           ...(childCfg.instructions === undefined ? {} : { instructions: childCfg.instructions }),
           ...(loaded.remoteInstructionCache === undefined
@@ -256,6 +271,7 @@ export class SubagentStateManager {
           },
         });
         loaded.efficientModeInjected = effectiveEfficientMode;
+        loaded.operatorModeInjected = effectiveOperatorMode;
         const fallbackTurns = loaded.transcript.filter((entry) => entry.role === "user").length;
         const restored = this.persistedStatusFromSaved(
           loaded.subagentState,

@@ -190,6 +190,8 @@ export interface AgentSession {
   waitForTurnWork?: boolean;
   efficientMode?: boolean;
   efficientModeInjected?: boolean;
+  operatorMode?: boolean;
+  operatorModeInjected?: boolean;
   contextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;

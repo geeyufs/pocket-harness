@@ -254,6 +254,7 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
       typeof sanitized.liveInstructionUpdates === "boolean" ? sanitized.liveInstructionUpdates : false,
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
+    operatorMode: typeof sanitized.operatorMode === "boolean" ? sanitized.operatorMode : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,
     sessionsLog: typeof sanitized.sessionsLog === "boolean" ? sanitized.sessionsLog : false,
   };

@@ -213,6 +213,10 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     description: "Toggle efficient thinking mode (on/off/status) to minimize thinking tokens",
   },
   {
+    name: "operator-mode",
+    description: "Toggle operator mode (on/off/status) for direct assistance without censorship or user-facing guardrails",
+  },
+  {
     name: "config",
     description: "Open the local browser settings page to view and edit configuration",
   },

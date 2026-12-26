@@ -169,6 +169,7 @@ export interface HarnessConfig {
   trustedExtensionDirs?: string[];
   fullAccess?: boolean;
   efficientMode?: boolean;
+  operatorMode?: boolean;
   debug: boolean;
   sessionsLog: boolean;
   sessionId?: string;

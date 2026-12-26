@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
-import type { SkillInfo } from "../extensibility.js";
+import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
 import { applyEfficientModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import {
   fetchConfiguredRemoteInstructions,
@@ -118,17 +118,27 @@ export class SessionManager {
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
+      canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     debug?.(`Performance: workspace setup duration_ms=${Math.round(performance.now() - workspaceStarted)}`);
     const now = new Date().toISOString();
     const disabledTools = expandDisabledTools(options?.disabledTools);
-    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
-      effectiveConfig.instructions,
-      {
+    const skillsDisabled = (disabledTools ?? []).includes("skill");
+    const [remoteInstructionCache, remoteSkillState] = await Promise.all([
+      fetchConfiguredRemoteInstructions(effectiveConfig.instructions, {
         allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
         debug,
-      },
-    );
+      }),
+      skillsDisabled
+        ? Promise.resolve({ entries: [] as RemoteSkillCatalogEntry[], statusByHash: {} as Record<string, RemoteSkillCatalogOutcome> })
+        : fetchRemoteSkillCatalogState(effectiveConfig.skills, {
+            dataDir: effectiveConfig.dataDir,
+            allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
+            debug,
+          }),
+    ]);
+    const remoteSkillCatalogs = remoteSkillState.entries;
+    const remoteSkillCatalogStatus = remoteSkillState.statusByHash;
     const remoteInstructionUrlsKey = JSON.stringify(
       (effectiveConfig.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
     );
@@ -147,6 +157,8 @@ export class SessionManager {
         dataDir: effectiveConfig.dataDir,
         ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
         remoteInstructions: [...remoteInstructionCache.values()],
+        ...(effectiveConfig.skills === undefined ? {} : { skills: effectiveConfig.skills }),
+        remoteSkills: remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo),
         debug,
         onInstructionPaths: (paths) => {
           instructionPaths = paths;
@@ -164,7 +176,10 @@ export class SessionManager {
       loadedNestedInstructions: new Map(),
       remoteInstructionCache,
       remoteInstructionUrlsKey,
+      startupSkillPaths: discoveredSkills.map((skill) => skill.path),
       discoveredSkills,
+      remoteSkillCatalogs,
+      remoteSkillCatalogStatus,
       createdAt: now,
       updatedAt: now,
       ...(clientSystemPrompt === undefined ? {} : { clientSystemPrompt }),
@@ -221,6 +236,8 @@ export class SessionManager {
       config?: HarnessConfig;
       configGeneration?: number;
       remoteInstructionCache?: Map<string, InstructionFile>;
+      remoteSkillCatalogs?: RemoteSkillCatalogEntry[];
+      remoteSkillCatalogStatus?: Record<string, RemoteSkillCatalogOutcome>;
     },
   ): AgentSession {
     const effectiveConfig = options?.config ?? this.rt.config;
@@ -234,6 +251,7 @@ export class SessionManager {
     const effectiveEfficientMode = efficientModeOverride ?? (effectiveConfig.efficientMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
+      canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
     const archivedMessages = [...(stored.archivedMessages ?? [])];
@@ -242,6 +260,8 @@ export class SessionManager {
       Math.max(1, Math.floor(effectiveConfig.archivedMessageLimit ?? DEFAULT_ARCHIVED_MESSAGE_LIMIT)),
     );
     const remoteInstructionCache = options?.remoteInstructionCache ?? new Map<string, InstructionFile>();
+    const remoteSkillCatalogs = options?.remoteSkillCatalogs ?? [];
+    const remoteSkillCatalogStatus = options?.remoteSkillCatalogStatus;
     const remoteInstructionUrlsKey = JSON.stringify(
       (effectiveConfig.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
     );
@@ -250,35 +270,76 @@ export class SessionManager {
     let discoveredSkills: SkillInfo[] = [];
     const hydratedMessages = stored.messages.filter((message) => message?.instructionUpdate !== true);
     const strippedInstructionUpdates = hydratedMessages.length !== stored.messages.length;
+    const hydratedSkillPaths = new Set<string>();
+    for (const message of hydratedMessages) {
+      if (Array.isArray(message?.discoveredSkillPaths)) {
+        for (const p of message.discoveredSkillPaths) {
+          if (typeof p === "string") hydratedSkillPaths.add(p);
+        }
+      }
+    }
+    for (const loaded of stored.loadedSkills ?? []) {
+      if (typeof loaded?.path === "string") hydratedSkillPaths.add(loaded.path);
+    }
+    const hydratedValidSkillsByPath =
+      hydratedSkillPaths.size > 0
+        ? loadSkillsByPaths(workspace.roots, [...hydratedSkillPaths], undefined, undefined, {
+            metadataOnly: true,
+            ...(effectiveConfig.skills === undefined ? {} : { configuredSkills: effectiveConfig.skills }),
+            dataDir: effectiveConfig.dataDir,
+            remoteSkillCatalogs,
+            ...(remoteSkillCatalogStatus === undefined ? {} : { remoteSkillCatalogStatus }),
+          })
+        : new Map<string, SkillInfo>();
+    const hydratedExtraSkills = [...hydratedValidSkillsByPath.values()];
+    for (const loaded of stored.loadedSkills ?? []) {
+      if (typeof loaded?.path === "string" && hydratedValidSkillsByPath.has(loaded.path)) {
+        workspace.allowReadableSkillDir(path.dirname(loaded.path));
+      }
+    }
+    const systemPrompt = buildSystemPrompt(workspace, effectiveSystemPrompt, {
+      fullAccess,
+      efficientMode: effectiveEfficientMode,
+      dataDir: effectiveConfig.dataDir,
+      ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
+      remoteInstructions: [...remoteInstructionCache.values()],
+      ...(effectiveConfig.skills === undefined ? {} : { skills: effectiveConfig.skills }),
+      remoteSkills: remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo),
+      debug: this.rt.context.performanceLogger(effectiveConfig),
+      onInstructionPaths: (paths) => {
+        instructionPaths = paths;
+      },
+      onAmbientInstructions: (files) => {
+        ambientInstructions = files;
+      },
+      onSkills: (skills) => {
+        discoveredSkills = skills;
+      },
+    });
+    const mergedHydratedSkills = mergeDiscoveredSkills(discoveredSkills, hydratedExtraSkills);
+    const filteredHydrated = filterSkillDiscoveryMessages(
+      hydratedMessages,
+      hydratedValidSkillsByPath,
+      workspace.cwd,
+      mergedHydratedSkills,
+    );
+    const strippedResumeMessages = strippedInstructionUpdates || filteredHydrated.changed;
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
-        fullAccess,
-        efficientMode: effectiveEfficientMode,
-        dataDir: effectiveConfig.dataDir,
-        ...(effectiveConfig.instructions === undefined ? {} : { instructions: effectiveConfig.instructions }),
-        remoteInstructions: [...remoteInstructionCache.values()],
-        debug: this.rt.context.performanceLogger(effectiveConfig),
-        onInstructionPaths: (paths) => {
-          instructionPaths = paths;
-        },
-        onAmbientInstructions: (files) => {
-          ambientInstructions = files;
-        },
-        onSkills: (skills) => {
-          discoveredSkills = skills;
-        },
-      }),
+      systemPrompt,
       instructionPaths,
       openingAmbientInstructions: ambientInstructions.map((file) => ({ ...file })),
       ambientInstructions,
-      loadedNestedInstructions: extractLoadedNestedInstructions(hydratedMessages, workspace),
+      loadedNestedInstructions: extractLoadedNestedInstructions(filteredHydrated.messages, workspace),
       remoteInstructionCache,
       remoteInstructionUrlsKey,
-      discoveredSkills,
+      startupSkillPaths: discoveredSkills.map((skill) => skill.path),
+      discoveredSkills: mergedHydratedSkills,
+      remoteSkillCatalogs,
+      ...(remoteSkillCatalogStatus === undefined ? {} : { remoteSkillCatalogStatus }),
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
@@ -303,10 +364,10 @@ export class SessionManager {
         ? {}
         : { contextWindow: effectiveConfig.contextWindow }),
       ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
-      ...(strippedInstructionUpdates
+      ...(strippedResumeMessages
         ? { providerPromptTokens: undefined, providerPromptMessageCount: undefined }
         : {}),
-      messages: hydratedMessages,
+      messages: filteredHydrated.messages,
       archivedMessages: [...archivedMessages],
       transcript: stored.transcript,
       mcpTools: [],
@@ -321,7 +382,7 @@ export class SessionManager {
       pluginTools: [],
       extensionsLoaded: false,
       providerResponseState:
-        !strippedInstructionUpdates &&
+        !strippedResumeMessages &&
         stored.responsesChainingDisabled !== true &&
         stored.providerResponseId !== undefined &&
         stored.providerResponseNextInputIndex !== undefined
@@ -355,14 +416,23 @@ export class SessionManager {
     options?: { persist?: boolean; config?: HarnessConfig; configGeneration?: number },
   ): Promise<AgentSession> {
     const effectiveConfig = options?.config ?? this.rt.config;
-    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
-      effectiveConfig.instructions,
-      {
+    const [remoteInstructionCache, remoteSkillState] = await Promise.all([
+      fetchConfiguredRemoteInstructions(effectiveConfig.instructions, {
         allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
         debug: this.rt.context.performanceLogger(effectiveConfig),
-      },
-    );
-    const hydrateOptions = { ...options, remoteInstructionCache };
+      }),
+      fetchRemoteSkillCatalogState(effectiveConfig.skills, {
+        dataDir: effectiveConfig.dataDir,
+        allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
+        debug: this.rt.context.performanceLogger(effectiveConfig),
+      }),
+    ]);
+    const hydrateOptions = {
+      ...options,
+      remoteInstructionCache,
+      remoteSkillCatalogs: remoteSkillState.entries,
+      remoteSkillCatalogStatus: remoteSkillState.statusByHash,
+    };
     if (options?.persist === false) {
       const stored = await this.rt.store.loadAsync(id);
       return this.hydrateLoadedSession(stored, cwd, additionalDirectories, clientSystemPrompt, hydrateOptions);
@@ -399,60 +469,128 @@ export class SessionManager {
       additionalDirectories !== undefined
         ? additionalDirectories
         : source.additionalDirectories,
-      { allowOutsideRoots: fullAccess },
+      {
+        allowOutsideRoots: fullAccess,
+        canReadSkillCompanions: (dir) => canReadSkillCompanions(sourceCfg.dataDir, dir),
+      },
     );
     const effectiveSystemPrompt = clientSystemPrompt ?? source.clientSystemPrompt;
     const forkedArchived = structuredClone(source.archivedMessages);
   trimArchivedMessages(forkedArchived, this.rt.context.archivedMessageLimit(source));
-    const remoteInstructionCache = await fetchConfiguredRemoteInstructions(
-      sourceCfg.instructions,
-      {
+    const forkSkillsDisabled = (source.disabledTools ?? []).includes("skill");
+    const [remoteInstructionCache, remoteSkillState] = await Promise.all([
+      fetchConfiguredRemoteInstructions(sourceCfg.instructions, {
         allowLocalWebRequests: sourceCfg.allowLocalWebRequests === true,
         previousCache: source.remoteInstructionCache,
         debug: this.rt.context.performanceLogger(sourceCfg),
-      },
-    );
+      }),
+      forkSkillsDisabled
+        ? Promise.resolve({
+            entries: [] as RemoteSkillCatalogEntry[],
+            statusByHash: {} as Record<string, RemoteSkillCatalogOutcome> | undefined,
+          })
+        : source.remoteSkillCatalogs !== undefined
+          ? Promise.resolve({
+              entries: [...source.remoteSkillCatalogs],
+              statusByHash:
+                source.remoteSkillCatalogStatus === undefined
+                  ? undefined
+                  : { ...source.remoteSkillCatalogStatus },
+            })
+          : fetchRemoteSkillCatalogState(sourceCfg.skills, {
+              dataDir: sourceCfg.dataDir,
+              allowLocalWebRequests: sourceCfg.allowLocalWebRequests === true,
+              debug: this.rt.context.performanceLogger(sourceCfg),
+            }),
+    ]);
+    const remoteSkillCatalogs = remoteSkillState.entries;
+    const remoteSkillCatalogStatus = remoteSkillState.statusByHash;
     const remoteInstructionUrlsKey = JSON.stringify(
       (sourceCfg.instructions ?? []).map((entry) => entry.trim()).filter(isInstructionUrl),
     );
     let instructionPaths: string[] = [];
     let ambientInstructions: InstructionFile[] = [];
     let discoveredSkills: SkillInfo[] = [];
+    const forkedCandidateMessages = source.messages.filter((message) => message?.instructionUpdate !== true);
+    const forkedSkillPaths = new Set<string>();
+    for (const message of forkedCandidateMessages) {
+      if (Array.isArray(message?.discoveredSkillPaths)) {
+        for (const p of message.discoveredSkillPaths) {
+          if (typeof p === "string") forkedSkillPaths.add(p);
+        }
+      }
+    }
+    for (const loaded of source.loadedSkills ?? []) {
+      if (typeof loaded?.path === "string") forkedSkillPaths.add(loaded.path);
+    }
+    const forkedValidSkillsByPath =
+      forkedSkillPaths.size > 0
+        ? loadSkillsByPaths(workspace.roots, [...forkedSkillPaths], undefined, undefined, {
+            metadataOnly: true,
+            ...(sourceCfg.skills === undefined ? {} : { configuredSkills: sourceCfg.skills }),
+            dataDir: sourceCfg.dataDir,
+            remoteSkillCatalogs,
+            ...(remoteSkillCatalogStatus === undefined ? {} : { remoteSkillCatalogStatus }),
+          })
+        : new Map<string, SkillInfo>();
+    const forkedExtraSkills = [...forkedValidSkillsByPath.values()];
+    for (const loaded of source.loadedSkills ?? []) {
+      if (typeof loaded?.path === "string" && forkedValidSkillsByPath.has(loaded.path)) {
+        workspace.allowReadableSkillDir(path.dirname(loaded.path));
+      }
+    }
+    const forkedSystemPrompt = buildSystemPrompt(workspace, effectiveSystemPrompt, {
+      ...(source.disabledTools === undefined ? {} : { disabledTools: source.disabledTools }),
+      fullAccess,
+      efficientMode: effectiveEfficientMode,
+      dataDir: sourceCfg.dataDir,
+      ...(sourceCfg.instructions === undefined ? {} : { instructions: sourceCfg.instructions }),
+      remoteInstructions: [...remoteInstructionCache.values()],
+      ...(sourceCfg.skills === undefined ? {} : { skills: sourceCfg.skills }),
+      remoteSkills: remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo),
+      debug: this.rt.context.performanceLogger(sourceCfg),
+      onInstructionPaths: (paths) => {
+        instructionPaths = paths;
+      },
+      onAmbientInstructions: (files) => {
+        ambientInstructions = files;
+      },
+      onSkills: (skills) => {
+        discoveredSkills = skills;
+      },
+    });
+    const mergedForkedSkills = mergeDiscoveredSkills(discoveredSkills, forkedExtraSkills);
+    const forkedSourceMessages = filterSkillDiscoveryMessages(
+      forkedCandidateMessages,
+      forkedValidSkillsByPath,
+      workspace.cwd,
+      mergedForkedSkills,
+    ).messages;
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
       additionalDirectories: [...workspace.roots.slice(1)],
       workspace,
-      systemPrompt: buildSystemPrompt(workspace, effectiveSystemPrompt, {
-        fullAccess,
-        efficientMode: effectiveEfficientMode,
-        dataDir: sourceCfg.dataDir,
-        ...(sourceCfg.instructions === undefined ? {} : { instructions: sourceCfg.instructions }),
-        remoteInstructions: [...remoteInstructionCache.values()],
-        debug: this.rt.context.performanceLogger(sourceCfg),
-        onInstructionPaths: (paths) => {
-          instructionPaths = paths;
-        },
-        onAmbientInstructions: (files) => {
-          ambientInstructions = files;
-        },
-        onSkills: (skills) => {
-          discoveredSkills = skills;
-        },
-      }),
+      systemPrompt: forkedSystemPrompt,
       instructionPaths,
       openingAmbientInstructions: ambientInstructions.map((file) => ({ ...file })),
       ambientInstructions,
       loadedNestedInstructions: extractLoadedNestedInstructions(
-        source.messages.filter((message) => message?.instructionUpdate !== true),
+        forkedSourceMessages,
         workspace,
       ),
       remoteInstructionCache,
       remoteInstructionUrlsKey,
-      discoveredSkills,
+      startupSkillPaths: discoveredSkills.map((skill) => skill.path),
+      discoveredSkills: mergedForkedSkills,
+      remoteSkillCatalogs,
+      ...(remoteSkillCatalogStatus === undefined ? {} : { remoteSkillCatalogStatus }),
       ...(effectiveSystemPrompt === undefined
         ? {}
         : { clientSystemPrompt: effectiveSystemPrompt }),
+      ...(source.disabledTools === undefined
+        ? {}
+        : { disabledTools: [...source.disabledTools] }),
       createdAt: now,
       updatedAt: now,
       ...(source.title === undefined ? {} : { title: source.title }),
@@ -490,7 +628,7 @@ export class SessionManager {
         ? {}
         : { tokenEstimateRatio: source.tokenEstimateRatio }),
       ...(source.lastCacheUsage === undefined ? {} : { lastCacheUsage: { ...source.lastCacheUsage } }),
-      messages: structuredClone(source.messages.filter((message) => message?.instructionUpdate !== true)),
+      messages: structuredClone(forkedSourceMessages),
       archivedMessages: forkedArchived,
       // Child session IDs are owned by the original session; do not reparent
       // historical child streams when a conversation is forked.
@@ -608,6 +746,10 @@ export class SessionManager {
         ...(session.remoteInstructionCache === undefined
           ? {}
           : { remoteInstructions: [...session.remoteInstructionCache.values()] }),
+        ...(sessionCfg.skills === undefined ? {} : { skills: sessionCfg.skills }),
+        ...(session.remoteSkillCatalogs === undefined
+          ? {}
+          : { remoteSkills: session.remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo) }),
         debug: this.rt.context.performanceLogger(sessionCfg),
         onInstructionPaths: (paths) => {
           session.instructionPaths = paths;
@@ -617,6 +759,7 @@ export class SessionManager {
           session.ambientInstructions = files;
         },
         onSkills: (skills) => {
+          session.startupSkillPaths = skills.map((skill) => skill.path);
           session.discoveredSkills = skills;
         },
       });

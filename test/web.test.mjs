@@ -9,7 +9,19 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 
 import { clearWebPageCache, describeToolCall, executeTool } from "../dist/tools.js";
+import { isTransientWebError, WebTransportError } from "../dist/tools/web/http.js";
 import { Workspace } from "../dist/workspace.js";
+
+test("web fallback distinguishes temporary socket failures from certificate and TLS failures", () => {
+  const requestError = (code) => new WebTransportError("request failed", "network", {
+    cause: Object.assign(new Error("request failed"), { code }),
+  });
+  assert.equal(isTransientWebError(requestError("ECONNREFUSED")), true);
+  assert.equal(isTransientWebError(requestError("ECONNRESET")), true);
+  assert.equal(isTransientWebError(requestError("CERT_HAS_EXPIRED")), false);
+  assert.equal(isTransientWebError(requestError("DEPTH_ZERO_SELF_SIGNED_CERT")), false);
+  assert.equal(isTransientWebError(requestError("ERR_TLS_CERT_ALTNAME_INVALID")), false);
+});
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));

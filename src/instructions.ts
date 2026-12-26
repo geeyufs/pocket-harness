@@ -1041,13 +1041,14 @@ export function isDirectoryWithinWorkspace(directory: string, workspace: Workspa
   return workspace.roots.some((root) => pathWithin(canonicalDir, canonicalPath(root)));
 }
 
-function isNestedSubfolderFileIgnored(
+export function isSubfolderPathIgnored(
   rootCanonical: string,
-  candidateFile: string,
-  homeDir: string,
+  candidatePath: string,
+  isDir: boolean,
+  homeDir: string = os.homedir(),
 ): boolean {
   const { ignoreRoot, rules } = seedIgnoreContextForRoot(rootCanonical, homeDir);
-  const targetDir = path.dirname(candidateFile);
+  const targetDir = isDir ? candidatePath : path.dirname(candidatePath);
   if (!pathWithin(targetDir, rootCanonical)) return false;
   const relFromRoot = path.relative(rootCanonical, targetDir);
   const segments = relFromRoot.length === 0 ? [] : relFromRoot.split(path.sep).filter(Boolean);
@@ -1059,8 +1060,17 @@ function isNestedSubfolderFileIgnored(
     if (isIgnored(activeRules, relDir, true)) return true;
     activeRules = [...activeRules, ...safeReadRulesForDirectorySync(current, relDir)];
   }
-  const relFile = toPosixPath(path.relative(ignoreRoot, candidateFile));
+  if (isDir) return false;
+  const relFile = toPosixPath(path.relative(ignoreRoot, candidatePath));
   return isIgnored(activeRules, relFile, false);
+}
+
+function isNestedSubfolderFileIgnored(
+  rootCanonical: string,
+  candidateFile: string,
+  homeDir: string,
+): boolean {
+  return isSubfolderPathIgnored(rootCanonical, candidateFile, false, homeDir);
 }
 
 function seedIgnoreContextForRoot(

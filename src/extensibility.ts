@@ -1,3 +1,5 @@
-export { discoverCommands, expandCustomCommand, discoverSkills, loadSkillsByPaths, loadSkill } from "./extensibility/commandsSkills.js";
-export type { CustomCommand, SkillInfo, HookResult, HookRun, HookDefinition, PluginTool, LoadedPlugins, ExtensionSources, CachedSkillFile } from "./extensibility/commandsSkills.js";
+export { canonicalSkillPathKey, discoverCommands, expandCustomCommand, discoverSkills, discoverNestedSkills, filterSkillDiscoveryMessages, formatSkillDiscoveryNote, isCachedRemoteSkillPath, isTopLevelSkillPath, loadSkillsByPaths, loadSkill, mergeDiscoveredSkills, parseSkillFile, skillMetadataSignature, skillPathKey } from "./extensibility/commandsSkills.js";
+export type { CustomCommand, SkillDiscoveryOptions, SkillInfo, HookResult, HookRun, HookDefinition, PluginTool, LoadedPlugins, ExtensionSources, CachedSkillFile } from "./extensibility/commandsSkills.js";
+export { canReadSkillCompanions, downloadRemoteSkill, fetchRemoteSkillCatalogs, fetchRemoteSkillCatalogState, isSkillCatalogUrl, remoteCatalogHash, remoteSkillCacheDir, remoteSkillsCacheRoot, remoteSkillToCatalogSkillInfo } from "./extensibility/remoteSkills.js";
+export type { RemoteSkillCatalogEntry, RemoteSkillCatalogFetchResult, RemoteSkillCatalogOutcome } from "./extensibility/remoteSkills.js";
 export { discoverExtensionSources, isWorkspaceTrustedForExtensions, loadHookDefinitionsFromFiles, loadHookDefinitions, loadPluginsFromFiles, loadPlugins, hookMatchesTool } from "./extensibility/hooksPlugins.js";

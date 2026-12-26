@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isAbortError } from "../abort.js";
+import { canonicalSkillPathKey, discoverNestedSkills, formatSkillDiscoveryNote, loadSkillsByPaths, mergeDiscoveredSkills, skillMetadataSignature, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { isInstructionFilename, readDirectoryInstruction } from "../instructions.js";
 import { discoverNestedInstructions, instructionPathKey, logicalPathKey } from "../prompt.js";
 import type { HarnessConfig } from "../config.js";
@@ -39,17 +40,134 @@ export class PromptToolBatchManager {
     // A later access reloads them after compaction, revert, or live removal clears them.
     const seenInstructions = new Set((session.instructionPaths ?? []).map(logicalPathKey));
     const startupCanonicalKeys = new Set((session.instructionPaths ?? []).map(instructionPathKey));
+    const skillsEnabled = !(session.disabledTools ?? []).includes("skill");
     for (const message of session.messages) {
       if (Array.isArray(message.removedInstructionPaths)) {
         for (const removed of message.removedInstructionPaths) {
           if (typeof removed === "string") seenInstructions.delete(logicalPathKey(removed));
         }
       }
-      if (!Array.isArray(message.loadedInstructionPaths)) continue;
-      for (const instruction of message.loadedInstructionPaths) {
-        if (typeof instruction === "string") seenInstructions.add(logicalPathKey(instruction));
+      if (Array.isArray(message.loadedInstructionPaths)) {
+        for (const instruction of message.loadedInstructionPaths) {
+          if (typeof instruction === "string") seenInstructions.add(logicalPathKey(instruction));
+        }
       }
     }
+    let skillTrackingInitialized = false;
+    const seenSkillPaths = new Set<string>();
+    const seenCanonicalToLogicalPaths = new Map<string, Set<string>>();
+    const scannedSkillDirs = new Set<string>();
+    const knownSkillSignaturesByPath = new Map<string, string>();
+    const ensureSkillTrackingInitialized = () => {
+      if (skillTrackingInitialized) return;
+      skillTrackingInitialized = true;
+      for (const startupPath of session.startupSkillPaths ?? []) {
+        seenSkillPaths.add(skillPathKey(startupPath));
+        seenSkillPaths.add(canonicalSkillPathKey(startupPath));
+      }
+      const historyLogicalKeys = new Set<string>();
+      for (const message of session.messages) {
+        if (Array.isArray(message.discoveredSkillPaths)) {
+          for (const skillPath of message.discoveredSkillPaths) {
+            if (typeof skillPath === "string") {
+              historyLogicalKeys.add(skillPathKey(skillPath));
+            }
+          }
+        }
+      }
+      // Seed subfolder tracking from the active catalog entries still represented in
+      // surviving conversation messages so superseded historical junctions can cleanly
+      // take over again if the currently active junction becomes ignored.
+      const startupLogicalKeys = new Set((session.startupSkillPaths ?? []).map(skillPathKey));
+      for (const existing of session.discoveredSkills ?? []) {
+        const logicalKey = skillPathKey(existing.path);
+        const sig = skillMetadataSignature(existing);
+        knownSkillSignaturesByPath.set(logicalKey, sig);
+        if (startupLogicalKeys.has(logicalKey) || !historyLogicalKeys.has(logicalKey)) continue;
+        seenSkillPaths.add(logicalKey);
+        const canonicalKey = canonicalSkillPathKey(existing.path);
+        let paths = seenCanonicalToLogicalPaths.get(canonicalKey);
+        if (paths === undefined) {
+          paths = new Set<string>();
+          seenCanonicalToLogicalPaths.set(canonicalKey, paths);
+        }
+        paths.add(existing.path);
+      }
+    };
+    const collectSkills = (targets: readonly string[]): SkillInfo[] => {
+      if (!skillsEnabled) return [];
+      ensureSkillTrackingInitialized();
+      const discovered: SkillInfo[] = [];
+      for (const target of targets) {
+        for (const skill of discoverNestedSkills(
+          session.workspace,
+          target,
+          seenSkillPaths,
+          undefined,
+          scannedSkillDirs,
+          knownSkillSignaturesByPath,
+        )) {
+          const key = skillPathKey(skill.path);
+          const canonicalKey = canonicalSkillPathKey(skill.path);
+          const nextSig = skillMetadataSignature(skill);
+          if (seenSkillPaths.has(key) && knownSkillSignaturesByPath.get(key) === nextSig) {
+            continue;
+          }
+          // Lazily check whether another currently active logical path pointing to the
+          // same canonical skill is still eligible and matches its previously announced metadata.
+          const priorLogicalPaths = seenCanonicalToLogicalPaths.get(canonicalKey);
+          if (priorLogicalPaths !== undefined && priorLogicalPaths.size > 0) {
+            const otherPaths = [...priorLogicalPaths].filter((p) => skillPathKey(p) !== key);
+            if (otherPaths.length > 0) {
+              const stillValid = loadSkillsByPaths(
+                session.workspace.roots,
+                otherPaths,
+                undefined,
+                undefined,
+                {
+                  metadataOnly: true,
+                  ...(requestConfig.skills === undefined ? {} : { configuredSkills: requestConfig.skills }),
+                  dataDir: requestConfig.dataDir,
+                },
+              );
+              let suppressedByActiveAlternate = false;
+              for (const otherPath of otherPaths) {
+                const otherKey = skillPathKey(otherPath);
+                const liveOther = stillValid.get(otherPath);
+                if (liveOther === undefined) {
+                  priorLogicalPaths.delete(otherPath);
+                  seenSkillPaths.delete(otherKey);
+                  knownSkillSignaturesByPath.delete(otherKey);
+                } else {
+                  const priorAnnouncedSig = knownSkillSignaturesByPath.get(otherKey);
+                  if (priorAnnouncedSig !== undefined && priorAnnouncedSig === nextSig) {
+                    suppressedByActiveAlternate = true;
+                  } else {
+                    // Metadata changed (e.g. switched to manual-only or renamed); supersede the old entry.
+                    priorLogicalPaths.delete(otherPath);
+                    seenSkillPaths.delete(otherKey);
+                    knownSkillSignaturesByPath.delete(otherKey);
+                  }
+                }
+              }
+              if (suppressedByActiveAlternate) {
+                continue;
+              }
+            }
+          }
+          seenSkillPaths.add(key);
+          let canonicalSet = seenCanonicalToLogicalPaths.get(canonicalKey);
+          if (canonicalSet === undefined) {
+            canonicalSet = new Set<string>();
+            seenCanonicalToLogicalPaths.set(canonicalKey, canonicalSet);
+          }
+          canonicalSet.add(skill.path);
+          knownSkillSignaturesByPath.set(key, nextSig);
+          discovered.push(skill);
+        }
+      }
+      return discovered;
+    };
     const collectInstructions = (
       targets: readonly string[],
       includeTarget = false,
@@ -81,6 +199,7 @@ export class PromptToolBatchManager {
     let cancelledDuringTools = false;
     const returnedImages: Array<{ toolName: string; images: ToolAttachment[] }> = [];
     const returnedInstructions: Array<{ path: string; directory: string; text: string; content: string }> = [];
+    const returnedSkills: SkillInfo[] = [];
     const directlyReadInstructions: Array<{ path: string; directory: string; content: string }> = [];
     const instructionMessage = (
       entries: readonly { path: string; text: string }[],
@@ -91,6 +210,15 @@ export class PromptToolBatchManager {
         origin: "tool",
         content: entries.map((entry) => entry.text).join("\n\n"),
         loadedInstructionPaths: entries.map((entry) => entry.path),
+      };
+    };
+    const skillDiscoveryMessage = (entries: readonly SkillInfo[]): WireMessage | undefined => {
+      if (entries.length === 0) return undefined;
+      return {
+        role: "user",
+        origin: "tool",
+        content: formatSkillDiscoveryNote(entries, session.workspace.cwd, session.discoveredSkills ?? []),
+        discoveredSkillPaths: entries.map((entry) => entry.path),
       };
     };
     const imageMessage = (entries: Array<{ toolName: string; images: ToolAttachment[] }>): WireMessage | undefined => {
@@ -152,6 +280,10 @@ export class PromptToolBatchManager {
           const discovered = collectInstructions(targets, clippedDirectInstructionRead);
           if (discovered.length > 0) {
             outcome.discoveredInstructions = discovered;
+          }
+          const discoveredSkills = collectSkills(targets);
+          if (discoveredSkills.length > 0) {
+            outcome.discoveredSkills = discoveredSkills;
           }
           // When read_file reads a plain subfolder instruction file in full (no @-imports,
           // no metadata_only/outline/slices/symbol/partial range, and not truncated),
@@ -365,6 +497,11 @@ export class PromptToolBatchManager {
                 ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredInstructions ?? []),
               ]);
               if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
+              const checkpointSkills = skillDiscoveryMessage([
+                ...returnedSkills,
+                ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredSkills ?? []),
+              ]);
+              if (checkpointSkills !== undefined) session.messages.push(checkpointSkills);
               const checkpointImages = imageMessage([
                 ...returnedImages,
                 ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
@@ -411,11 +548,23 @@ export class PromptToolBatchManager {
         if (outcome.discoveredInstructions !== undefined && outcome.discoveredInstructions.length > 0) {
           returnedInstructions.push(...outcome.discoveredInstructions);
         }
+        if (outcome.discoveredSkills !== undefined && outcome.discoveredSkills.length > 0) {
+          returnedSkills.push(...outcome.discoveredSkills);
+          session.discoveredSkills = mergeDiscoveredSkills(
+            session.discoveredSkills ?? [],
+            outcome.discoveredSkills,
+          );
+        }
         if (outcome.images.length > 0) {
           returnedImages.push({ toolName: call.name, images: outcome.images });
         }
         if (outcome.cancelled) batchCancelled = true;
         if (outcome.pausedForPreview) batchPausedForPreview = true;
+      }
+      // Invalidate the directory scan cache after any non-read batch (edits, writes, shell commands)
+      // so subsequent reads in the same turn discover newly created or modified SKILL.md files.
+      if (batch.kind !== "read") {
+        scannedSkillDirs.clear();
       }
 
       if (batchCancelled || signal.aborted) {
@@ -446,17 +595,24 @@ export class PromptToolBatchManager {
       }
       if (batchIndex < batches.length - 1) {
         const checkpointInstructions = instructionMessage(returnedInstructions);
+        const checkpointSkills = skillDiscoveryMessage(returnedSkills);
         const checkpointImages = imageMessage(returnedImages);
         if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
+        if (checkpointSkills !== undefined) session.messages.push(checkpointSkills);
         if (checkpointImages !== undefined) session.messages.push(checkpointImages);
         await this.rt.core.persistSessionAsync(session, host);
         if (checkpointImages !== undefined) session.messages.pop();
+        if (checkpointSkills !== undefined) session.messages.pop();
         if (checkpointInstructions !== undefined) session.messages.pop();
       }
     }
     const finalInstructions = instructionMessage(returnedInstructions);
     if (finalInstructions !== undefined) {
       session.messages.push(finalInstructions);
+    }
+    const finalSkills = skillDiscoveryMessage(returnedSkills);
+    if (finalSkills !== undefined) {
+      session.messages.push(finalSkills);
     }
     if (returnedInstructions.length > 0 || directlyReadInstructions.length > 0) {
       const tracked = session.loadedNestedInstructions ?? (session.loadedNestedInstructions = new Map());

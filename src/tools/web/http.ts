@@ -158,7 +158,9 @@ async function lookupWithSignal(
   timeoutMs: number,
 ): Promise<Array<{ address: string; family: number }>> {
   if (userSignal.aborted) throw abortError();
-  if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${timeoutMs} ms.`);
+  if (timeoutSignal.aborted) {
+    throw new WebTransportError(`Web request timed out after ${timeoutMs} ms.`, "timeout");
+  }
   return await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
     let settled = false;
     const cleanup = (): void => {
@@ -175,7 +177,7 @@ async function lookupWithSignal(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`Web request timed out after ${timeoutMs} ms.`));
+      reject(new WebTransportError(`Web request timed out after ${timeoutMs} ms.`, "timeout"));
     };
     userSignal.addEventListener("abort", onUserAbort, { once: true });
     timeoutSignal.addEventListener("abort", onTimeout, { once: true });
@@ -243,11 +245,15 @@ async function resolveSafeWebTarget(
     resolved = await lookupWithSignal(normalizedHost, userSignal, timeoutSignal, timeoutMs);
   } catch (error) {
     if (userSignal.aborted) throw abortError();
-    if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${timeoutMs} ms.`);
-    throw new Error(`Could not resolve host "${host}": ${errorMessage(error)}`);
+    if (timeoutSignal.aborted) {
+      throw new WebTransportError(`Web request timed out after ${timeoutMs} ms.`, "timeout");
+    }
+    throw new WebTransportError(`Could not resolve host "${host}": ${errorMessage(error)}`, "dns", {
+      cause: error,
+    });
   }
   if (resolved.length === 0) {
-    throw new Error(`Could not resolve host "${host}".`);
+    throw new WebTransportError(`Could not resolve host "${host}".`, "dns");
   }
   for (const entry of resolved) {
     if (isRestrictedIpAddress(entry.address)) {
@@ -758,6 +764,50 @@ export class WebHttpError extends Error {
   }
 }
 
+export class WebTransportError extends Error {
+  override readonly name = "WebTransportError";
+  constructor(
+    message: string,
+    readonly kind: "timeout" | "dns" | "network" | "read",
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+  }
+}
+
+const TRANSIENT_SOCKET_ERROR_CODES = new Set([
+  "EAI_AGAIN",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTDOWN",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "ENETRESET",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+export function isTransientWebError(error: unknown): boolean {
+  if (error instanceof WebTransportError) {
+    if (error.kind === "timeout" || error.kind === "dns") return true;
+    const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
+    // Certificate and TLS protocol failures also arrive as request errors.
+    return code !== undefined && TRANSIENT_SOCKET_ERROR_CODES.has(code);
+  }
+  if (error instanceof WebHttpError) {
+    return (
+      error.status === 408 ||
+      error.status === 429 ||
+      (error.status >= 500 && error.status <= 599)
+    );
+  }
+  return false;
+}
+
 function isBotChallengeResponse(status: number, headers: http.IncomingHttpHeaders, bodyPreview: string): boolean {
   if (status === 403) {
     if (headerValue(headers, "cf-mitigated").toLowerCase().includes("challenge")) return true;
@@ -936,7 +986,7 @@ export async function executeWebHttpRequest(options: WebHttpRequestOptions): Pro
     if (signal.aborted) throw abortError();
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
-      throw new Error(`Web request timed out after ${options.timeoutMs} ms.`);
+      throw new WebTransportError(`Web request timed out after ${options.timeoutMs} ms.`, "timeout");
     }
     const timeoutSignal = AbortSignal.timeout(remainingMs);
     const combined = AbortSignal.any([signal, timeoutSignal]);
@@ -973,8 +1023,12 @@ export async function executeWebHttpRequest(options: WebHttpRequestOptions): Pro
         response = await pinnedHttpRequest(target, method, headers, body, combined);
       } catch (error) {
         if (signal.aborted) throw abortError();
-        if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${options.timeoutMs} ms.`);
-        throw new Error(`Web request failed: ${errorMessage(error)}`);
+        if (timeoutSignal.aborted) {
+          throw new WebTransportError(`Web request timed out after ${options.timeoutMs} ms.`, "timeout");
+        }
+        throw new WebTransportError(`Web request failed: ${errorMessage(error)}`, "network", {
+          cause: error,
+        });
       }
       lastResponseTimeMs = Date.now();
       lastResponseDelayMs = Math.max(0, lastResponseTimeMs - requestStartMs);
@@ -1054,8 +1108,12 @@ export async function executeWebHttpRequest(options: WebHttpRequestOptions): Pro
       });
     } catch (error) {
       if (signal.aborted) throw abortError();
-      if (timeoutSignal.aborted) throw new Error(`Web request timed out after ${options.timeoutMs} ms.`);
-      throw new Error(`Could not read web response: ${errorMessage(error)}`);
+      if (timeoutSignal.aborted) {
+        throw new WebTransportError(`Web request timed out after ${options.timeoutMs} ms.`, "timeout");
+      }
+      throw new WebTransportError(`Could not read web response: ${errorMessage(error)}`, "read", {
+        cause: error,
+      });
     }
 
     let text = "";

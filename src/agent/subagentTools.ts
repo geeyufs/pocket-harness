@@ -1,4 +1,6 @@
+import * as path from "node:path";
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
+import { loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillCacheDir, skillPathKey, type SkillInfo } from "../extensibility.js";
 import type { LlmToolCall } from "../llm.js";
 import { truncateMiddle } from "../tools.js";
 import type { AgentHost } from "../types.js";
@@ -53,16 +55,120 @@ export class SubagentToolsManager {
       child.title =
         description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
       if ((session.loadedSkills ?? []).length > 0 && !childDisabledTools.includes("skill")) {
+        const childCfg = this.rt.context.configForSession(child);
+        const childSkillOpts = {
+          metadataOnly: true,
+          ...(childCfg.skills === undefined ? {} : { configuredSkills: childCfg.skills }),
+          dataDir: childCfg.dataDir,
+          ...(child.remoteSkillCatalogs === undefined
+            ? {}
+            : { remoteSkillCatalogs: child.remoteSkillCatalogs }),
+          ...(child.remoteSkillCatalogStatus === undefined
+            ? {}
+            : { remoteSkillCatalogStatus: child.remoteSkillCatalogStatus }),
+        };
+        const parentManualOnlyCacheKeys = new Set<string>();
+        if (childCfg.dataDir !== undefined) {
+          for (const remote of session.remoteSkillCatalogs ?? []) {
+            if (!remote.disableModelInvocation) continue;
+            const expectedCachedPath = path.join(
+              remoteSkillCacheDir(childCfg.dataDir, remote.catalogUrl, remote.skillDirName),
+              "SKILL.md",
+            );
+            parentManualOnlyCacheKeys.add(skillPathKey(expectedCachedPath));
+          }
+        }
+        const applyParentManualOnly = (skill: SkillInfo): SkillInfo =>
+          !skill.disableModelInvocation && parentManualOnlyCacheKeys.has(skillPathKey(skill.path))
+            ? { ...skill, disableModelInvocation: true }
+            : skill;
+        const parentValidSkills =
+          (session.discoveredSkills ?? []).length > 0
+            ? [
+                ...loadSkillsByPaths(
+                  child.workspace.roots,
+                  session.discoveredSkills!.map((skill) => skill.path),
+                  undefined,
+                  undefined,
+                  childSkillOpts,
+                ).values(),
+              ].map(applyParentManualOnly)
+            : [];
+        const loadedValidSkills = [
+          ...loadSkillsByPaths(
+            child.workspace.roots,
+            session.loadedSkills!.map((skill) => skill.path),
+            undefined,
+            undefined,
+            childSkillOpts,
+          ).values(),
+        ].map(applyParentManualOnly);
+        const childSkillIds = new Set((child.discoveredSkills ?? []).map((skill) => skill.id.toLowerCase()));
+        const loadedExtra = loadedValidSkills.filter((skill) => {
+          const alreadyHasRemote =
+            childSkillIds.has(skill.id.toLowerCase()) &&
+            (child.discoveredSkills ?? []).some(
+              (existing) =>
+                existing.id.toLowerCase() === skill.id.toLowerCase() &&
+                /^https?:\/\//iu.test(existing.path),
+            );
+          return !alreadyHasRemote;
+        });
+        if (parentValidSkills.length > 0 || loadedExtra.length > 0) {
+          child.discoveredSkills = mergeDiscoveredSkills(
+            child.discoveredSkills ?? [],
+            [...parentValidSkills, ...loadedExtra],
+          );
+        }
         const availablePaths = new Set((child.discoveredSkills ?? []).map((skill) => skill.path));
-        const skillIds = [
+        const availableRemoteIds = new Set(
+          (child.remoteSkillCatalogs ?? []).map((entry) => entry.id.toLowerCase()),
+        );
+        const cachedRemoteToVirtual = new Map<string, string>();
+        if (childCfg.dataDir !== undefined) {
+          for (const remote of child.remoteSkillCatalogs ?? []) {
+            const expectedCachedPath = path.join(
+              remoteSkillCacheDir(childCfg.dataDir, remote.catalogUrl, remote.skillDirName),
+              "SKILL.md",
+            );
+            cachedRemoteToVirtual.set(skillPathKey(expectedCachedPath), remote.virtualPath);
+          }
+        }
+        const idCounts = new Map<string, number>();
+        for (const skill of child.discoveredSkills ?? []) {
+          const key = skill.id.toLowerCase();
+          idCounts.set(key, (idCounts.get(key) ?? 0) + 1);
+        }
+        const startupKeys = new Set((child.startupSkillPaths ?? []).map(skillPathKey));
+        const discoveredByPathKey = new Map(
+          (child.discoveredSkills ?? []).map((skill) => [skillPathKey(skill.path), skill]),
+        );
+        const skillRefs = [
           ...new Set(
             session.loadedSkills!
-              .filter((skill) => availablePaths.has(skill.path))
-              .map((skill) => skill.id),
+              .filter(
+                (skill) =>
+                  availablePaths.has(skill.path) || availableRemoteIds.has(skill.id.toLowerCase()),
+              )
+              .map((skill) => {
+                const refPath = cachedRemoteToVirtual.get(skillPathKey(skill.path)) ?? skill.path;
+                const discoveredEntry =
+                  discoveredByPathKey.get(skillPathKey(refPath)) ??
+                  discoveredByPathKey.get(skillPathKey(skill.path));
+                const manualNotInStartup =
+                  discoveredEntry?.disableModelInvocation === true &&
+                  !startupKeys.has(skillPathKey(refPath)) &&
+                  !startupKeys.has(skillPathKey(skill.path));
+                const baseRef =
+                  (idCounts.get(skill.id.toLowerCase()) ?? 0) > 1
+                    ? `${skill.id} (path: ${refPath})`
+                    : skill.id;
+                return manualNotInStartup ? `${baseRef} [manual-only]` : baseRef;
+              }),
           ),
         ];
-        if (skillIds.length > 0) {
-          child.systemPrompt = `${child.systemPrompt}\n\nSkills enabled for this session (not yet loaded — load with the skill tool when needed for your task): ${skillIds.join(", ")}`;
+        if (skillRefs.length > 0) {
+          child.systemPrompt = `${child.systemPrompt}\n\nSkills enabled for this session (not yet loaded — load with the skill tool when needed for your task): ${skillRefs.join(", ")}`;
         }
       }
       const entry: ManagedSubagent = {

@@ -89,11 +89,12 @@ export class Workspace {
   readonly cwd: string;
   readonly roots: readonly string[];
   allowOutsideRoots: boolean;
+  private readonly canReadSkillCompanions?: (dir: string) => boolean;
 
   constructor(
     cwd: string,
     additionalDirectories: readonly string[] = [],
-    options?: { allowOutsideRoots?: boolean },
+    options?: { allowOutsideRoots?: boolean; canReadSkillCompanions?: (dir: string) => boolean },
   ) {
     if (!path.isAbsolute(cwd)) {
       throw new WorkspaceError(`Working directory must be absolute: ${cwd}`);
@@ -130,9 +131,40 @@ export class Workspace {
     this.cwd = resolvedCwd;
     this.roots = roots;
     this.allowOutsideRoots = options?.allowOutsideRoots === true;
+    if (options?.canReadSkillCompanions !== undefined) {
+      this.canReadSkillCompanions = options.canReadSkillCompanions;
+    }
   }
 
   t3AttachmentsDir?: string;
+  private readonly readableSkillDirs = new Set<string>();
+
+  allowReadableSkillDir(dir: string): void {
+    try {
+      const canonical = canonicalizeForContainment(dir);
+      if (!this.contains(canonical) && fs.statSync(canonical).isDirectory()) {
+        this.readableSkillDirs.add(canonical);
+      }
+    } catch {
+      // Ignore missing or inaccessible skill directories.
+    }
+  }
+
+  setReadableSkillDirs(dirs: Iterable<string>): void {
+    this.readableSkillDirs.clear();
+    for (const dir of dirs) {
+      this.allowReadableSkillDir(dir);
+    }
+  }
+
+  private isReadableSkillPath(canonical: string): boolean {
+    for (const dir of this.readableSkillDirs) {
+      if (pathIsWithinRoot(canonical, dir) && this.canReadSkillCompanions?.(dir) !== false) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   isT3Attachment(canonical: string): boolean {
     return this.t3AttachmentsDir !== undefined && pathIsWithinRoot(canonical, this.t3AttachmentsDir) &&
@@ -146,6 +178,25 @@ export class Workspace {
         pathIsWithinRoot(path.resolve(inputPath), root)) {
       const canonical = canonicalizeForContainment(inputPath);
       if (this.isT3Attachment(canonical)) return canonical;
+    }
+    if (
+      this.readableSkillDirs.size > 0 &&
+      typeof inputPath === "string" &&
+      inputPath.trim().length > 0 &&
+      !inputPath.includes("\0")
+    ) {
+      const candidate = path.isAbsolute(inputPath)
+        ? inputPath
+        : path.resolve(this.cwd, inputPath);
+      if (!this.isForeignNetworkPath(candidate)) {
+        let canonical: string;
+        try {
+          canonical = canonicalizeForContainment(candidate);
+        } catch (error) {
+          throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
+        }
+        if (this.isReadableSkillPath(canonical)) return canonical;
+      }
     }
     return this.resolve(inputPath, "read");
   }

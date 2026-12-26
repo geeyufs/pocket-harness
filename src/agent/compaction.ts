@@ -57,7 +57,8 @@ export class CompactionManager {
       (message.role === "user" &&
         message.origin === "tool" &&
         (Array.isArray(message.loadedInstructionPaths) ||
-          Array.isArray(message.removedInstructionPaths)));
+          Array.isArray(message.removedInstructionPaths) ||
+          Array.isArray(message.discoveredSkillPaths)));
     const filteredToCompact = messagesToCompact
       .filter((message) => !isSyntheticInstructionMessage(message))
       .map((message) => {
@@ -531,7 +532,7 @@ export class CompactionManager {
       const saving = tokens - Math.ceil(estimateTokens(placeholder) * tokenScale);
       if (saving < minSavings) continue;
       this.rt.context.appendArchivedMessages(session, [message]);
-      const { loadedInstructionPaths: _loadedInstructionPaths, skillOutputLength: _skillOutputLength, ...prunedMessage } = message;
+      const { loadedInstructionPaths: _loadedInstructionPaths, discoveredSkillPaths: _discoveredSkillPaths, skillOutputLength: _skillOutputLength, ...prunedMessage } = message;
       session.messages[candidate.index] = { ...prunedMessage, content: placeholder };
       this.rt.context.clearProviderMeasurement(session);
       localEstimate = Math.max(0, localEstimate - saving);

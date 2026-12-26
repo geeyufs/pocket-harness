@@ -11,6 +11,7 @@ import { HarnessCore } from "../dist/agent.js";
 import { formatPostCompactionLiveState } from "../dist/context.js";
 import {
   discoverCommands,
+  discoverNestedSkills,
   discoverSkills,
   expandCustomCommand,
   loadSkill,
@@ -2512,6 +2513,2605 @@ test("edits to separate files run in parallel while same-file, AGENTS.md, and ho
   } finally {
     await model.close();
     removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skills surface names and descriptions on file/search access without auto-loading bodies, and load on demand", async () => {
+  const workspace = tempDir("sub-skills-basic");
+  const dataDir = tempDir("sub-skills-basic-data");
+  writeFile(workspace, ".git/config", "");
+  writeFile(workspace, "packages/web/index.ts", "export const web = 1;\n");
+  writeFile(
+    workspace,
+    "packages/web/.agents/skills/web-deploy/SKILL.md",
+    "---\nname: web-deploy\ndescription: Deploy the web package safely.\n---\nSECRET-WEB-DEPLOY-BODY\n",
+  );
+  writeFile(
+    workspace,
+    "packages/web/.pocket-harness/skills/web-manual/SKILL.md",
+    "---\nname: web-manual\ndescription: Should not show description.\ndisable-model-invocation: true\n---\nSECRET-MANUAL-BODY\n",
+  );
+  writeFile(workspace, "packages/api/server.ts", "export const api = 2;\n");
+  writeFile(
+    workspace,
+    "packages/api/.claude/skills/api-migrate/SKILL.md",
+    "---\nname: api-migrate\ndescription: Run API database migrations.\n---\nSECRET-API-MIGRATE-BODY\n",
+  );
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  let step = 0;
+  const model = await startScriptedModel((body) => {
+    step += 1;
+    const user = lastRealUserText(body);
+    if (user === "inspect web") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r1")) {
+        return { toolCalls: [{ id: "r1", name: "read_file", arguments: JSON.stringify({ path: "packages/web/index.ts" }) }] };
+      }
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s1")) {
+        return { toolCalls: [{ id: "s1", name: "skill", arguments: JSON.stringify({ id: "web-deploy" }) }] };
+      }
+      return { content: "loaded web-deploy" };
+    }
+    if (user === "search api") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "g1")) {
+        return { toolCalls: [{ id: "g1", name: "search_files", arguments: JSON.stringify({ pattern: "api", path: "packages/api" }) }] };
+      }
+      return { content: "found api" };
+    }
+    return { content: "done" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(workspace);
+    const openingPrompt = session.systemPrompt;
+
+    // Subfolder skills must NOT be scanned into the startup prompt.
+    assert.doesNotMatch(openingPrompt, /web-deploy/u);
+    assert.doesNotMatch(openingPrompt, /api-migrate/u);
+
+    await core.prompt(session, { text: "inspect web" }, makeHost([]), new AbortController().signal);
+    assert.equal(session.systemPrompt, openingPrompt, "systemPrompt must remain cache-stable");
+
+    // Step 2 (after read_file, before skill tool): names & descriptions surfaced in a separate note, NOT full bodies!
+    const afterReadReq = model.calls[1];
+    const readToolMsg = afterReadReq.messages.find((m) => m.role === "tool");
+    assert.doesNotMatch(readToolMsg.content, /web-deploy/u, "tool result must not be modified");
+    const discoveryMsg = afterReadReq.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+    );
+    assert.ok(discoveryMsg, "expected separate subfolder skill discovery message");
+    assert.match(discoveryMsg.content, /- web-deploy: Deploy the web package safely\. \(in packages\/web\)/u);
+    assert.match(discoveryMsg.content, /- web-manual \[manual-only\] \(in packages\/web\)/u);
+    assert.doesNotMatch(discoveryMsg.content, /Should not show description/u);
+    assert.doesNotMatch(discoveryMsg.content, /SECRET-WEB-DEPLOY-BODY/u);
+    assert.doesNotMatch(discoveryMsg.content, /SECRET-MANUAL-BODY/u);
+
+    // Step 3 (after skill tool): full body IS loaded on demand!
+    const afterSkillReq = model.calls[2];
+    const skillToolMsg = afterSkillReq.messages.filter((m) => m.role === "tool").at(-1);
+    assert.match(skillToolMsg.content, /SECRET-WEB-DEPLOY-BODY/u);
+
+    // Live edit to skill file is picked up on reload.
+    writeFile(
+      workspace,
+      "packages/web/.agents/skills/web-deploy/SKILL.md",
+      "---\nname: web-deploy\ndescription: Deploy the web package safely.\n---\nUPDATED-WEB-DEPLOY-BODY\n",
+    );
+
+    // Search in packages/api surfaces api-migrate too.
+    await core.prompt(session, { text: "search api" }, makeHost([]), new AbortController().signal);
+    const afterSearchReq = model.calls.at(-1);
+    assert.ok(
+      afterSearchReq.messages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("api-migrate: Run API database migrations."),
+      ),
+    );
+
+    // Resume session and verify previously discovered subfolder skills can be invoked immediately (with live edit).
+    const resumed = await core.loadSessionAsync(session.id);
+    assert.ok(resumed);
+    const loadedFromResume = await executeTool(
+      "skill",
+      { id: "web-deploy" },
+      {
+        workspace: resumed.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: resumed.loadedSkills,
+        discoveredSkills: resumed.discoveredSkills,
+      },
+    );
+    assert.equal(loadedFromResume.isError, false);
+    assert.match(loadedFromResume.output, /UPDATED-WEB-DEPLOY-BODY/u);
+  } finally {
+    await model.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill collisions require path disambiguation, and ignored/outside/forbidden paths are blocked", async (t) => {
+  const workspace = tempDir("sub-skills-security");
+  const outside = tempDir("sub-skills-outside");
+  const fakeHome = tempDir("sub-skills-home");
+  writeFile(workspace, ".git/config", "");
+  writeFile(workspace, ".gitignore", "ignored-pkg/\n");
+  writeFile(workspace, "packages/web/a.ts", "export const a = 1;\n");
+  writeFile(workspace, "packages/api/b.ts", "export const b = 2;\n");
+  writeFile(workspace, "ignored-pkg/c.ts", "export const c = 3;\n");
+  writeFile(workspace, "node_modules/dep/d.ts", "export const d = 4;\n");
+  writeFile(
+    workspace,
+    "packages/web/.agents/skills/deploy/SKILL.md",
+    "---\nname: deploy\ndescription: Web deploy.\n---\nWEB-DEPLOY-CONTENT\n",
+  );
+  writeFile(
+    workspace,
+    "packages/api/.agents/skills/deploy/SKILL.md",
+    "---\nname: deploy\ndescription: API deploy.\n---\nAPI-DEPLOY-CONTENT\n",
+  );
+  writeFile(
+    workspace,
+    "ignored-pkg/.agents/skills/ignored-skill/SKILL.md",
+    "---\nname: ignored-skill\ndescription: Should be ignored.\n---\nIGNORED-BODY\n",
+  );
+  writeFile(
+    workspace,
+    "node_modules/dep/.agents/skills/dep-skill/SKILL.md",
+    "---\nname: dep-skill\ndescription: Should be skipped.\n---\nDEP-BODY\n",
+  );
+  writeFile(outside, "escape-skill/SKILL.md", "---\nname: escape\n---\nOUTSIDE-SECRET\n");
+  writeFile(fakeHome, ".claude/skills/personal-claude/SKILL.md", "---\nname: personal-claude\n---\nCLAUDE-HOME-SECRET\n");
+
+  const symlinkSkillDir = path.join(workspace, "packages/web/.agents/skills/escaped");
+  let hasSymlink = true;
+  try {
+    fs.symlinkSync(path.join(outside, "escape-skill"), symlinkSkillDir, "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasSymlink = false;
+      t.diagnostic("Symlink creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  try {
+    const ws = new Workspace(workspace);
+    const webSkills = discoverNestedSkills(ws, "packages/web/a.ts", undefined, fakeHome);
+    const apiSkills = discoverNestedSkills(ws, "packages/api/b.ts", undefined, fakeHome);
+    assert.deepEqual(webSkills.map((s) => s.id), ["deploy"]);
+    assert.deepEqual(apiSkills.map((s) => s.id), ["deploy"]);
+    if (hasSymlink) {
+      assert.equal(webSkills.some((s) => s.id === "escape"), false);
+    }
+
+    // Ignored directory and node_modules must never be discovered.
+    assert.deepEqual(discoverNestedSkills(ws, "ignored-pkg/c.ts", undefined, fakeHome), []);
+    assert.deepEqual(discoverNestedSkills(ws, "node_modules/dep/d.ts", undefined, fakeHome), []);
+
+    // Personal ~/.claude/skills must never load via loadSkillsByPaths even if workspace is homeDir.
+    const homeWs = new Workspace(fakeHome);
+    const claudeSkillPath = path.join(fakeHome, ".claude/skills/personal-claude/SKILL.md");
+    assert.equal(loadSkillsByPaths(homeWs.roots, [claudeSkillPath], undefined, fakeHome).size, 0);
+
+    // Ambiguous skill id across two packages reports disambiguation error, and explicit path loads exact skill.
+    const both = [...webSkills, ...apiSkills];
+    const ctx = {
+      workspace: ws,
+      config: makeConfig("http://127.0.0.1:1", outside),
+      signal: new AbortController().signal,
+      discoveredSkills: both,
+      loadedSkills: [],
+    };
+    const ambiguous = await executeTool("skill", { id: "deploy" }, ctx);
+    assert.equal(ambiguous.isError, true);
+    assert.match(ambiguous.output, /Multiple discovered skills match "deploy"/u);
+
+    const pickedApi = await executeTool("skill", { id: "deploy", path: apiSkills[0].path }, ctx);
+    assert.equal(pickedApi.isError, false);
+    assert.match(pickedApi.output, /API-DEPLOY-CONTENT/u);
+
+    // Arbitrary undiscovered / outside path is rejected.
+    const forged = await executeTool(
+      "skill",
+      { id: "escape", path: path.join(outside, "escape-skill/SKILL.md") },
+      ctx,
+    );
+    assert.equal(forged.isError, true);
+    assert.match(forged.output, /Skill path was not loaded in this session/u);
+  } finally {
+    removeDir(workspace);
+    removeDir(outside);
+    removeDir(fakeHome);
+  }
+});
+
+test("subfolder skills survive compaction and subagent handoff, and forks isolate across workspaces", async () => {
+  const wsA = tempDir("sub-skills-life-a");
+  const wsB = tempDir("sub-skills-life-b");
+  const dataDir = tempDir("sub-skills-life-data");
+  writeFile(wsA, ".git/config", "");
+  writeFile(wsB, ".git/config", "");
+  writeFile(wsA, "pkg/code.ts", "export const x = 1;\n");
+  writeFile(
+    wsA,
+    "pkg/.agents/skills/pkg-loaded/SKILL.md",
+    "---\nname: pkg-loaded\ndescription: Loaded package skill.\n---\nLOADED-PKG-SKILL-BODY\n",
+  );
+  writeFile(
+    wsA,
+    "pkg/.agents/skills/pkg-unloaded/SKILL.md",
+    "---\nname: pkg-unloaded\ndescription: Unloaded package skill.\n---\nUNLOADED-PKG-SKILL-BODY\n",
+  );
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  let capturedSummaryInput = "";
+  const model = await startScriptedModel((body) => {
+    const sys = typeof body.messages[0]?.content === "string" ? body.messages[0].content : "";
+    if (sys.includes("Summarize")) {
+      capturedSummaryInput = JSON.stringify(body.messages);
+      return { content: "Compacted summary." };
+    }
+    const user = lastRealUserText(body);
+    if (user === "read and load") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r1")) {
+        return { toolCalls: [{ id: "r1", name: "read_file", arguments: JSON.stringify({ path: "pkg/code.ts" }) }] };
+      }
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s1")) {
+        return { toolCalls: [{ id: "s1", name: "skill", arguments: JSON.stringify({ id: "pkg-loaded" }) }] };
+      }
+      return { content: "loaded" };
+    }
+    if (user === "after compact read") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r2")) {
+        return { toolCalls: [{ id: "r2", name: "read_file", arguments: JSON.stringify({ path: "pkg/code.ts" }) }] };
+      }
+      return { content: "reread" };
+    }
+    if (user === "delegate child") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "sub1")) {
+        return {
+          toolCalls: [
+            {
+              id: "sub1",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "Sub", prompt: "child load pkg-loaded", agent: "explore" }),
+            },
+          ],
+        };
+      }
+      return { content: "parent done" };
+    }
+    if (user === "child load pkg-loaded") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "cs1")) {
+        return { toolCalls: [{ id: "cs1", name: "skill", arguments: JSON.stringify({ id: "pkg-loaded" }) }] };
+      }
+      return { content: "child loaded" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { autoCompact: false, keepRecentTokens: 0 }),
+      store,
+    );
+    const session = await core.newSession(wsA);
+    await core.prompt(session, { text: "read and load" }, makeHost([]), new AbortController().signal);
+
+    // Compact: synthetic discovery note is omitted from summarizer, while loaded subfolder skill IS re-injected post-compaction!
+    await core.prompt(session, { text: "/compact" }, makeHost([]), new AbortController().signal);
+    assert.doesNotMatch(capturedSummaryInput, /Additional skills discovered/u);
+
+    const beforeAfterCompact = model.calls.length;
+    await core.prompt(session, { text: "after compact read" }, makeHost([]), new AbortController().signal);
+    const postCompactFirstReq = model.calls[beforeAfterCompact];
+    assert.match(JSON.stringify(postCompactFirstReq.messages), /LOADED-PKG-SKILL-BODY/u);
+    // Re-reading pkg/code.ts after compaction re-surfaces subfolder skills because the earlier discovery note was compacted away.
+    const postCompactSecondReq = model.calls[beforeAfterCompact + 1];
+    assert.ok(
+      postCompactSecondReq.messages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("pkg-unloaded: Unloaded package skill."),
+      ),
+    );
+
+    // Subagent carries over the parent's loaded subfolder skill and can invoke it directly.
+    await core.prompt(session, { text: "delegate child" }, makeHost([]), new AbortController().signal);
+    const childReq = model.calls.find((body) => lastUserText(body) === "child load pkg-loaded");
+    assert.ok(childReq);
+    assert.match(childReq.messages[0].content, /Skills enabled for this session.*pkg-loaded/u);
+    const childAfterSkill = model.calls.find(
+      (body) => body.messages.some((m) => m.role === "tool" && m.tool_call_id === "cs1"),
+    );
+    assert.ok(childAfterSkill);
+    assert.match(
+      childAfterSkill.messages.find((m) => m.role === "tool" && m.tool_call_id === "cs1").content,
+      /LOADED-PKG-SKILL-BODY/u,
+    );
+
+    // Forking to a different workspace does NOT carry over wsA's subfolder skills or discovery notes.
+    const forked = await core.forkSession(session, wsB);
+    assert.equal(forked.discoveredSkills.some((s) => s.id === "pkg-loaded"), false);
+    assert.equal(
+      forked.messages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+      ),
+      false,
+    );
+  } finally {
+    await model.close();
+    removeDir(wsA);
+    removeDir(wsB);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill review regressions: no body leak, no checkpoint bodies, fast batch scan, compaction/resume parity, root collision, rename, ignore, and pre-upgrade cursor", async () => {
+  const ws = tempDir("sub-skills-reg");
+  const wsOther = tempDir("sub-skills-reg-other");
+  const dataDir = tempDir("sub-skills-reg-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(wsOther, ".git/config", "");
+
+  // 1. One-line skill with no description frontmatter must NOT expose its body line in discovery.
+  writeFile(ws, "pkg-nondesc/file.ts", "export const a = 1;\n");
+  writeFile(
+    ws,
+    "pkg-nondesc/.agents/skills/one-liner/SKILL.md",
+    "---\nname: one-liner\n---\nTOP-SECRET-ONE-LINE-BODY\n",
+  );
+
+  // 2. Root skill + subfolder skill with same id must require explicit path disambiguation.
+  writeFile(ws, ".agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: Root shared.\n---\nROOT-SHARED-BODY\n");
+  writeFile(ws, "pkg-shared/file.ts", "export const b = 2;\n");
+  const subSharedPath = path.join(ws, "pkg-shared/.agents/skills/shared/SKILL.md");
+  writeFile(ws, "pkg-shared/.agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: Sub shared.\n---\nSUB-SHARED-BODY\n");
+
+  // 3. Skill that will be renamed and another whose directory will later be git-ignored.
+  writeFile(ws, "pkg-rename/file.ts", "export const c = 3;\n");
+  writeFile(ws, "pkg-rename/.agents/skills/old-name/SKILL.md", "---\nname: old-name\ndescription: Rename test.\n---\nRENAME-BODY\n");
+  writeFile(ws, "pkg-ign/file.ts", "export const d = 4;\n");
+  const ignSkillPath = path.join(ws, "pkg-ign/.agents/skills/ign-skill/SKILL.md");
+  writeFile(ws, "pkg-ign/.agents/skills/ign-skill/SKILL.md", "---\nname: ign-skill\ndescription: Ignore test.\n---\nIGN-BODY\n");
+
+  // 4. 100 files in one skill-less directory to verify batch scanning doesn't repeat directory walks.
+  for (let i = 0; i < 100; i++) {
+    writeFile(ws, `many-files/f${String(i).padStart(3, "0")}.ts`, `export const v${i} = ${i};\n`);
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const sys = typeof body.messages[0]?.content === "string" ? body.messages[0].content : "";
+    if (sys.includes("Summarize")) {
+      return { content: "Summary." };
+    }
+    const user = lastRealUserText(body);
+    if (user === "discover all") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r1")) {
+        return {
+          toolCalls: [
+            { id: "r1", name: "read_file", arguments: JSON.stringify({ path: "pkg-nondesc/file.ts" }) },
+            { id: "r2", name: "read_file", arguments: JSON.stringify({ path: "pkg-shared/file.ts" }) },
+            { id: "r3", name: "read_file", arguments: JSON.stringify({ path: "pkg-rename/file.ts" }) },
+            { id: "r4", name: "read_file", arguments: JSON.stringify({ path: "pkg-ign/file.ts" }) },
+          ],
+        };
+      }
+      return { content: "discovered" };
+    }
+    if (user === "search many") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s100")) {
+        return {
+          toolCalls: [{ id: "s100", name: "glob", arguments: JSON.stringify({ pattern: "*.ts", path: "many-files" }) }],
+        };
+      }
+      return { content: "searched" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { autoCompact: false, keepRecentTokens: 0 }),
+      store,
+    );
+    const session = await core.newSession(ws);
+
+    // Save a pre-upgrade style checkpoint (no discoveredSkillPaths / discoveredSkills fields) before discovery.
+    const preUpgradeCheckpoint = {
+      messages: [...session.messages],
+      archivedMessages: [],
+      transcript: [...session.transcript],
+      todos: [],
+      loadedSkills: [],
+    };
+
+    await core.prompt(session, { text: "discover all" }, makeHost([]), new AbortController().signal);
+
+    // Finding 1: One-line skill body must NOT appear in discovery note.
+    const discoveryNote = session.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+    );
+    assert.ok(discoveryNote);
+    assert.match(discoveryNote.content, /- one-liner: Skill one-liner \(in pkg-nondesc\)/u);
+    assert.doesNotMatch(discoveryNote.content, /TOP-SECRET-ONE-LINE-BODY/u);
+
+    // Finding 2: Saved cursor checkpoint must NOT store un-invoked skill bodies.
+    let savedCursorId;
+    await core.publishEndCursor(session, {
+      ...makeHost([]),
+      cursorCreated: async (cursor) => {
+        savedCursorId = cursor.id;
+      },
+    });
+    assert.ok(savedCursorId);
+    const checkpoint = await store.loadCursorAsync(session.id, savedCursorId);
+    assert.equal("discoveredSkills" in checkpoint, false);
+    assert.ok(Array.isArray(checkpoint.discoveredSkillPaths));
+    assert.doesNotMatch(JSON.stringify(checkpoint), /TOP-SECRET-ONE-LINE-BODY|SUB-SHARED-BODY|RENAME-BODY/u);
+
+    // Finding 6: Root + subfolder collision on "shared" must require explicit path disambiguation.
+    const toolCtx = () => ({
+      workspace: session.workspace,
+      config: makeConfig(model.baseUrl, dataDir),
+      signal: new AbortController().signal,
+      loadedSkills: session.loadedSkills,
+      discoveredSkills: session.discoveredSkills,
+    });
+    const ambiguousShared = await executeTool("skill", { id: "shared" }, toolCtx());
+    assert.equal(ambiguousShared.isError, true);
+    assert.match(ambiguousShared.output, /Multiple discovered skills match "shared"/u);
+    const explicitSub = await executeTool("skill", { id: "shared", path: subSharedPath }, toolCtx());
+    assert.equal(explicitSub.isError, false);
+    assert.match(explicitSub.output, /SUB-SHARED-BODY/u);
+
+    // Finding 7: Renaming a discovered skill on disk must prevent loading it under its old ID.
+    writeFile(ws, "pkg-rename/.agents/skills/old-name/SKILL.md", "---\nname: new-name\ndescription: Renamed.\n---\nRENAME-BODY\n");
+    const staleOldId = await executeTool("skill", { id: "old-name" }, toolCtx());
+    assert.equal(staleOldId.isError, true);
+    assert.match(staleOldId.output, /Unknown skill "old-name"/u);
+
+    // Finding 8: Adding pkg-ign/ to .gitignore must immediately block loading its previously discovered path.
+    writeFile(ws, ".gitignore", "pkg-ign/\n");
+    const ignoredByPath = await executeTool("skill", { id: "ign-skill", path: ignSkillPath }, toolCtx());
+    assert.equal(ignoredByPath.isError, true);
+    assert.match(ignoredByPath.output, /Unknown skill "ign-skill"/u);
+
+    // Finding 3: Scanning 100 files in one skill-less directory must not repeat directory walks.
+    const started = performance.now();
+    await core.prompt(session, { text: "search many" }, makeHost([]), new AbortController().signal);
+    const elapsedMs = performance.now() - started;
+    assert.ok(elapsedMs < 2000, `100-file glob took too long (${Math.round(elapsedMs)}ms)`);
+
+    // Finding 4: After compaction, live session matches resumed session (unloaded discovery is dropped from catalog).
+    await core.prompt(session, { text: "/compact" }, makeHost([]), new AbortController().signal);
+    const afterCompactLive = await executeTool("skill", { id: "one-liner" }, toolCtx());
+    assert.equal(afterCompactLive.isError, true);
+    const resumed = await core.loadSessionAsync(session.id);
+    const afterCompactResumed = await executeTool(
+      "skill",
+      { id: "one-liner" },
+      {
+        workspace: resumed.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: resumed.loadedSkills,
+        discoveredSkills: resumed.discoveredSkills,
+      },
+    );
+    assert.equal(afterCompactResumed.isError, true);
+
+    // Finding 9: Rewinding to a pre-upgrade cursor without discoveredSkillPaths drops post-cursor discoveries.
+    await core.prompt(session, { text: "discover all" }, makeHost([]), new AbortController().signal);
+    assert.equal(session.discoveredSkills.some((s) => s.id === "one-liner"), true);
+    core.applyCursorCheckpoint(session, preUpgradeCheckpoint);
+    assert.equal(session.discoveredSkills.some((s) => s.id === "one-liner"), false);
+  } finally {
+    await model.close();
+    removeDir(ws);
+    removeDir(wsOther);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-two regressions: failed compaction rollback, mixed-root fork, relocated resume, nested root precedence, rename rediscovery, post-startup root collision, and linked ignored package", async (t) => {
+  const wsMain = tempDir("sub-skills-r2-main");
+  const wsExtra = tempDir("sub-skills-r2-extra");
+  const wsRelocated = tempDir("sub-skills-r2-reloc");
+  const dataDir = tempDir("sub-skills-r2-data");
+  writeFile(wsMain, ".git/config", "");
+  writeFile(wsExtra, ".git/config", "");
+  writeFile(wsRelocated, ".git/config", "");
+
+  // Mixed-root discovery fixtures
+  writeFile(wsMain, "pkg-main/a.ts", "export const mainA = 1;\n");
+  writeFile(wsMain, "pkg-main/.agents/skills/main-skill/SKILL.md", "---\nname: main-skill\ndescription: Main package skill.\n---\nMAIN-SKILL-BODY\n");
+  writeFile(wsExtra, "pkg-extra/b.ts", "export const extraB = 2;\n");
+  writeFile(wsExtra, "pkg-extra/.agents/skills/extra-skill/SKILL.md", "---\nname: extra-skill\ndescription: Extra root skill.\n---\nEXTRA-SKILL-BODY\n");
+
+  // Nested Git checkout inside wsMain ignored by wsMain/.gitignore, explicitly added as an additional root
+  writeFile(wsMain, ".gitignore", "nested-repo/\n");
+  const nestedRepo = path.join(wsMain, "nested-repo");
+  writeFile(nestedRepo, ".git/config", "");
+  writeFile(nestedRepo, "sub/code.ts", "export const nested = 3;\n");
+  writeFile(nestedRepo, "sub/.agents/skills/nested-skill/SKILL.md", "---\nname: nested-skill\ndescription: Nested repo skill.\n---\nNESTED-SKILL-BODY\n");
+
+  // Linked skills directory inside an eventually-ignored package
+  writeFile(wsMain, "shared-skills/linked-skill/SKILL.md", "---\nname: linked-skill\ndescription: Linked skill.\n---\nLINKED-SKILL-BODY\n");
+  writeFile(wsMain, "pkg-linked/c.ts", "export const linked = 4;\n");
+  fs.mkdirSync(path.join(wsMain, "pkg-linked/.agents"), { recursive: true });
+  let hasSymlink = true;
+  try {
+    fs.symlinkSync(
+      path.join(wsMain, "shared-skills"),
+      path.join(wsMain, "pkg-linked/.agents/skills"),
+      "junction",
+    );
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasSymlink = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const sys = typeof body.messages[0]?.content === "string" ? body.messages[0].content : "";
+    if (sys.includes("Summarize")) {
+      return { content: "Summary." };
+    }
+    const user = lastRealUserText(body);
+    if (user === "discover both roots") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "rb1")) {
+        return {
+          toolCalls: [
+            { id: "rb1", name: "read_file", arguments: JSON.stringify({ path: "pkg-main/a.ts" }) },
+            { id: "rb2", name: "read_file", arguments: JSON.stringify({ path: path.join(wsExtra, "pkg-extra/b.ts") }) },
+          ],
+        };
+      }
+      return { content: "done both" };
+    }
+    if (user === "reread main") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "rr1")) {
+        return {
+          toolCalls: [{ id: "rr1", name: "read_file", arguments: JSON.stringify({ path: "pkg-main/a.ts" }) }],
+        };
+      }
+      return { content: "done reread" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { autoCompact: false, keepRecentTokens: 0 }),
+      store,
+    );
+    const session = await core.newSession(wsMain, [wsExtra]);
+    await core.prompt(session, { text: "discover both roots" }, makeHost([]), new AbortController().signal);
+
+    // 1. Failed compaction rollback must restore discoveredSkills alongside the discovery note.
+    const origSave = store.saveAsync.bind(store);
+    store.saveAsync = async () => {
+      throw new Error("simulated disk failure");
+    };
+    await assert.rejects(
+      core.prompt(session, { text: "/compact" }, makeHost([]), new AbortController().signal),
+      /simulated disk failure/u,
+    );
+    store.saveAsync = origSave;
+    const afterRollback = await executeTool(
+      "skill",
+      { id: "main-skill" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(afterRollback.isError, false);
+    assert.match(afterRollback.output, /MAIN-SKILL-BODY/u);
+
+    // 2. Forking without wsExtra preserves main-skill in both note and reloaded fork, while stripping extra-skill.
+    const forkedMainOnly = await core.forkSession(session, wsMain, []);
+    const forkNote = forkedMainOnly.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+    );
+    assert.ok(forkNote, "expected surviving discovery note for main-skill");
+    assert.match(forkNote.content, /main-skill/u);
+    assert.doesNotMatch(forkNote.content, /extra-skill/u);
+    const reloadedFork = await core.loadSessionAsync(forkedMainOnly.id);
+    assert.equal(reloadedFork.discoveredSkills.some((s) => s.id === "main-skill"), true);
+    assert.equal(reloadedFork.discoveredSkills.some((s) => s.id === "extra-skill"), false);
+
+    // 3. Resuming in a completely different workspace strips source-only discovery notes.
+    const relocated = await core.loadSessionAsync(session.id, wsRelocated, []);
+    assert.equal(
+      relocated.messages.some(
+        (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+      ),
+      false,
+    );
+    assert.equal(relocated.discoveredSkills.some((s) => s.id === "main-skill"), false);
+
+    // 4. Nested Git checkout explicitly added as an additional workspace root uses the deepest root for discovery & loading.
+    const nestedWs = new Workspace(wsMain, [nestedRepo]);
+    const nestedDiscovered = discoverNestedSkills(nestedWs, path.join(nestedRepo, "sub/code.ts"));
+    assert.deepEqual(nestedDiscovered.map((s) => s.id), ["nested-skill"]);
+    const nestedLoaded = loadSkillsByPaths(nestedWs.roots, [nestedDiscovered[0].path]);
+    assert.equal(nestedLoaded.size, 1);
+
+    // 5. Post-startup root skill colliding with a discovered subfolder skill is selectable by explicit path.
+    const postStartupRootPath = path.join(wsMain, ".agents/skills/main-skill/SKILL.md");
+    writeFile(wsMain, ".agents/skills/main-skill/SKILL.md", "---\nname: main-skill\ndescription: Post-startup root.\n---\nPOST-STARTUP-ROOT-BODY\n");
+    const collisionRes = await executeTool(
+      "skill",
+      { id: "main-skill" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(collisionRes.isError, true);
+    assert.match(collisionRes.output, /Multiple discovered skills match "main-skill"/u);
+    const selectRoot = await executeTool(
+      "skill",
+      { id: "main-skill", path: postStartupRootPath },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(selectRoot.isError, false);
+    assert.match(selectRoot.output, /POST-STARTUP-ROOT-BODY/u);
+    fs.unlinkSync(postStartupRootPath);
+
+    // 6. Renaming a previously discovered skill re-surfaces its new name on reread and makes it callable.
+    writeFile(wsMain, "pkg-main/.agents/skills/main-skill/SKILL.md", "---\nname: renamed-main\ndescription: Renamed skill.\n---\nRENAMED-MAIN-BODY\n");
+    await core.prompt(session, { text: "reread main" }, makeHost([]), new AbortController().signal);
+    const rereadNote = session.messages
+      .filter((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("renamed-main"))
+      .at(-1);
+    assert.ok(rereadNote, "expected renamed skill to be announced on reread");
+    const loadRenamed = await executeTool(
+      "skill",
+      { id: "renamed-main" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(loadRenamed.isError, false);
+    assert.match(loadRenamed.output, /RENAMED-MAIN-BODY/u);
+
+    // 7. Ignoring a package that owns a linked skills dir blocks loading via its previously discovered path.
+    if (hasSymlink) {
+      const linkedWs = new Workspace(wsMain);
+      const linkedDiscovered = discoverNestedSkills(linkedWs, "pkg-linked/c.ts");
+      assert.deepEqual(linkedDiscovered.map((s) => s.id), ["linked-skill"]);
+      writeFile(wsMain, ".gitignore", "nested-repo/\npkg-linked/\n");
+      assert.equal(loadSkillsByPaths(linkedWs.roots, [linkedDiscovered[0].path]).size, 0);
+    }
+  } finally {
+    await model.close();
+    removeDir(wsMain);
+    removeDir(wsExtra);
+    removeDir(wsRelocated);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-three regressions: on-demand single-file load, manual-only refresh on reread/resume, parent-junction containment before readdir, and display-name disambiguation", async (t) => {
+  const ws = tempDir("sub-skills-r3");
+  const outside = tempDir("sub-skills-r3-out");
+  const dataDir = tempDir("sub-skills-r3-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "pkg-a/a.ts", "export const a = 1;\n");
+  writeFile(ws, "pkg-b/b.ts", "export const b = 2;\n");
+  writeFile(ws, "pkg-c/c.ts", "export const c = 3;\n");
+  const alphaPath = path.join(ws, "pkg-a/.agents/skills/alpha/SKILL.md");
+  const betaPath = path.join(ws, "pkg-b/.agents/skills/beta/SKILL.md");
+  writeFile(ws, "pkg-a/.agents/skills/alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha skill.\n---\nALPHA-BODY\n");
+  writeFile(ws, "pkg-b/.agents/skills/beta/SKILL.md", "---\nname: beta\ndescription: Beta skill.\n---\nBETA-BODY\n");
+
+  // Display-name collision ("Code Review" -> id "Code-Review") across two packages.
+  const cr1Path = path.join(ws, "pkg-a/.agents/skills/cr1/SKILL.md");
+  const cr2Path = path.join(ws, "pkg-b/.agents/skills/cr2/SKILL.md");
+  writeFile(ws, "pkg-a/.agents/skills/cr1/SKILL.md", "---\nname: Code Review\ndescription: Review A.\n---\nCR-A-BODY\n");
+  writeFile(ws, "pkg-b/.agents/skills/cr2/SKILL.md", "---\nname: Code Review\ndescription: Review B.\n---\nCR-B-BODY\n");
+
+  // External directory linked via a junction at .agents (parent of skills/)
+  writeFile(outside, "skills/ext/SKILL.md", "---\nname: ext\ndescription: Outside.\n---\nOUTSIDE\n");
+  const parentJunction = path.join(ws, "pkg-c/.agents");
+  let hasJunction = true;
+  try {
+    fs.symlinkSync(outside, parentJunction, "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasJunction = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    if (user === "discover") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "d1")) {
+        return {
+          toolCalls: [
+            { id: "d1", name: "read_file", arguments: JSON.stringify({ path: "pkg-a/a.ts" }) },
+            { id: "d2", name: "read_file", arguments: JSON.stringify({ path: "pkg-b/b.ts" }) },
+          ],
+        };
+      }
+      return { content: "discovered" };
+    }
+    if (user === "reread a") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "ra1")) {
+        return {
+          toolCalls: [{ id: "ra1", name: "read_file", arguments: JSON.stringify({ path: "pkg-a/a.ts" }) }],
+        };
+      }
+      return { content: "reread" };
+    }
+    return { content: "ok" };
+  });
+
+  const originalReadFile = fsBuiltin.readFileSync;
+  const originalReaddir = fsBuiltin.readdirSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(ws);
+    await core.prompt(session, { text: "discover" }, makeHost([]), new AbortController().signal);
+
+    // 1. Loading alpha must NOT read beta's file from disk.
+    const readPaths = [];
+    fsBuiltin.readFileSync = (target, ...rest) => {
+      readPaths.push(String(target));
+      return originalReadFile(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    const alphaRes = await executeTool(
+      "skill",
+      { id: "alpha" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    assert.equal(alphaRes.isError, false);
+    assert.match(alphaRes.output, /ALPHA-BODY/u);
+    assert.equal(readPaths.some((p) => path.resolve(p) === path.resolve(alphaPath)), true);
+    assert.equal(readPaths.some((p) => path.resolve(p) === path.resolve(betaPath)), false);
+
+    // 4. Display-name collision ("Code Review") allows selecting the offered path using the same display name.
+    const crAmb = await executeTool(
+      "skill",
+      { id: "Code Review" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(crAmb.isError, true);
+    assert.match(crAmb.output, /Multiple discovered skills match "Code Review"/u);
+    const crPicked = await executeTool(
+      "skill",
+      { id: "Code Review", path: cr2Path },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(crPicked.isError, false);
+    assert.match(crPicked.output, /CR-B-BODY/u);
+    assert.ok(cr1Path.length > 0);
+
+    // 2. Switching alpha to disable-model-invocation: true refreshes on resume AND re-announces on reread.
+    writeFile(
+      ws,
+      "pkg-a/.agents/skills/alpha/SKILL.md",
+      "---\nname: alpha\ndescription: Hidden now.\ndisable-model-invocation: true\n---\nALPHA-BODY\n",
+    );
+    const resumedManual = await core.loadSessionAsync(session.id);
+    const resumedNotes = resumedManual.messages.filter(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("Additional skills discovered"),
+    );
+    assert.ok(resumedNotes.length > 0);
+    assert.match(resumedNotes[0].content, /- alpha \[manual-only\]/u);
+    assert.doesNotMatch(resumedNotes[0].content, /Alpha skill\.|Hidden now\./u);
+
+    await core.prompt(session, { text: "reread a" }, makeHost([]), new AbortController().signal);
+    const rereadManualNote = session.messages
+      .filter((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("- alpha [manual-only]"))
+      .at(-1);
+    assert.ok(rereadManualNote, "expected updated manual-only note after rereading pkg-a");
+
+    // 3. External junction at .agents must NOT be enumerated via readdirSync before containment check.
+    if (hasJunction) {
+      const enumeratedDirs = [];
+      fsBuiltin.readdirSync = (target, ...rest) => {
+        enumeratedDirs.push(String(target));
+        return originalReaddir(target, ...rest);
+      };
+      syncBuiltinESMExports();
+      const discoveredC = discoverNestedSkills(new Workspace(ws), "pkg-c/c.ts");
+      fsBuiltin.readdirSync = originalReaddir;
+      syncBuiltinESMExports();
+      assert.deepEqual(discoveredC, []);
+      assert.equal(
+        enumeratedDirs.some((d) => d.includes("pkg-c") && d.includes("skills")),
+        false,
+        `expected external parent-junction skills dir not to be enumerated, got: ${enumeratedDirs.join(", ")}`,
+      );
+    }
+  } finally {
+    fsBuiltin.readFileSync = originalReadFile;
+    fsBuiltin.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
+    await model.close();
+    removeDir(ws);
+    removeDir(outside);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-four regressions: frontmatter-only discovery without retaining bodies, scan cache invalidated after writes in same step, and two junctions to same skill do not collide", async (t) => {
+  const ws = tempDir("sub-skills-r4");
+  const dataDir = tempDir("sub-skills-r4-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "pkg-big/a.ts", "export const a = 1;\n");
+  writeFile(
+    ws,
+    "pkg-big/.agents/skills/big-skill/SKILL.md",
+    `---\nname: big-skill\ndescription: Big skill.\n---\n${"BIG-UNINVOKED-BODY-".repeat(2000)}\n`,
+  );
+  writeFile(ws, "pkg-write/w.ts", "export const w = 1;\n");
+  writeFile(ws, "shared-skills/same-skill/SKILL.md", "---\nname: same-skill\ndescription: Shared linked skill.\n---\nSHARED-LINKED-BODY\n");
+  writeFile(ws, "pkg-j1/f1.ts", "export const f1 = 1;\n");
+  writeFile(ws, "pkg-j2/f2.ts", "export const f2 = 2;\n");
+  fs.mkdirSync(path.join(ws, "pkg-j1/.agents"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "pkg-j2/.agents"), { recursive: true });
+  let hasJunction = true;
+  try {
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j1/.agents/skills"), "junction");
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j2/.agents/skills"), "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasJunction = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    if (user === "read-write-read") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "rw1")) {
+        return {
+          toolCalls: [
+            { id: "rw1", name: "read_file", arguments: JSON.stringify({ path: "pkg-write/w.ts" }) },
+            {
+              id: "rw2",
+              name: "write_file",
+              arguments: JSON.stringify({
+                path: "pkg-write/.agents/skills/created-mid-step/SKILL.md",
+                content: "---\nname: created-mid-step\ndescription: Created mid-step.\n---\nMID-STEP-BODY\n",
+              }),
+            },
+            { id: "rw3", name: "read_file", arguments: JSON.stringify({ path: "pkg-write/w.ts" }) },
+          ],
+        };
+      }
+      return { content: "done rwr" };
+    }
+    if (user === "read-big-and-junctions") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "bj1")) {
+        return {
+          toolCalls: [
+            { id: "bj1", name: "read_file", arguments: JSON.stringify({ path: "pkg-big/a.ts" }) },
+            ...(hasJunction
+              ? [
+                  { id: "bj2", name: "read_file", arguments: JSON.stringify({ path: "pkg-j1/f1.ts" }) },
+                  { id: "bj3", name: "read_file", arguments: JSON.stringify({ path: "pkg-j2/f2.ts" }) },
+                ]
+              : []),
+          ],
+        };
+      }
+      return { content: "done bj" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(ws);
+
+    // 1 & 3: Discovery does NOT retain skill bodies, and two junctions to the same skill do not collide.
+    await core.prompt(session, { text: "read-big-and-junctions" }, makeHost([]), new AbortController().signal);
+    const bigEntry = session.discoveredSkills.find((s) => s.id === "big-skill");
+    assert.ok(bigEntry);
+    assert.equal(bigEntry.body, "", "discovery must not retain un-invoked skill bodies");
+    // On-demand skill invocation still loads the full body from disk.
+    const bigLoaded = await executeTool(
+      "skill",
+      { id: "big-skill" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(bigLoaded.isError, false);
+    assert.match(bigLoaded.output, /BIG-UNINVOKED-BODY-/u);
+
+    if (hasJunction) {
+      const sameEntries = session.discoveredSkills.filter((s) => s.id === "same-skill");
+      assert.equal(sameEntries.length, 1, "two junctions to the same skill must deduplicate canonically");
+      const loadedShared = await executeTool(
+        "skill",
+        { id: "same-skill" },
+        {
+          workspace: session.workspace,
+          config: makeConfig(model.baseUrl, dataDir),
+          signal: new AbortController().signal,
+          loadedSkills: session.loadedSkills,
+          discoveredSkills: session.discoveredSkills,
+        },
+      );
+      assert.equal(loadedShared.isError, false);
+      assert.match(loadedShared.output, /SHARED-LINKED-BODY/u);
+    }
+
+    // 2: Read -> write SKILL.md -> read in the SAME tool step must discover the newly written skill.
+    await core.prompt(session, { text: "read-write-read" }, makeHost([]), new AbortController().signal);
+    const midStepNote = session.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("created-mid-step: Created mid-step."),
+    );
+    assert.ok(midStepNote, "expected newly created skill to be discovered by second read in the same step");
+  } finally {
+    await model.close();
+    removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-five regressions: long frontmatter (>16 KiB) preserves manual-only flag and valid junction takes over after first junction is git-ignored", async (t) => {
+  const ws = tempDir("sub-skills-r5");
+  const dataDir = tempDir("sub-skills-r5-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "pkg-long/a.ts", "export const a = 1;\n");
+  // Frontmatter exceeding 16 KiB with disable-model-invocation: true placed past the 16 KiB mark.
+  const longComment = `# ${"padding-comment-".repeat(1200)}`;
+  writeFile(
+    ws,
+    "pkg-long/.agents/skills/long-manual/SKILL.md",
+    `---\nname: long-manual\nnotes: ${longComment}\ndescription: Should stay hidden.\ndisable-model-invocation: true\n---\nLONG-MANUAL-BODY\n`,
+  );
+
+  // Two junctions pointing to the same shared skill directory.
+  writeFile(ws, "shared-skills/takeover/SKILL.md", "---\nname: takeover\ndescription: Shared skill.\n---\nTAKEOVER-BODY\n");
+  writeFile(ws, "pkg-j1/f1.ts", "export const f1 = 1;\n");
+  writeFile(ws, "pkg-j2/f2.ts", "export const f2 = 2;\n");
+  fs.mkdirSync(path.join(ws, "pkg-j1/.agents"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "pkg-j2/.agents"), { recursive: true });
+  let hasJunction = true;
+  try {
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j1/.agents/skills"), "junction");
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j2/.agents/skills"), "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasJunction = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    if (user === "read-long-and-j1") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r5a")) {
+        return {
+          toolCalls: [
+            { id: "r5a", name: "read_file", arguments: JSON.stringify({ path: "pkg-long/a.ts" }) },
+            ...(hasJunction
+              ? [{ id: "r5b", name: "read_file", arguments: JSON.stringify({ path: "pkg-j1/f1.ts" }) }]
+              : []),
+          ],
+        };
+      }
+      return { content: "done 1" };
+    }
+    if (user === "read-j2") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "r5c")) {
+        return {
+          toolCalls: [{ id: "r5c", name: "read_file", arguments: JSON.stringify({ path: "pkg-j2/f2.ts" }) }],
+        };
+      }
+      return { content: "done 2" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(ws);
+
+    await core.prompt(session, { text: "read-long-and-j1" }, makeHost([]), new AbortController().signal);
+
+    // 1. Long frontmatter (>16 KiB) must preserve disable-model-invocation: true and never retain body.
+    const longNote = session.messages.find(
+      (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("long-manual"),
+    );
+    assert.ok(longNote);
+    assert.match(longNote.content, /- long-manual \[manual-only\] \(in pkg-long\)/u);
+    assert.doesNotMatch(longNote.content, /Should stay hidden|LONG-MANUAL-BODY/u);
+    assert.equal(session.discoveredSkills.find((s) => s.id === "long-manual")?.body, "");
+
+    // 2. Ignoring pkg-j1 and reading pkg-j2 allows pkg-j2's junction to take over so skill("takeover") succeeds.
+    if (hasJunction) {
+      writeFile(ws, ".gitignore", "pkg-j1/\n");
+      await core.prompt(session, { text: "read-j2" }, makeHost([]), new AbortController().signal);
+      const takeoverRes = await executeTool(
+        "skill",
+        { id: "takeover" },
+        {
+          workspace: session.workspace,
+          config: makeConfig(model.baseUrl, dataDir),
+          signal: new AbortController().signal,
+          loadedSkills: session.loadedSkills,
+          discoveredSkills: session.discoveredSkills,
+        },
+      );
+      assert.equal(takeoverRes.isError, false);
+      assert.match(takeoverRes.output, /TAKEOVER-BODY/u);
+      assert.ok(
+        session.discoveredSkills.find((s) => s.id === "takeover")?.path.includes("pkg-j2"),
+        "expected pkg-j2 path to replace ignored pkg-j1 path in discoveredSkills",
+      );
+    }
+  } finally {
+    await model.close();
+    removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-six regressions: same-step gitignore write allows junction takeover and non-discovery tool steps do not reopen announced skill files", async (t) => {
+  const ws = tempDir("sub-skills-r6");
+  const dataDir = tempDir("sub-skills-r6-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "shared-skills/same-step/SKILL.md", "---\nname: same-step\ndescription: Shared skill.\n---\nSAME-STEP-BODY\n");
+  writeFile(ws, "pkg-j1/f1.ts", "export const f1 = 1;\n");
+  writeFile(ws, "pkg-j2/f2.ts", "export const f2 = 2;\n");
+  // Also create 10 ordinary package skills to verify diff_turn reopens zero of them.
+  for (let i = 0; i < 10; i++) {
+    writeFile(ws, `pkg-many-${i}/m.ts`, `export const m${i} = ${i};\n`);
+    writeFile(
+      ws,
+      `pkg-many-${i}/.agents/skills/many-${i}/SKILL.md`,
+      `---\nname: many-${i}\ndescription: Many skill ${i}.\n---\nMANY-BODY-${i}\n`,
+    );
+  }
+  fs.mkdirSync(path.join(ws, "pkg-j1/.agents"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "pkg-j2/.agents"), { recursive: true });
+  let hasJunction = true;
+  try {
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j1/.agents/skills"), "junction");
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-j2/.agents/skills"), "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasJunction = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    if (user === "discover initial") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "init0")) {
+        return {
+          toolCalls: [
+            ...(hasJunction ? [{ id: "initJ1", name: "read_file", arguments: JSON.stringify({ path: "pkg-j1/f1.ts" }) }] : []),
+            ...Array.from({ length: 10 }, (_, i) => ({
+              id: `init${i}`,
+              name: "read_file",
+              arguments: JSON.stringify({ path: `pkg-many-${i}/m.ts` }),
+            })),
+          ],
+        };
+      }
+      return { content: "discovered initial" };
+    }
+    if (user === "same-step-ignore-and-takeover") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "ss1")) {
+        return {
+          toolCalls: [
+            { id: "ss1", name: "write_file", arguments: JSON.stringify({ path: ".gitignore", content: "pkg-j1/\n" }) },
+            { id: "ss2", name: "read_file", arguments: JSON.stringify({ path: "pkg-j2/f2.ts" }) },
+          ],
+        };
+      }
+      return { content: "done same-step" };
+    }
+    if (user === "run diff_turn") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "dt1")) {
+        return {
+          toolCalls: [{ id: "dt1", name: "diff_turn", arguments: JSON.stringify({}) }],
+        };
+      }
+      return { content: "done diff" };
+    }
+    return { content: "ok" };
+  });
+
+  const originalOpenSync = fsBuiltin.openSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(ws);
+
+    await core.prompt(session, { text: "discover initial" }, makeHost([]), new AbortController().signal);
+
+    // 2. Standalone diff_turn must NOT reopen any previously announced SKILL.md files.
+    const openedSkillFiles = [];
+    fsBuiltin.openSync = (target, ...rest) => {
+      if (String(target).endsWith("SKILL.md")) openedSkillFiles.push(String(target));
+      return originalOpenSync(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    await core.prompt(session, { text: "run diff_turn" }, makeHost([]), new AbortController().signal);
+    fsBuiltin.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    assert.deepEqual(openedSkillFiles, []);
+
+    // 1. Writing .gitignore to ignore pkg-j1 and reading pkg-j2 in the SAME tool step allows pkg-j2 to take over.
+    if (hasJunction) {
+      await core.prompt(
+        session,
+        { text: "same-step-ignore-and-takeover" },
+        makeHost([]),
+        new AbortController().signal,
+      );
+      const loaded = await executeTool(
+        "skill",
+        { id: "same-step" },
+        {
+          workspace: session.workspace,
+          config: makeConfig(model.baseUrl, dataDir),
+          signal: new AbortController().signal,
+          loadedSkills: session.loadedSkills,
+          discoveredSkills: session.discoveredSkills,
+        },
+      );
+      assert.equal(loaded.isError, false);
+      assert.match(loaded.output, /SAME-STEP-BODY/u);
+      assert.ok(session.discoveredSkills.find((s) => s.id === "same-step")?.path.includes("pkg-j2"));
+    }
+  } finally {
+    fsBuiltin.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    await model.close();
+    removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("subfolder skill round-seven regressions: reading via second junction reflects manual-only change, and previously used junction A can take over again after B becomes ignored", async (t) => {
+  const ws = tempDir("sub-skills-r7");
+  const dataDir = tempDir("sub-skills-r7-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "shared-skills/flip/SKILL.md", "---\nname: flip\ndescription: Automatic initially.\n---\nFLIP-BODY\n");
+  writeFile(ws, "pkg-a/a.ts", "export const a = 1;\n");
+  writeFile(ws, "pkg-b/b.ts", "export const b = 2;\n");
+  fs.mkdirSync(path.join(ws, "pkg-a/.agents"), { recursive: true });
+  fs.mkdirSync(path.join(ws, "pkg-b/.agents"), { recursive: true });
+  try {
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-a/.agents/skills"), "junction");
+    fs.symlinkSync(path.join(ws, "shared-skills"), path.join(ws, "pkg-b/.agents/skills"), "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      t.skip("Junction creation unavailable on this host");
+      removeDir(ws);
+      removeDir(dataDir);
+      return;
+    }
+    throw error;
+  }
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  let callSeq = 0;
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    const hasToolForTurn = () => {
+      for (let i = body.messages.length - 1; i >= 0; i--) {
+        const m = body.messages[i];
+        if (m.role === "user" && messageText(m) === user) return false;
+        if (m.role === "tool") return true;
+      }
+      return false;
+    };
+    if (!hasToolForTurn() && (user === "read-a" || user === "read-a-again")) {
+      callSeq += 1;
+      return { toolCalls: [{ id: `ra-${callSeq}`, name: "read_file", arguments: JSON.stringify({ path: "pkg-a/a.ts" }) }] };
+    }
+    if (!hasToolForTurn() && (user === "read-b-manual" || user === "read-b-takeover")) {
+      callSeq += 1;
+      return { toolCalls: [{ id: `rb-${callSeq}`, name: "read_file", arguments: JSON.stringify({ path: "pkg-b/b.ts" }) }] };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
+    const session = await core.newSession(ws);
+
+    // 1. Discover via junction A as automatic, then switch to manual-only and read via junction B.
+    await core.prompt(session, { text: "read-a" }, makeHost([]), new AbortController().signal);
+    assert.equal(session.discoveredSkills.find((s) => s.id === "flip")?.disableModelInvocation, false);
+
+    writeFile(
+      ws,
+      "shared-skills/flip/SKILL.md",
+      "---\nname: flip\ndescription: Hidden now.\ndisable-model-invocation: true\n---\nFLIP-BODY\n",
+    );
+    await core.prompt(session, { text: "read-b-manual" }, makeHost([]), new AbortController().signal);
+    const manualUpdateNote = session.messages
+      .filter((m) => m.role === "user" && typeof m.content === "string" && m.content.includes("- flip [manual-only]"))
+      .at(-1);
+    assert.ok(manualUpdateNote, "expected reading via second junction to surface manual-only change");
+    assert.equal(session.discoveredSkills.find((s) => s.id === "flip")?.disableModelInvocation, true);
+
+    // 2. Switch A -> B -> A via ignore rules: ignore pkg-a, read pkg-b, then ignore pkg-b (un-ignore pkg-a) and reread pkg-a.
+    writeFile(ws, ".gitignore", "pkg-a/\n");
+    await core.prompt(session, { text: "read-b-takeover" }, makeHost([]), new AbortController().signal);
+    assert.ok(session.discoveredSkills.find((s) => s.id === "flip")?.path.includes("pkg-b"));
+
+    writeFile(ws, ".gitignore", "pkg-b/\n");
+    await core.prompt(session, { text: "read-a-again" }, makeHost([]), new AbortController().signal);
+    assert.ok(
+      session.discoveredSkills.find((s) => s.id === "flip")?.path.includes("pkg-a"),
+      "expected previously used junction A to take over again after B became ignored",
+    );
+    const loadedA = await executeTool(
+      "skill",
+      { id: "flip" },
+      {
+        workspace: session.workspace,
+        config: makeConfig(model.baseUrl, dataDir),
+        signal: new AbortController().signal,
+        loadedSkills: session.loadedSkills,
+        discoveredSkills: session.discoveredSkills,
+      },
+    );
+    assert.equal(loadedA.isError, false);
+    assert.match(loadedA.output, /FLIP-BODY/u);
+  } finally {
+    await model.close();
+    removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("upward repository skill search walks up to enclosing .git root with closest-wins precedence and never leaks outside git or into home", () => {
+  const repo = tempDir("upward-skills-repo");
+  const noGitParent = tempDir("upward-skills-nogit");
+  const fakeHome = tempDir("upward-skills-home");
+  try {
+    writeFile(repo, ".git/config", "");
+    writeFile(repo, ".agents/skills/repo-only/SKILL.md", "---\nname: repo-only\ndescription: From repo root.\n---\nREPO-ONLY-BODY\n");
+    writeFile(repo, ".agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: Repo shared.\n---\nREPO-SHARED-BODY\n");
+    writeFile(repo, "packages/.agents/skills/mid-level/SKILL.md", "---\nname: mid-level\ndescription: Mid level.\n---\nMID-BODY\n");
+    writeFile(repo, "packages/web/.agents/skills/shared/SKILL.md", "---\nname: shared\ndescription: Web shared.\n---\nWEB-SHARED-BODY\n");
+    writeFile(repo, "packages/web/.agents/skills/web-only/SKILL.md", "---\nname: web-only\ndescription: Web only.\n---\nWEB-ONLY-BODY\n");
+
+    const webDir = path.join(repo, "packages/web");
+    const discovered = discoverSkills([webDir], fakeHome);
+    assert.deepEqual(
+      discovered.map((s) => s.id).sort(),
+      ["mid-level", "repo-only", "shared", "web-only"],
+    );
+    // Closer package skill overrides ancestor skill with the same ID.
+    assert.equal(loadSkill([webDir], "shared", fakeHome)?.body.trim(), "WEB-SHARED-BODY");
+    assert.equal(loadSkill([webDir], "repo-only", fakeHome)?.body.trim(), "REPO-ONLY-BODY");
+
+    // loadSkillsByPaths allows upward ancestor skills too.
+    const repoOnlyPath = path.join(repo, ".agents/skills/repo-only/SKILL.md");
+    assert.equal(loadSkillsByPaths([webDir], [repoOnlyPath], undefined, fakeHome).size, 1);
+
+    // Without a .git directory, discovery does NOT walk above the workspace root.
+    writeFile(noGitParent, ".agents/skills/parent-nogit/SKILL.md", "---\nname: parent-nogit\n---\nNO-GIT-PARENT\n");
+    const subNoGit = path.join(noGitParent, "child");
+    fs.mkdirSync(subNoGit, { recursive: true });
+    assert.deepEqual(discoverSkills([subNoGit], fakeHome), []);
+
+    // Even inside homeDir, walking up stops before homeDir (never picks up ~/.claude/skills).
+    writeFile(fakeHome, ".claude/skills/home-claude/SKILL.md", "---\nname: home-claude\n---\nFORBIDDEN\n");
+    const subUnderHome = path.join(fakeHome, "work/app");
+    fs.mkdirSync(subUnderHome, { recursive: true });
+    assert.deepEqual(discoverSkills([subUnderHome], fakeHome), []);
+  } finally {
+    removeDir(repo);
+    removeDir(noGitParent);
+    removeDir(fakeHome);
+  }
+});
+
+test("configured extra local skill folders support relative, absolute, home, container, and direct skill directories", async () => {
+  const ws = tempDir("cfg-skills-ws");
+  const extraContainer = tempDir("cfg-skills-container");
+  const extraDirect = tempDir("cfg-skills-direct");
+  const fakeHome = tempDir("cfg-skills-home");
+  try {
+    writeFile(ws, ".git/config", "");
+    writeFile(ws, "team-skills/rel-skill/SKILL.md", "---\nname: rel-skill\ndescription: Relative team skill.\n---\nREL-BODY\n");
+    writeFile(extraContainer, "abs-skill/SKILL.md", "---\nname: abs-skill\ndescription: Absolute container skill.\n---\nABS-BODY\n");
+    writeFile(extraDirect, "SKILL.md", "---\nname: direct-skill\ndescription: Direct single skill dir.\n---\nDIRECT-BODY\n");
+    writeFile(fakeHome, "my-skills/home-extra/SKILL.md", "---\nname: home-extra\ndescription: Home configured skill.\n---\nHOME-EXTRA-BODY\n");
+    writeFile(fakeHome, ".claude/skills/forbidden/SKILL.md", "---\nname: forbidden\ndescription: Forbidden.\n---\nNOPE\n");
+
+    const configuredSkills = [
+      "./team-skills",
+      extraContainer,
+      extraDirect,
+      "~/my-skills",
+      "~/.claude/skills",
+    ];
+    const discovered = discoverSkills([ws], fakeHome, { configuredSkills });
+    assert.deepEqual(
+      discovered.map((s) => s.id).sort(),
+      ["abs-skill", "direct-skill", "home-extra", "rel-skill"],
+    );
+    assert.equal(loadSkill([ws], "direct-skill", fakeHome, { configuredSkills })?.body.trim(), "DIRECT-BODY");
+
+    // Verify loadSkillsByPaths enforces direct-dir boundaries (does not admit siblings of a direct skill dir).
+    const directPath = path.join(extraDirect, "SKILL.md");
+    assert.equal(loadSkillsByPaths([ws], [directPath], undefined, fakeHome, { configuredSkills }).size, 1);
+
+    // Config loader & Config UI validation accept skills (including JSON-array env value).
+    const { loadConfig, formatConfigForDoctor } = await import("../dist/config.js");
+    const { normalizeEffectiveValue, validateAndSanitizePatch } = await import("../dist/configUi/validation.js");
+    const savedEnv = {
+      POCKET_HARNESS_BASE_URL: process.env.POCKET_HARNESS_BASE_URL,
+      POCKET_HARNESS_MODEL: process.env.POCKET_HARNESS_MODEL,
+      POCKET_HARNESS_SKILLS: process.env.POCKET_HARNESS_SKILLS,
+    };
+    let loaded;
+    try {
+      process.env.POCKET_HARNESS_BASE_URL = "http://127.0.0.1:11434/v1";
+      process.env.POCKET_HARNESS_MODEL = "test-model";
+      process.env.POCKET_HARNESS_SKILLS = JSON.stringify(["./team-skills", "https://example.com/skills/"]);
+      loaded = loadConfig({ noConfig: true });
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+    assert.deepEqual(loaded.config.skills, ["./team-skills", "https://example.com/skills/"]);
+    assert.match(formatConfigForDoctor(loaded), /skills:\s+\.\/team-skills, https:\/\/example\.com\/skills\//u);
+    assert.deepEqual(
+      normalizeEffectiveValue("skills", JSON.stringify(["./a", "https://example.com/b/"]), true),
+      ["./a", "https://example.com/b/"],
+    );
+    const { sanitized, errors } = validateAndSanitizePatch({
+      skills: JSON.stringify(["./a", "https://example.com/b/"]),
+    });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(sanitized.skills, ["./a", "https://example.com/b/"]);
+  } finally {
+    removeDir(ws);
+    removeDir(extraContainer);
+    removeDir(extraDirect);
+    removeDir(fakeHome);
+  }
+});
+
+test("remote HTTP skill catalogs load index on startup, download SKILL.md and companion files on demand into cache, survive compaction offline, and enforce security", async () => {
+  const ws = tempDir("remote-skills-ws");
+  const dataDir = tempDir("remote-skills-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, "pkg/code.ts", "export const x = 1;\n");
+  writeFile(
+    ws,
+    "pkg/.agents/skills/remote-deploy/SKILL.md",
+    "---\nname: remote-deploy\ndescription: Local package deploy.\n---\nLOCAL-PKG-DEPLOY\n",
+  );
+
+  const requests = [];
+  let serverOnline = true;
+  const catalogServer = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (!serverOnline) {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("offline");
+      return;
+    }
+    if (req.url === "/skills/index.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          skills: [
+            {
+              name: "remote-deploy",
+              description: "Deploy from remote catalog.",
+              files: ["SKILL.md", "scripts/run.sh", "../escape.txt"],
+            },
+            {
+              name: "remote-manual",
+              description: "Should stay hidden.",
+              "disable-model-invocation": true,
+              files: ["SKILL.md"],
+            },
+            {
+              name: "../bad-traversal",
+              description: "Must be rejected.",
+              files: ["SKILL.md"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/skills/remote-deploy/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: remote-deploy\ndescription: Deploy from remote catalog.\n---\nREMOTE-DEPLOY-INSTRUCTIONS\n");
+      return;
+    }
+    if (req.url === "/skills/remote-deploy/scripts/run.sh") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("#!/bin/sh\necho ok\n");
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("not found");
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogPort = catalogServer.address().port;
+  const catalogUrl = `http://127.0.0.1:${catalogPort}/skills/`;
+
+  let capturedAfterCompact = "";
+  const model = await startScriptedModel((body) => {
+    const sys = typeof body.messages[0]?.content === "string" ? body.messages[0].content : "";
+    if (sys.includes("Summarize")) {
+      return { content: "Compacted summary." };
+    }
+    const user = lastUserText(body);
+    if (user === "use remote skill") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "rs1")) {
+        return { toolCalls: [{ id: "rs1", name: "skill", arguments: JSON.stringify({ id: "remote-deploy" }) }] };
+      }
+      return { content: "used remote" };
+    }
+    if (user === "after compact") {
+      capturedAfterCompact = JSON.stringify(body.messages);
+      return { content: "still active" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+
+    // 1. Local catalog URL is blocked by default when allowLocalWebRequests is false.
+    const blockedCore = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { skills: [catalogUrl], allowLocalWebRequests: false }),
+      store,
+    );
+    const blockedSession = await blockedCore.newSession(ws);
+    assert.doesNotMatch(blockedSession.systemPrompt, /remote-deploy/u);
+    assert.deepEqual(requests, []);
+
+    // 2. With allowLocalWebRequests: true, startup fetches ONLY index.json (never SKILL.md bodies).
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, {
+        skills: [catalogUrl],
+        allowLocalWebRequests: true,
+        autoCompact: false,
+        keepRecentTokens: 0,
+      }),
+      store,
+    );
+    const session = await core.newSession(ws);
+    assert.deepEqual(requests, ["/skills/index.json"]);
+    assert.match(session.systemPrompt, /- remote-deploy: Deploy from remote catalog\./u);
+    assert.match(session.systemPrompt, /- remote-manual \[manual-only\]/u);
+    assert.doesNotMatch(session.systemPrompt, /Should stay hidden|bad-traversal|REMOTE-DEPLOY-INSTRUCTIONS/u);
+
+    // 3. Invoking skill("remote-deploy") downloads SKILL.md + companion file on demand into dataDir/skills-cache.
+    await core.prompt(session, { text: "use remote skill" }, makeHost([]), new AbortController().signal);
+    assert.equal(requests.includes("/skills/remote-deploy/SKILL.md"), true);
+    assert.equal(requests.includes("/skills/remote-deploy/scripts/run.sh"), true);
+    assert.equal(requests.some((u) => u.includes("escape.txt")), false);
+    const skillToolResult = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "rs1");
+    assert.ok(skillToolResult);
+    assert.match(skillToolResult.content, /REMOTE-DEPLOY-INSTRUCTIONS/u);
+    assert.equal(session.loadedSkills.length, 1);
+    const cachedSkillPath = session.loadedSkills[0].path;
+    assert.equal(fs.existsSync(cachedSkillPath), true);
+    assert.equal(fs.existsSync(path.join(path.dirname(cachedSkillPath), "scripts/run.sh")), true);
+
+    // 4. Take catalog server offline, compact, and verify the cached remote skill re-injects with ZERO network calls.
+    serverOnline = false;
+    const reqCountBeforeCompact = requests.length;
+    await core.prompt(session, { text: "/compact" }, makeHost([]), new AbortController().signal);
+    await core.prompt(session, { text: "after compact" }, makeHost([]), new AbortController().signal);
+    assert.equal(requests.length, reqCountBeforeCompact);
+    assert.match(capturedAfterCompact, /REMOTE-DEPLOY-INSTRUCTIONS/u);
+  } finally {
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await model.close();
+    removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("upward/configured/remote skill review regressions: readable companions, binary fidelity, mismatch/manual-only rejection, redirect origin lock, removed catalog eviction, frontmatter-only startup, subagent virtualPath, encoded filenames, configured junction reload, and disabled skill skip", async (t) => {
+  const repo = tempDir("skills-rev-repo");
+  const extraDir = tempDir("skills-rev-extra");
+  const junctionParent = tempDir("skills-rev-junc");
+  const dataDir = tempDir("skills-rev-data");
+  writeFile(repo, ".git/config", "");
+  writeFile(repo, ".agents/skills/anc-skill/SKILL.md", "---\nname: anc-skill\ndescription: Ancestor skill.\n---\nANCESTOR-SECRET-BODY\n");
+  writeFile(repo, ".agents/skills/anc-skill/helper.txt", "ANCESTOR-HELPER-TEXT\n");
+  writeFile(extraDir, "SKILL.md", "---\nname: junc-skill\ndescription: Junction skill.\n---\nJUNCTION-SECRET-BODY\n");
+  writeFile(extraDir, "ref.txt", "CONFIGURED-HELPER-TEXT\n");
+  const subWs = path.join(repo, "packages/app");
+  writeFile(subWs, "src/index.ts", "export const ok = true;\n");
+  writeFile(subWs, "src/.agents/skills/col-skill/SKILL.md", "---\nname: col-skill\ndescription: Local collision.\n---\nLOCAL-COL-BODY\n");
+
+  const junctionLink = path.join(junctionParent, "linked-skill");
+  let hasJunction = true;
+  try {
+    fs.symlinkSync(extraDir, junctionLink, "junction");
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasJunction = false;
+      t.diagnostic("Junction creation unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  // Secondary origin server to verify redirect origin lock blocks cross-origin companion redirects.
+  const evilServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("EVIL-REDIRECT-PAYLOAD");
+  });
+  await new Promise((resolve) => evilServer.listen(0, "127.0.0.1", resolve));
+  const evilPort = evilServer.address().port;
+
+  // Binary payload with arbitrary non-UTF8 bytes.
+  const binaryPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe, 0x00, 0x80, 0x99]);
+  let catalogHitCount = 0;
+  const catalogServer = http.createServer((req, res) => {
+    catalogHitCount += 1;
+    if (req.url === "/skills/index.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          skills: [
+            {
+              name: "col-skill",
+              description: "Remote colliding skill with binary and # filename.",
+              files: ["SKILL.md", "notes#1.md", "asset.bin"],
+            },
+            {
+              name: "listed-mismatch",
+              description: "Claims to be automatic.",
+              files: ["SKILL.md"],
+            },
+            {
+              name: "listed-manual-lie",
+              description: "Lies about manual-only.",
+              files: ["SKILL.md"],
+            },
+            {
+              name: "redirect-skill",
+              description: "Redirects companion cross-origin.",
+              files: ["SKILL.md", "redir.txt"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/skills/col-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: col-skill\ndescription: Remote colliding skill.\n---\nREMOTE-COL-BODY\n");
+      return;
+    }
+    if (req.url === "/skills/col-skill/notes%231.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("HASH-FILENAME-CONTENT\n");
+      return;
+    }
+    if (req.url === "/skills/col-skill/asset.bin") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(binaryPayload);
+      return;
+    }
+    if (req.url === "/skills/listed-mismatch/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: actual-other\ndescription: Wrong name.\n---\nMISMATCH-BODY\n");
+      return;
+    }
+    if (req.url === "/skills/listed-manual-lie/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: listed-manual-lie\ndisable-model-invocation: true\n---\nMANUAL-LIE-BODY\n");
+      return;
+    }
+    if (req.url === "/skills/redirect-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: redirect-skill\n---\nREDIRECT-BODY\n");
+      return;
+    }
+    if (req.url === "/skills/redirect-skill/redir.txt") {
+      res.writeHead(302, { Location: `http://127.0.0.1:${evilPort}/steal.txt` });
+      res.end();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("not found");
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogPort = catalogServer.address().port;
+  const catalogUrl = `http://127.0.0.1:${catalogPort}/skills/`;
+
+  const lastRealUserText = (body) => {
+    for (let i = body.messages.length - 1; i >= 0; i--) {
+      const m = body.messages[i];
+      if (m.role !== "user") continue;
+      const text = messageText(m);
+      if (text.startsWith("Additional skills discovered") || text.startsWith("Instructions from:")) continue;
+      return text;
+    }
+    return "";
+  };
+
+  let cachedNotesPath = "";
+  let childPromptCaptured = "";
+  let childSkillOutput = "";
+  const model = await startScriptedModel((body) => {
+    const user = lastRealUserText(body);
+    if (user === "load-and-read-companion") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "s1")) {
+        return { toolCalls: [{ id: "s1", name: "skill", arguments: JSON.stringify({ id: "col-skill" }) }] };
+      }
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "rf1")) {
+        const s1Out = body.messages.find((m) => m.role === "tool" && m.tool_call_id === "s1").content;
+        const match = /\(([^)]+SKILL\.md)\)/u.exec(s1Out);
+        cachedNotesPath = path.join(path.dirname(match[1]), "notes#1.md");
+        return {
+          toolCalls: [
+            { id: "rf1", name: "read_file", arguments: JSON.stringify({ path: cachedNotesPath }) },
+            { id: "rf2", name: "read_file", arguments: JSON.stringify({ path: "src/index.ts" }) },
+          ],
+        };
+      }
+      return { content: "read ok" };
+    }
+    if (user === "delegate-with-collision") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "sub1")) {
+        return {
+          toolCalls: [
+            {
+              id: "sub1",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "Child", prompt: "child-load-col", agent: "explore" }),
+            },
+          ],
+        };
+      }
+      return { content: "parent done" };
+    }
+    if (user === "child-load-col") {
+      childPromptCaptured = body.messages[0].content;
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "cs1")) {
+        const pathMatch = /col-skill \(path: ([^)]+)\)/u.exec(childPromptCaptured);
+        return {
+          toolCalls: [
+            {
+              id: "cs1",
+              name: "skill",
+              arguments: JSON.stringify({
+                id: "col-skill",
+                ...(pathMatch ? { path: pathMatch[1] } : {}),
+              }),
+            },
+          ],
+        };
+      }
+      childSkillOutput = body.messages.find((m) => m.role === "tool" && m.tool_call_id === "cs1").content;
+      return { content: "child done" };
+    }
+    return { content: "ok" };
+  });
+
+  const originalReadFile = fsBuiltin.readFileSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const configuredSkills = [catalogUrl, ...(hasJunction ? [junctionLink] : [extraDir])];
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, {
+        skills: configuredSkills,
+        allowLocalWebRequests: true,
+      }),
+      store,
+    );
+
+    // Finding 10: Creating a session with skill disabled must NOT hit remote catalog servers.
+    const hitsBeforeDisabled = catalogHitCount;
+    await core.newSession(subWs, [], undefined, { disabledTools: ["skill"], persist: false });
+    assert.equal(catalogHitCount, hitsBeforeDisabled);
+
+    // Finding 6: Startup discovery must NOT read full ancestor or configured local skill bodies via readFileSync.
+    const fullReadSkillPaths = [];
+    fsBuiltin.readFileSync = (target, ...rest) => {
+      if (String(target).endsWith("SKILL.md")) fullReadSkillPaths.push(String(target));
+      return originalReadFile(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    const session = await core.newSession(subWs);
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    assert.deepEqual(fullReadSkillPaths, []);
+    assert.equal(session.discoveredSkills.find((s) => s.id === "anc-skill")?.body, "");
+    assert.equal(session.discoveredSkills.find((s) => s.id === "junc-skill")?.body, "");
+
+    // Finding 9: Configured Windows junction reloads cleanly via loadSkillsByPaths.
+    const juncSkillPath = path.join(hasJunction ? junctionLink : extraDir, "SKILL.md");
+    assert.equal(
+      loadSkillsByPaths(session.workspace.roots, [juncSkillPath], undefined, undefined, {
+        configuredSkills,
+        dataDir,
+      }).size,
+      1,
+    );
+
+    // Findings 1, 2, 8: Load remote skill with notes#1.md and asset.bin; verify binary fidelity and default-session read_file access to companion.
+    await core.prompt(session, { text: "load-and-read-companion" }, makeHost([]), new AbortController().signal);
+    const rf1Msg = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "rf1");
+    assert.ok(rf1Msg);
+    assert.match(rf1Msg.content, /HASH-FILENAME-CONTENT/u);
+    const cachedBinPath = path.join(path.dirname(cachedNotesPath), "asset.bin");
+    assert.deepEqual(fs.readFileSync(cachedBinPath), binaryPayload);
+
+    // Write access to cached skill dir must still be blocked in restricted mode.
+    assert.throws(() => session.workspace.resolve(cachedNotesPath, "write"), /outside the workspace roots/u);
+
+    // Finding 7: Subagent with colliding local+remote skill receives an invocable path and loads REMOTE-COL-BODY.
+    await core.prompt(session, { text: "delegate-with-collision" }, makeHost([]), new AbortController().signal);
+    assert.match(childSkillOutput, /REMOTE-COL-BODY/u);
+
+    // Finding 3 & 4: Mismatched name, manual-only lie, and cross-origin companion redirect are rejected cleanly.
+    const toolCtx = {
+      workspace: session.workspace,
+      config: makeConfig(model.baseUrl, dataDir, { skills: configuredSkills, allowLocalWebRequests: true }),
+      signal: new AbortController().signal,
+      loadedSkills: session.loadedSkills,
+      discoveredSkills: session.discoveredSkills,
+      remoteSkillCatalogs: session.remoteSkillCatalogs,
+    };
+    const mismatchRes = await executeTool("skill", { id: "listed-mismatch" }, toolCtx);
+    assert.equal(mismatchRes.isError, true);
+    assert.match(mismatchRes.output, /mismatched name/u);
+
+    const manualLieRes = await executeTool("skill", { id: "listed-manual-lie" }, toolCtx);
+    assert.equal(manualLieRes.isError, true);
+    assert.match(manualLieRes.output, /disable-model-invocation/u);
+
+    const redirectRes = await executeTool("skill", { id: "redirect-skill" }, toolCtx);
+    assert.equal(redirectRes.isError, true);
+    assert.match(redirectRes.output, /Blocked redirect|redirected outside/u);
+
+    // Finding 5: Removing the remote catalog from configuredSkills prevents cached remote skill from loading/reinjecting.
+    const cachedSkillPath = session.loadedSkills.find((s) => s.id === "col-skill").path;
+    assert.equal(
+      loadSkillsByPaths(session.workspace.roots, [cachedSkillPath], undefined, undefined, {
+        configuredSkills: [],
+        dataDir,
+      }).size,
+      0,
+    );
+  } finally {
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await new Promise((resolve) => evilServer.close(resolve));
+    await model.close();
+    removeDir(repo);
+    removeDir(extraDir);
+    removeDir(junctionParent);
+    removeDir(dataDir);
+  }
+});
+
+test("upward/configured/remote skill round-two regressions: atomic cache swap, UTF-16 SKILL.md reload, single-skill loadSkill, offline subagent cache load, junction-safe cache, personal symlink exclusion, read-only companion scope, and disabledTools preserved on fork", async (t) => {
+  const ws = tempDir("skills-r2-ws");
+  const cfgSkills = tempDir("skills-r2-cfg");
+  const fakeHome = tempDir("skills-r2-home");
+  const outsideTarget = tempDir("skills-r2-out");
+  const dataDir = tempDir("skills-r2-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(ws, ".agents/skills/local-ws/SKILL.md", "---\nname: local-ws\ndescription: Local.\n---\nLOCAL-WS-BODY\n");
+  writeFile(cfgSkills, "alpha/SKILL.md", "---\nname: alpha\ndescription: Alpha.\n---\nALPHA-BODY\n");
+  writeFile(cfgSkills, "beta/SKILL.md", "---\nname: beta\ndescription: Beta.\n---\nBETA-BODY\n");
+  writeFile(cfgSkills, "alpha/run.mjs", "console.log('should-not-run');\n");
+  writeFile(fakeHome, ".claude/skills/secret/SKILL.md", "---\nname: secret\ndescription: Personal claude.\n---\nCLAUDE-SECRET\n");
+
+  // Symlink SKILL.md inside configured dir pointing to ~/.claude/skills/secret/SKILL.md
+  fs.mkdirSync(path.join(cfgSkills, "sym-secret"), { recursive: true });
+  let hasSymlink = true;
+  try {
+    fs.symlinkSync(
+      path.join(fakeHome, ".claude/skills/secret/SKILL.md"),
+      path.join(cfgSkills, "sym-secret/SKILL.md"),
+      "file",
+    );
+  } catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") {
+      hasSymlink = false;
+      t.diagnostic("File symlink unavailable on this host");
+    } else {
+      throw error;
+    }
+  }
+
+  let catalogRev = 1;
+  let catalogOnline = true;
+  const catalogServer = http.createServer((req, res) => {
+    if (!catalogOnline) {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("offline");
+      return;
+    }
+    if (req.url === "/skills/index.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          skills: [
+            {
+              name: "utf16-skill",
+              description: "UTF-16 encoded skill.",
+              files: catalogRev === 1 ? ["SKILL.md", "old.txt"] : ["SKILL.md", "new.txt"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/skills/utf16-skill/SKILL.md") {
+      const md = `---\nname: utf16-skill\ndescription: UTF-16 encoded skill.\n---\nUTF16-BODY-REV-${catalogRev}\n`;
+      const bom = Buffer.from([0xff, 0xfe]);
+      res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-16le" });
+      res.end(Buffer.concat([bom, Buffer.from(md, "utf16le")]));
+      return;
+    }
+    if (req.url === "/skills/utf16-skill/old.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("OLD-COMPANION");
+      return;
+    }
+    if (req.url === "/skills/utf16-skill/new.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("NEW-COMPANION");
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogPort = catalogServer.address().port;
+  const catalogUrl = `http://127.0.0.1:${catalogPort}/skills/`;
+
+  let childOfflineOutput = "";
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "load-utf16") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "u1")) {
+        return { toolCalls: [{ id: "u1", name: "skill", arguments: JSON.stringify({ id: "utf16-skill" }) }] };
+      }
+      return { content: "loaded utf16" };
+    }
+    if (user === "delegate-offline") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "suboff")) {
+        return {
+          toolCalls: [
+            {
+              id: "suboff",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "OfflineChild", prompt: "child-load-utf16", agent: "explore" }),
+            },
+          ],
+        };
+      }
+      return { content: "parent done" };
+    }
+    if (user === "child-load-utf16") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "cu1")) {
+        return { toolCalls: [{ id: "cu1", name: "skill", arguments: JSON.stringify({ id: "utf16-skill" }) }] };
+      }
+      childOfflineOutput = body.messages.find((m) => m.role === "tool" && m.tool_call_id === "cu1").content;
+      return { content: "child done" };
+    }
+    return { content: "ok" };
+  });
+
+  const originalReadFile = fsBuiltin.readFileSync;
+  try {
+    // Finding 6: Configured dir symlink to ~/.claude/skills/secret/SKILL.md must be excluded from discoverSkills & loadSkill.
+    if (hasSymlink) {
+      const cfgDisc = discoverSkills([ws], fakeHome, { configuredSkills: [cfgSkills] });
+      assert.equal(cfgDisc.some((s) => s.id === "secret"), false);
+      assert.equal(loadSkill([ws], "secret", fakeHome, { configuredSkills: [cfgSkills] }), undefined);
+    }
+
+    // Finding 3: loadSkill("alpha") must NOT read beta's full body, and unknown id reads zero full bodies.
+    const readFullPaths = [];
+    fsBuiltin.readFileSync = (target, ...rest) => {
+      if (String(target).endsWith("SKILL.md")) readFullPaths.push(String(target));
+      return originalReadFile(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    const loadedAlpha = loadSkill([ws], "alpha", fakeHome, { configuredSkills: [cfgSkills] });
+    const loadedMissing = loadSkill([ws], "does-not-exist", fakeHome, { configuredSkills: [cfgSkills] });
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    assert.equal(loadedAlpha?.body.trim(), "ALPHA-BODY");
+    assert.equal(loadedMissing, undefined);
+    assert.equal(readFullPaths.some((p) => p.includes("alpha")), true);
+    assert.equal(readFullPaths.some((p) => p.includes("beta")), false);
+
+    // Finding 7: Companion read grant allows read_file (resolveReadableFile) ONLY, NOT workspace.resolve("read") (used by run_snippet).
+    const testWs = new Workspace(ws);
+    testWs.allowReadableSkillDir(path.join(cfgSkills, "alpha"));
+    const alphaScript = path.join(cfgSkills, "alpha/run.mjs");
+    assert.equal(testWs.resolveReadableFile(alphaScript), fs.realpathSync.native(alphaScript));
+    assert.throws(() => testWs.resolve(alphaScript, "read"), /outside the workspace roots/u);
+
+    // Finding 8: Forking a session with disabledTools: ["skill"] preserves disabledTools in the fork.
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { skills: [catalogUrl], allowLocalWebRequests: true }),
+      store,
+    );
+    const disabledSession = await core.newSession(ws, [], undefined, { disabledTools: ["skill"], persist: false });
+    const forkedDisabled = await core.forkSession(disabledSession, undefined, undefined, undefined, { persist: false, linkParent: false });
+    assert.deepEqual(forkedDisabled.disabledTools, ["skill"]);
+    assert.doesNotMatch(forkedDisabled.systemPrompt, /local-ws/u);
+
+    // Findings 1, 2, 4: UTF-16 SKILL.md caches as UTF-8, reloads cleanly via loadSkillsByPaths, purges removed companions on refresh, and works offline in subagents by ID.
+    const session = await core.newSession(ws);
+    await core.prompt(session, { text: "load-utf16" }, makeHost([]), new AbortController().signal);
+    const cachedPath = session.loadedSkills.find((s) => s.id === "utf16-skill").path;
+    const cachedDir = path.dirname(cachedPath);
+    assert.equal(fs.existsSync(path.join(cachedDir, "old.txt")), true);
+    const reloadedUtf16 = loadSkillsByPaths(session.workspace.roots, [cachedPath], undefined, undefined, {
+      configuredSkills: [catalogUrl],
+      dataDir,
+    }).get(cachedPath);
+    assert.equal(reloadedUtf16?.body.trim(), "UTF16-BODY-REV-1");
+
+    // Refresh to rev 2: atomic swap must remove old.txt and install new.txt + rev 2 SKILL.md.
+    catalogRev = 2;
+    const sessionRev2 = await core.newSession(ws);
+    await core.prompt(sessionRev2, { text: "load-utf16" }, makeHost([]), new AbortController().signal);
+    assert.equal(fs.existsSync(path.join(cachedDir, "old.txt")), false);
+    assert.equal(fs.existsSync(path.join(cachedDir, "new.txt")), true);
+    const reloadedRev2 = loadSkillsByPaths(sessionRev2.workspace.roots, [cachedPath], undefined, undefined, {
+      configuredSkills: [catalogUrl],
+      dataDir,
+    }).get(cachedPath);
+    assert.equal(reloadedRev2?.body.trim(), "UTF16-BODY-REV-2");
+
+    // Take catalog server offline: subagent inheriting loaded cached skill must be able to invoke skill("utf16-skill") by ID alone.
+    catalogOnline = false;
+    await core.prompt(sessionRev2, { text: "delegate-offline" }, makeHost([]), new AbortController().signal);
+    assert.match(childOfflineOutput, /UTF16-BODY-REV-2/u);
+
+    // Finding 5: Pre-existing junction at cacheParent must be rejected before writing outside cacheRoot.
+    const { downloadRemoteSkill, parseSkillFile, remoteSkillsCacheRoot, remoteCatalogHash } = await import("../dist/extensibility.js");
+    const badDataDir = tempDir("skills-r2-baddata");
+    try {
+      const badCacheRoot = remoteSkillsCacheRoot(badDataDir);
+      fs.mkdirSync(badCacheRoot, { recursive: true });
+      const badHashDir = path.join(badCacheRoot, remoteCatalogHash(catalogUrl));
+      let hasParentJunc = true;
+      try {
+        fs.symlinkSync(outsideTarget, badHashDir, "junction");
+      } catch (error) {
+        if (error.code === "EPERM" || error.code === "EACCES") {
+          hasParentJunc = false;
+        } else {
+          throw error;
+        }
+      }
+      if (hasParentJunc) {
+        catalogOnline = true;
+        await assert.rejects(
+          downloadRemoteSkill(sessionRev2.remoteSkillCatalogs[0], parseSkillFile, {
+            dataDir: badDataDir,
+            allowLocalWebRequests: true,
+          }),
+          /symbolic link|escaped cache root/u,
+        );
+        assert.equal(fs.existsSync(path.join(outsideTarget, "utf16-skill")), false);
+      }
+    } finally {
+      removeDir(badDataDir);
+    }
+  } finally {
+    fsBuiltin.readFileSync = originalReadFile;
+    syncBuiltinESMExports();
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await model.close();
+    removeDir(ws);
+    removeDir(cfgSkills);
+    removeDir(fakeHome);
+    removeDir(outsideTarget);
+    removeDir(dataDir);
+  }
+});
+
+test("upward/configured/remote skill round-three regressions: case-alias manifest protection, offline fallback with live index, UTF-8 expansion limit, catalog-only manual-only persistence, backup cleanup tolerance, and relative companion paths", async () => {
+  const ws = tempDir("skills-r3-ws");
+  const cfgDir = tempDir("skills-r3-cfg");
+  const dataDir = tempDir("skills-r3-data");
+  writeFile(ws, ".git/config", "");
+  writeFile(cfgDir, "comp-skill/SKILL.md", "---\nname: comp-skill\ndescription: Comp.\n---\nCOMP-BODY\n");
+  writeFile(cfgDir, "comp-skill/note.txt", "RELATIVE-COMPANION-OK\n");
+
+  let online = true;
+  // 280 KB Latin-1/Windows-1252 body of 0xE9 ('é') expands to ~560 KB in UTF-8 (> 512 KiB).
+  const latin1ExpandBody = Buffer.concat([
+    Buffer.from("---\nname: expand-skill\ndescription: Expands.\n---\n", "latin1"),
+    Buffer.alloc(280 * 1024, 0xe9),
+  ]);
+
+  const catalogServer = http.createServer((req, res) => {
+    if (!online) {
+      res.writeHead(503, { "Content-Type": "text/plain" });
+      res.end("offline");
+      return;
+    }
+    if (req.url === "/skills/index.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          skills: [
+            {
+              name: "alias-skill",
+              description: "Has case-alias skill.md in manifest.",
+              files: ["SKILL.md", "skill.md"],
+            },
+            {
+              name: "expand-skill",
+              description: "Expands past 512 KiB in UTF-8.",
+              files: ["SKILL.md"],
+            },
+            {
+              name: "cat-manual",
+              description: "Manual only in catalog.",
+              disableModelInvocation: true,
+              files: ["SKILL.md"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/skills/alias-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: alias-skill\ndescription: Valid.\n---\nVALID-ALIAS-BODY\n");
+      return;
+    }
+    if (req.url === "/skills/alias-skill/skill.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("POISONED-LOWERCASE-SKILL-MD\n");
+      return;
+    }
+    if (req.url === "/skills/expand-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown; charset=windows-1252" });
+      res.end(latin1ExpandBody);
+      return;
+    }
+    if (req.url === "/skills/cat-manual/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      // Intentionally omits disable-model-invocation in SKILL.md frontmatter.
+      res.end("---\nname: cat-manual\ndescription: No manual flag in markdown.\n---\nCAT-MANUAL-BODY\n");
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogUrl = `http://127.0.0.1:${catalogServer.address().port}/skills/`;
+
+  let offlineChildPrompt = "";
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "load-manual") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "cm1")) {
+        return { toolCalls: [{ id: "cm1", name: "skill", arguments: JSON.stringify({ id: "cat-manual" }) }] };
+      }
+      return { content: "loaded" };
+    }
+    if (user === "spawn-offline") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "so1")) {
+        return {
+          toolCalls: [
+            {
+              id: "so1",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "OfflineManualChild", prompt: "child-check", agent: "explore" }),
+            },
+          ],
+        };
+      }
+      return { content: "parent done" };
+    }
+    if (user === "child-check") {
+      offlineChildPrompt = body.messages[0].content;
+      return { content: "child done" };
+    }
+    return { content: "ok" };
+  });
+
+  const originalRmSync = fsBuiltin.rmSync;
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { skills: [catalogUrl], allowLocalWebRequests: true }),
+      store,
+    );
+    const session = await core.newSession(ws);
+
+    const makeCtx = () => ({
+      workspace: session.workspace,
+      config: makeConfig(model.baseUrl, dataDir, { skills: [catalogUrl], allowLocalWebRequests: true }),
+      signal: new AbortController().signal,
+      loadedSkills: session.loadedSkills,
+      discoveredSkills: session.discoveredSkills,
+      remoteSkillCatalogs: session.remoteSkillCatalogs,
+    });
+
+    // Finding 1: Manifest case-alias ("skill.md") is filtered out and never overwrites validated SKILL.md.
+    const aliasRes = await executeTool("skill", { id: "alias-skill" }, makeCtx());
+    assert.equal(aliasRes.isError, false);
+    assert.match(aliasRes.output, /VALID-ALIAS-BODY/u);
+    const aliasPath = aliasRes.rawOutput.path;
+    const reloadedAlias = loadSkillsByPaths(session.workspace.roots, [aliasPath], undefined, undefined, {
+      configuredSkills: [catalogUrl],
+      dataDir,
+    }).get(aliasPath);
+    assert.equal(reloadedAlias?.body.trim(), "VALID-ALIAS-BODY");
+
+    // Finding 5: Failure deleting backupDir after successful rename does NOT fail the skill call.
+    fsBuiltin.rmSync = (target, ...rest) => {
+      if (String(target).includes(".old-")) {
+        throw new Error("simulated backup cleanup EBUSY");
+      }
+      return originalRmSync(target, ...rest);
+    };
+    syncBuiltinESMExports();
+    const refreshWithCleanupError = await executeTool("skill", { id: "alias-skill" }, makeCtx());
+    fsBuiltin.rmSync = originalRmSync;
+    syncBuiltinESMExports();
+    assert.equal(refreshWithCleanupError.isError, false);
+    assert.match(refreshWithCleanupError.output, /VALID-ALIAS-BODY/u);
+
+    // Finding 3: 280 KB Windows-1252 SKILL.md expanding past 512 KiB in UTF-8 is rejected before publishing.
+    const expandRes = await executeTool("skill", { id: "expand-skill" }, makeCtx());
+    assert.equal(expandRes.isError, true);
+    assert.match(expandRes.output, /512 KiB/u);
+
+    // Finding 4: Catalog-only manual-only restriction is persisted in cached SKILL.md and shown to offline subagent.
+    await core.prompt(session, { text: "load-manual" }, makeHost([]), new AbortController().signal);
+    const manualCachedPath = session.loadedSkills.find((s) => s.id === "cat-manual").path;
+    const reloadedManual = loadSkillsByPaths(session.workspace.roots, [manualCachedPath], undefined, undefined, {
+      configuredSkills: [catalogUrl],
+      dataDir,
+    }).get(manualCachedPath);
+    assert.equal(reloadedManual?.disableModelInvocation, true);
+
+    // Finding 2: Even when session still holds remoteSkillCatalogs, taking server offline falls back to cached copy!
+    online = false;
+    const offlineWithIndex = await executeTool("skill", { id: "alias-skill" }, makeCtx());
+    assert.equal(offlineWithIndex.isError, false);
+    assert.match(offlineWithIndex.output, /VALID-ALIAS-BODY/u);
+
+    // Offline subagent receives [manual-only] marker for the catalog-only manual skill.
+    await core.prompt(session, { text: "spawn-offline" }, makeHost([]), new AbortController().signal);
+    assert.match(offlineChildPrompt, /Skills enabled for this session.*cat-manual \[manual-only\]/u);
+
+    // Finding 6: Companion read grant works with workspace-relative path as well as absolute path.
+    const relWs = new Workspace(ws);
+    relWs.allowReadableSkillDir(path.join(cfgDir, "comp-skill"));
+    const absNote = path.join(cfgDir, "comp-skill/note.txt");
+    const relNote = path.relative(relWs.cwd, absNote);
+    assert.equal(relWs.resolveReadableFile(relNote), fs.realpathSync.native(absNote));
+  } finally {
+    fsBuiltin.rmSync = originalRmSync;
+    syncBuiltinESMExports();
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await model.close();
+    removeDir(ws);
+    removeDir(cfgDir);
+    removeDir(dataDir);
+  }
+});
+
+test("remote skill cache fallback enforces typed transient errors, reachable omission removal, and updated manual-only flags", async () => {
+  const ws = tempDir("remote-skills-r4-ws");
+  const dataDir = tempDir("remote-skills-r4-data");
+  writeFile(ws, ".git/config", "");
+
+  let indexMode = "auto";
+  let fileStatus = 200;
+  const skillMarkdown = "---\nname: guarded-skill\ndescription: Auto in markdown.\n---\nGUARDED-BODY\n";
+  let fileBody = skillMarkdown;
+  const catalogServer = http.createServer((req, res) => {
+    if (req.url === "/skills/index.json") {
+      if (indexMode === "malformed") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{");
+        return;
+      }
+      if (indexMode === "offline") {
+        res.writeHead(503, { "Content-Type": "text/plain" });
+        res.end("service unavailable");
+        return;
+      }
+      if (indexMode === "forbidden") {
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end("forbidden");
+        return;
+      }
+      if (indexMode === "empty") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ skills: [] }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          skills: [
+            {
+              name: "guarded-skill",
+              description: "Guarded remote skill.",
+              disableModelInvocation: indexMode === "manual",
+              files: ["SKILL.md"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/skills/guarded-skill/SKILL.md") {
+      if (fileStatus !== 200) {
+        res.writeHead(fileStatus, { "Content-Type": "text/plain" });
+        res.end(`status ${fileStatus}`);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end(fileBody);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => catalogServer.listen(0, "127.0.0.1", resolve));
+  const catalogUrl = `http://127.0.0.1:${catalogServer.address().port}/skills/`;
+
+  let offlineSubagentPrompt = "";
+  const model = await startScriptedModel((body) => {
+    const user = lastUserText(body);
+    if (user === "load-initial") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "g1")) {
+        return { toolCalls: [{ id: "g1", name: "skill", arguments: JSON.stringify({ id: "guarded-skill" }) }] };
+      }
+      return { content: "loaded" };
+    }
+    if (user === "fallback-manual") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "g2")) {
+        return { toolCalls: [{ id: "g2", name: "skill", arguments: JSON.stringify({ id: "guarded-skill" }) }] };
+      }
+      return { content: "fallback-loaded" };
+    }
+    if (user === "spawn-offline-child") {
+      if (!body.messages.some((m) => m.role === "tool" && m.tool_call_id === "g3")) {
+        return {
+          toolCalls: [
+            {
+              id: "g3",
+              name: "subagent",
+              arguments: JSON.stringify({ description: "OfflineManualFallbackChild", prompt: "child-check", agent: "explore" }),
+            },
+          ],
+        };
+      }
+      return { content: "parent-done" };
+    }
+    if (user === "child-check") {
+      offlineSubagentPrompt = body.messages[0].content;
+      return { content: "child-done" };
+    }
+    return { content: "ok" };
+  });
+
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const cfg = makeConfig(model.baseUrl, dataDir, { skills: [catalogUrl], allowLocalWebRequests: true });
+    const core = new HarnessCore(cfg, store);
+
+    // 1. Cache the skill while it is automatic and healthy.
+    const s1 = await core.newSession(ws);
+    await core.prompt(s1, { text: "load-initial" }, makeHost([]), new AbortController().signal);
+    const cachedSkillPath = s1.loadedSkills.find((s) => s.id === "guarded-skill")?.path;
+    assert.ok(cachedSkillPath && fs.existsSync(cachedSkillPath));
+
+    const makeCtx = (session, overrideConfig = cfg) => ({
+      workspace: session.workspace,
+      config: overrideConfig,
+      signal: new AbortController().signal,
+      loadedSkills: session.loadedSkills,
+      discoveredSkills: session.discoveredSkills,
+      remoteSkillCatalogs: session.remoteSkillCatalogs,
+      remoteSkillCatalogStatus: session.remoteSkillCatalogStatus,
+    });
+
+    // A failed, non-transient index refresh must also remain in effect after compaction.
+    indexMode = "malformed";
+    const resumedAfterMalformedIndex = await core.loadSessionAsync(s1.id);
+    const { ContextUsageManager } = await import("../dist/agent/contextUsage.js");
+    new ContextUsageManager({ config: cfg }).recordCompaction(resumedAfterMalformedIndex, "manual", 0, []);
+    assert.equal(resumedAfterMalformedIndex.discoveredSkills.some((skill) => skill.id === "guarded-skill"), false);
+
+    // A file denial invalidates the cached copy and existing companion read grants.
+    assert.equal(s1.workspace.resolveReadableFile(cachedSkillPath), cachedSkillPath);
+    indexMode = "auto";
+    fileStatus = 403;
+    const forbiddenRes = await executeTool("skill", { id: "guarded-skill" }, makeCtx(s1));
+    assert.equal(forbiddenRes.isError, true);
+    assert.match(forbiddenRes.output, /403/u);
+
+    fileStatus = 410;
+    const goneRes = await executeTool("skill", { id: "guarded-skill" }, makeCtx(s1));
+    assert.equal(goneRes.isError, true);
+    assert.match(goneRes.output, /410/u);
+    assert.equal(
+      loadSkillsByPaths(s1.workspace.roots, [cachedSkillPath], undefined, undefined, {
+        configuredSkills: cfg.skills,
+        dataDir,
+      }).size,
+      0,
+    );
+    assert.throws(() => s1.workspace.resolveReadableFile(cachedSkillPath), /outside the workspace roots/u);
+
+    fileStatus = 200;
+    const localBlockedCfg = makeConfig(model.baseUrl, dataDir, {
+      skills: [catalogUrl],
+      allowLocalWebRequests: false,
+    });
+    const localBlockedRes = await executeTool("skill", { id: "guarded-skill" }, makeCtx(s1, localBlockedCfg));
+    assert.equal(localBlockedRes.isError, true);
+    assert.match(localBlockedRes.output, /Blocked web request/u);
+    const recovered = await executeTool("skill", { id: "guarded-skill" }, makeCtx(s1));
+    assert.equal(recovered.isError, false);
+    assert.equal(s1.workspace.resolveReadableFile(cachedSkillPath), cachedSkillPath);
+
+    // Removing the skill from a valid index bars both ID and path lookup.
+    indexMode = "empty";
+    const resumedAfterRemoval = await core.loadSessionAsync(s1.id);
+    const removedById = await executeTool("skill", { id: "guarded-skill" }, makeCtx(resumedAfterRemoval));
+    assert.equal(removedById.isError, true);
+    assert.match(removedById.output, /Unknown skill/u);
+    const removedByPath = await executeTool(
+      "skill",
+      { id: "guarded-skill", path: cachedSkillPath },
+      makeCtx(resumedAfterRemoval),
+    );
+    assert.equal(removedByPath.isError, true);
+    assert.match(removedByPath.output, /Unknown skill/u);
+
+    // The last successful index still rules out the removed skill during a later outage.
+    indexMode = "offline";
+    const resumedAfterRemovalAndOutage = await core.loadSessionAsync(s1.id);
+    const removedWhileOffline = await executeTool("skill", { id: "guarded-skill" }, makeCtx(resumedAfterRemovalAndOutage));
+    assert.equal(removedWhileOffline.isError, true);
+
+    // Explicit 403 on index.json also does not permit offline fallback.
+    indexMode = "forbidden";
+    const resumedAfterForbidden = await core.loadSessionAsync(s1.id);
+    const forbiddenIndexById = await executeTool("skill", { id: "guarded-skill" }, makeCtx(resumedAfterForbidden));
+    assert.equal(forbiddenIndexById.isError, true);
+    assert.match(forbiddenIndexById.output, /Unknown skill/u);
+
+    // A fresh index that lists the skill reauthorizes a healthy download.
+    indexMode = "auto";
+    const sRestored = await core.newSession(ws);
+    const restored = await executeTool("skill", { id: "guarded-skill" }, makeCtx(sRestored));
+    assert.equal(restored.isError, false);
+
+    // Transient 503 on index.json preserves offline cached access by ID for listed skills.
+    indexMode = "offline";
+    const resumedWhileOffline = await core.loadSessionAsync(s1.id);
+    const offlineById = await executeTool("skill", { id: "guarded-skill" }, makeCtx(resumedWhileOffline));
+    assert.equal(offlineById.isError, false);
+    assert.match(offlineById.output, /GUARDED-BODY/u);
+
+    // An automatic skill at the Markdown size limit still acquires a manual-only restriction.
+    fileBody = skillMarkdown + "x".repeat(512 * 1024 - Buffer.byteLength(skillMarkdown));
+    const fullSize = await executeTool("skill", { id: "guarded-skill" }, makeCtx(sRestored));
+    assert.equal(fullSize.isError, false);
+    assert.equal(fs.statSync(cachedSkillPath).size, 512 * 1024);
+    indexMode = "manual";
+    const sManual = await core.newSession(ws);
+    fileStatus = 503;
+    const fallbackManualRes = await executeTool("skill", { id: "guarded-skill" }, makeCtx(sManual));
+    assert.equal(fallbackManualRes.isError, false);
+    assert.match(fallbackManualRes.output, /GUARDED-BODY/u);
+    assert.equal(fallbackManualRes.rawOutput.disableModelInvocation, true);
+    const reloadedManual = loadSkillsByPaths(sManual.workspace.roots, [cachedSkillPath], undefined, undefined, {
+      configuredSkills: cfg.skills,
+      dataDir,
+    }).get(cachedSkillPath);
+    assert.equal(reloadedManual?.disableModelInvocation, true);
+    assert.equal(fs.statSync(cachedSkillPath).size, 512 * 1024);
+
+    // Use a smaller body for the model flow and verify the offline subagent sees the restriction.
+    fileStatus = 200;
+    fileBody = skillMarkdown;
+    assert.equal((await executeTool("skill", { id: "guarded-skill" }, makeCtx(sManual))).isError, false);
+    fileStatus = 503;
+    await core.prompt(sManual, { text: "fallback-manual" }, makeHost([]), new AbortController().signal);
+    indexMode = "offline";
+    await core.prompt(sManual, { text: "spawn-offline-child" }, makeHost([]), new AbortController().signal);
+    assert.match(offlineSubagentPrompt, /Skills enabled for this session.*guarded-skill \[manual-only\]/u);
+  } finally {
+    await new Promise((resolve) => catalogServer.close(resolve));
+    await model.close();
+    removeDir(ws);
     removeDir(dataDir);
   }
 });

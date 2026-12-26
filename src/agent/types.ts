@@ -1,6 +1,6 @@
 import type { HarnessConfig, ReasoningEffort } from "../config.js";
 import type { CompactionMetadata, LoadedSkillRef } from "../context.js";
-import type { HookDefinition, PluginTool, SkillInfo } from "../extensibility.js";
+import type { HookDefinition, PluginTool, RemoteSkillCatalogEntry, RemoteSkillCatalogOutcome, SkillInfo } from "../extensibility.js";
 import type { InstructionFile } from "../instructions.js";
 import { LlmError, isContextOverflowError, isOutputLimitError, type LlmToolCall } from "../llm.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
@@ -97,6 +97,8 @@ export interface SessionCheckpoint {
   title?: string;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
+  discoveredSkillPaths?: string[];
+  /** Legacy checkpoints saved full SkillInfo objects; kept optional for restore compatibility only. */
   discoveredSkills?: SkillInfo[];
   openingAmbientInstructions?: InstructionFile[];
   ambientInstructions?: InstructionFile[];
@@ -137,6 +139,7 @@ export interface ToolCallOutcome {
   instructionTargets?: string[];
   loadedInstructionPaths?: string[];
   discoveredInstructions?: Array<{ path: string; directory: string; text: string; content: string }>;
+  discoveredSkills?: SkillInfo[];
   skillOutputLength?: number;
 }
 
@@ -209,7 +212,10 @@ export interface AgentSession {
   gitPreviews?: Map<string, PendingGitPreview>;
   todos?: PlanItem[];
   loadedSkills?: LoadedSkillRef[];
+  startupSkillPaths?: string[];
   discoveredSkills?: SkillInfo[];
+  remoteSkillCatalogs?: RemoteSkillCatalogEntry[];
+  remoteSkillCatalogStatus?: Record<string, RemoteSkillCatalogOutcome>;
   parentSessionId?: string;
   subagentParentSessionId?: string;
   subagentState?: PersistedSubagentState;

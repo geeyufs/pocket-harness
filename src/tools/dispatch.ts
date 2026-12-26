@@ -1,5 +1,6 @@
+import * as path from "node:path";
 import { abortError, throwIfAborted } from "../abort.js";
-import { loadSkill, loadSkillsByPaths } from "../extensibility.js";
+import { canonicalSkillPathKey, downloadRemoteSkill, isCachedRemoteSkillPath, isSkillCatalogUrl, isTopLevelSkillPath, loadSkill, loadSkillsByPaths, parseSkillFile, remoteSkillCacheDir, skillPathKey } from "../extensibility.js";
 import type { ToolContext, ToolContent, ToolKind, ToolResult } from "../types.js";
 import { boundRawOutputText, errorMessage, parseArguments, readError, requiredString, stringArg, textContent, ToolInputError } from "./common.js";
 import { toolApplyPatch } from "./edit/patch.js";
@@ -13,6 +14,7 @@ import { toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput }
 import { toolRunScript, toolShell } from "./shell/script.js";
 import { toolInspectGit } from "./git/inspect.js";
 import { toolWebFetch } from "./web/fetch.js";
+import { isTransientWebError } from "./web/http.js";
 import { toolWebSearch } from "./web/search.js";
 
 export async function executeTool(
@@ -72,16 +74,247 @@ export async function executeTool(
       case "skill": {
         const id = requiredString(args, "id").trim();
         const skillPath = stringArg(args, "path", { optional: true });
+        const normalized = id.toLowerCase();
+        const skillOptions = {
+          ...(context.config?.skills === undefined ? {} : { configuredSkills: context.config.skills }),
+          ...(context.config?.dataDir === undefined ? {} : { dataDir: context.config.dataDir }),
+          ...(context.remoteSkillCatalogs === undefined
+            ? {}
+            : { remoteSkillCatalogs: context.remoteSkillCatalogs }),
+          ...(context.remoteSkillCatalogStatus === undefined
+            ? {}
+            : { remoteSkillCatalogStatus: context.remoteSkillCatalogStatus }),
+        };
+        const matchingSubfolderPaths = [
+          ...new Set(
+            (context.discoveredSkills ?? [])
+              .filter(
+                (entry) =>
+                  !isTopLevelSkillPath(context.workspace.roots, entry.path, undefined, skillOptions) &&
+                  (entry.id.toLowerCase() === normalized ||
+                    entry.name.toLowerCase() === normalized),
+              )
+              .map((entry) => entry.path),
+          ),
+        ];
+        const matchingRemoteCatalog = (context.remoteSkillCatalogs ?? []).find(
+          (entry) =>
+            entry.id.toLowerCase() === normalized || entry.name.toLowerCase() === normalized,
+        );
+        const downloadCatalogEntry = async (entry: NonNullable<typeof matchingRemoteCatalog>) => {
+          const dataDir = context.config?.dataDir;
+          if (dataDir === undefined || dataDir.length === 0) {
+            throw new Error(`Cannot cache remote skill "${entry.id}" without a configured dataDir.`);
+          }
+          try {
+            return await downloadRemoteSkill(entry, parseSkillFile, {
+              dataDir,
+              allowLocalWebRequests: context.config?.allowLocalWebRequests === true,
+              signal: context.signal,
+            });
+          } catch (error) {
+            // Fall back to an already-cached copy from this active catalog ONLY on typed
+            // transient transport/outage errors (never on 4xx denials, local-network blocks,
+            // redirect blocks, or validation failures).
+            if (isTransientWebError(error)) {
+              const cachedPath = path.join(
+                remoteSkillCacheDir(dataDir, entry.catalogUrl, entry.skillDirName),
+                "SKILL.md",
+              );
+              const cached = loadSkillsByPaths(
+                context.workspace.roots,
+                [cachedPath],
+                undefined,
+                undefined,
+                skillOptions,
+              ).get(cachedPath);
+              if (
+                cached !== undefined &&
+                (cached.id.toLowerCase() === entry.id.toLowerCase() ||
+                  cached.name.toLowerCase() === entry.name.toLowerCase())
+              ) {
+                return cached;
+              }
+            }
+            throw error;
+          }
+        };
         let skill;
         if (skillPath === undefined) {
-          skill = loadSkill(context.workspace.roots, id);
-        } else {
-          if (!(context.loadedSkills ?? []).some((entry) => entry.path === skillPath)) {
-            throw new Error("Skill path was not loaded in this session.");
+          const liveMatches = new Map<
+            string,
+            | { kind: "local"; skill: NonNullable<ReturnType<typeof loadSkill>> }
+            | { kind: "remote"; entry: NonNullable<typeof matchingRemoteCatalog> }
+          >();
+          const topLevelSkill = loadSkill(context.workspace.roots, id, undefined, skillOptions);
+          if (topLevelSkill !== undefined) {
+            liveMatches.set(canonicalSkillPathKey(topLevelSkill.path), {
+              kind: "local",
+              skill: topLevelSkill,
+            });
+          } else if (matchingRemoteCatalog !== undefined) {
+            liveMatches.set(matchingRemoteCatalog.virtualPath, {
+              kind: "remote",
+              entry: matchingRemoteCatalog,
+            });
+          } else if (
+            context.config?.dataDir !== undefined &&
+            context.remoteSkillCatalogStatus !== undefined
+          ) {
+            // When a remote catalog is transiently unavailable (offline), fall back to any valid
+            // cached remote skill already carried in discoveredSkills or loadedSkills (e.g. inherited
+            // by a subagent). Never fall back when the catalog was reachable and omitted the skill.
+            const cachedRemotePaths = [
+              ...new Set(
+                [...(context.discoveredSkills ?? []), ...(context.loadedSkills ?? [])]
+                  .filter(
+                    (entry) =>
+                      (entry.id.toLowerCase() === normalized ||
+                        ("name" in entry &&
+                          typeof entry.name === "string" &&
+                          entry.name.toLowerCase() === normalized)) &&
+                      isCachedRemoteSkillPath(
+                        entry.path,
+                        context.config.dataDir,
+                        context.config.skills,
+                        context.remoteSkillCatalogs,
+                        context.remoteSkillCatalogStatus,
+                      ),
+                  )
+                  .map((entry) => entry.path),
+              ),
+            ];
+            if (cachedRemotePaths.length > 0) {
+              const reloadedCached = loadSkillsByPaths(
+                context.workspace.roots,
+                cachedRemotePaths,
+                undefined,
+                undefined,
+                skillOptions,
+              );
+              for (const loaded of reloadedCached.values()) {
+                if (
+                  loaded.id.toLowerCase() === normalized ||
+                  loaded.name.toLowerCase() === normalized
+                ) {
+                  liveMatches.set(canonicalSkillPathKey(loaded.path), {
+                    kind: "local",
+                    skill: loaded,
+                  });
+                }
+              }
+            }
           }
-          skill = loadSkillsByPaths(context.workspace.roots, [skillPath]).get(skillPath);
-          if (skill !== undefined && skill.id.toLowerCase() !== id.toLowerCase()) {
-            throw new Error(`Skill at the requested path does not match id "${id}".`);
+          if (matchingSubfolderPaths.length > 0) {
+            const reloaded = loadSkillsByPaths(
+              context.workspace.roots,
+              matchingSubfolderPaths,
+              undefined,
+              undefined,
+              skillOptions,
+            );
+            for (const loaded of reloaded.values()) {
+              if (
+                loaded.id.toLowerCase() === normalized ||
+                loaded.name.toLowerCase() === normalized
+              ) {
+                liveMatches.set(canonicalSkillPathKey(loaded.path), {
+                  kind: "local",
+                  skill: loaded,
+                });
+              }
+            }
+          }
+          const matchedEntries = [...liveMatches.values()];
+          if (matchedEntries.length > 1) {
+            const paths = matchedEntries.map((m) =>
+              m.kind === "local" ? m.skill.path : m.entry.virtualPath,
+            );
+            throw new Error(
+              `Multiple discovered skills match "${id}". Pass path to choose one: ${paths.join(", ")}`,
+            );
+          }
+          const sole = matchedEntries[0];
+          if (sole !== undefined) {
+            skill = sole.kind === "local" ? sole.skill : await downloadCatalogEntry(sole.entry);
+          }
+        } else {
+          if (isSkillCatalogUrl(skillPath)) {
+            const remoteMatch = (context.remoteSkillCatalogs ?? []).find(
+              (entry) => entry.virtualPath === skillPath,
+            );
+            if (remoteMatch === undefined) {
+              throw new Error("Skill path was not loaded in this session (or discovered as a subfolder skill).");
+            }
+            if (
+              remoteMatch.id.toLowerCase() !== normalized &&
+              remoteMatch.name.toLowerCase() !== normalized
+            ) {
+              throw new Error(`Skill at the requested path does not match id "${id}".`);
+            }
+            skill = await downloadCatalogEntry(remoteMatch);
+          } else {
+            let knownPath =
+              (context.loadedSkills ?? []).some((entry) => entry.path === skillPath) ||
+              (context.discoveredSkills ?? []).some((entry) => entry.path === skillPath);
+            // Also accept a cached remote skill path if it matches an active remote catalog entry for this id.
+            if (!knownPath && context.config?.dataDir !== undefined) {
+              const requestedKey = skillPathKey(skillPath);
+              knownPath = (context.remoteSkillCatalogs ?? []).some((remote) => {
+                if (
+                  remote.id.toLowerCase() !== normalized &&
+                  remote.name.toLowerCase() !== normalized
+                ) {
+                  return false;
+                }
+                const expectedCachedPath = path.join(
+                  remoteSkillCacheDir(context.config.dataDir, remote.catalogUrl, remote.skillDirName),
+                  "SKILL.md",
+                );
+                return skillPathKey(expectedCachedPath) === requestedKey;
+              });
+            }
+            // Allow selecting a live top-level skill by path when it collides with a discovered subfolder skill.
+            if (!knownPath && matchingSubfolderPaths.length > 0) {
+              const topLevelSkill = loadSkill(context.workspace.roots, id, undefined, skillOptions);
+              if (
+                topLevelSkill !== undefined &&
+                skillPathKey(topLevelSkill.path) === skillPathKey(skillPath)
+              ) {
+                const reloadedSubfolders = loadSkillsByPaths(
+                  context.workspace.roots,
+                  matchingSubfolderPaths,
+                  undefined,
+                  undefined,
+                  skillOptions,
+                );
+                const hasSubfolderCollision = [...reloadedSubfolders.values()].some(
+                  (loaded) =>
+                    loaded.id.toLowerCase() === normalized ||
+                    loaded.name.toLowerCase() === normalized,
+                );
+                if (hasSubfolderCollision) {
+                  knownPath = true;
+                }
+              }
+            }
+            if (!knownPath) {
+              throw new Error("Skill path was not loaded in this session (or discovered as a subfolder skill).");
+            }
+            skill = loadSkillsByPaths(
+              context.workspace.roots,
+              [skillPath],
+              undefined,
+              undefined,
+              skillOptions,
+            ).get(skillPath);
+            if (
+              skill !== undefined &&
+              skill.id.toLowerCase() !== normalized &&
+              skill.name.toLowerCase() !== normalized
+            ) {
+              throw new Error(`Skill at the requested path does not match id "${id}".`);
+            }
           }
         }
         if (skill === undefined) {
@@ -95,6 +328,7 @@ export async function executeTool(
             id: skill.id,
             name: skill.name,
             path: skill.path,
+            disableModelInvocation: skill.disableModelInvocation,
             type: "text",
             text: boundRawOutputText(output),
           },

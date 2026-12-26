@@ -145,6 +145,9 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     instructions: pickStringList("instructions", raw, issues, [], {
       allowJsonString: true,
     }),
+    skills: pickStringList("skills", raw, issues, [], {
+      allowJsonString: true,
+    }),
     liveInstructionUpdates: pickBoolean("liveInstructionUpdates", raw, issues) ?? false,
     trustedExtensionDirs: pickStringList("trustedExtensionDirs", raw, issues, [], {
       allowJsonString: true,
@@ -260,6 +263,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `providerRouting:    ${config.providerRouting === undefined ? "(unset)" : Object.keys(config.providerRouting).join(", ") || "(empty object)"}`,
     `dataDir:            ${config.dataDir}`,
     `instructions:       ${config.instructions?.join(", ") || "(none)"}`,
+    `skills:             ${config.skills?.join(", ") || "(none)"}`,
     `liveInstructionUpdates: ${config.liveInstructionUpdates === true}`,
     `trustedExtensionDirs: ${config.trustedExtensionDirs?.join(", ") || "(none)"}`,
     `fullAccess:         ${config.fullAccess === true}`,

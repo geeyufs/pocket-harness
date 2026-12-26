@@ -164,6 +164,7 @@ export interface HarnessConfig {
   allowLocalWebRequests?: boolean;
   dataDir: string;
   instructions?: string[];
+  skills?: string[];
   liveInstructionUpdates?: boolean;
   trustedExtensionDirs?: string[];
   fullAccess?: boolean;

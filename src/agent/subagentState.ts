@@ -1,4 +1,5 @@
 import { abortError } from "../abort.js";
+import { mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo } from "../extensibility.js";
 import { applyEfficientModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import type { PersistedSubagentState, SessionSummary } from "../sessionStore.js";
 import { truncateMiddle } from "../tools.js";
@@ -237,6 +238,10 @@ export class SubagentStateManager {
           ...(loaded.remoteInstructionCache === undefined
             ? {}
             : { remoteInstructions: [...loaded.remoteInstructionCache.values()] }),
+          ...(childCfg.skills === undefined ? {} : { skills: childCfg.skills }),
+          ...(loaded.remoteSkillCatalogs === undefined
+            ? {}
+            : { remoteSkills: loaded.remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo) }),
           debug: this.rt.context.performanceLogger(childCfg),
           onInstructionPaths: (paths) => {
             loaded.instructionPaths = paths;
@@ -246,7 +251,8 @@ export class SubagentStateManager {
             loaded.ambientInstructions = files;
           },
           onSkills: (skills) => {
-            loaded.discoveredSkills = skills;
+            loaded.startupSkillPaths = skills.map((skill) => skill.path);
+            loaded.discoveredSkills = mergeDiscoveredSkills(skills, loaded.discoveredSkills ?? []);
           },
         });
         loaded.efficientModeInjected = effectiveEfficientMode;

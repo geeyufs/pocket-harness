@@ -388,7 +388,8 @@ export function serializeTranscriptLevel(
       (message.role === "user" &&
         message.origin === "tool" &&
         (Array.isArray(message.loadedInstructionPaths) ||
-          Array.isArray(message.removedInstructionPaths)))
+          Array.isArray(message.removedInstructionPaths) ||
+          Array.isArray(message.discoveredSkillPaths)))
     ) {
       continue;
     }

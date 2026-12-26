@@ -25,6 +25,8 @@ export interface BuildSystemPromptOptions {
   dataDir?: string;
   instructions?: readonly string[];
   remoteInstructions?: readonly InstructionFile[];
+  skills?: readonly string[];
+  remoteSkills?: readonly SkillInfo[];
   homeDir?: string;
   debug?: (message: string) => void;
   onInstructionPaths?: (paths: string[]) => void;
@@ -113,7 +115,14 @@ export function buildSystemPrompt(
   const disabledTools = new Set(options?.disabledTools ?? []);
   const scriptLanguages = disabledTools.has("run_snippet") ? [] : listAvailableScriptLanguages();
   const skillsStarted = performance.now();
-  const skills = disabledTools.has("skill") ? [] : discoverSkills(workspace.roots);
+  const skills = disabledTools.has("skill")
+    ? []
+    : discoverSkills(workspace.roots, options?.homeDir, {
+        metadataOnly: true,
+        ...(options?.skills === undefined ? {} : { configuredSkills: options.skills }),
+        ...(options?.dataDir === undefined ? {} : { dataDir: options.dataDir }),
+        ...(options?.remoteSkills === undefined ? {} : { remoteSkills: options.remoteSkills }),
+      });
   options?.onSkills?.(skills);
   options?.debug?.(`Performance: skill discovery count=${skills.length} duration_ms=${Math.round(performance.now() - skillsStarted)}`);
   const fullAccess = options?.fullAccess === true;

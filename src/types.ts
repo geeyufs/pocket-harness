@@ -1,4 +1,5 @@
 import type { HarnessConfig } from "./config/types.js";
+import type { RemoteSkillCatalogEntry, RemoteSkillCatalogOutcome } from "./extensibility/remoteSkills.js";
 import type { ShellJobManager } from "./tools/shell/jobs.js";
 import type { Workspace } from "./workspace.js";
 
@@ -46,6 +47,8 @@ export interface WireMessage {
   loadedInstructionPaths?: string[];
   /** Internal marker for instruction paths explicitly removed by a live update; never sent to a model provider. */
   removedInstructionPaths?: string[];
+  /** Internal provenance for subfolder skill index notes; never sent to a model provider. */
+  discoveredSkillPaths?: string[];
   /** Length of the original skill output, before hook text was appended. */
   skillOutputLength?: number;
   tool_calls?: WireToolCall[];
@@ -127,6 +130,9 @@ export interface ToolContext {
   commandSignal?: AbortSignal;
   shellOutputDirectory?: string;
   loadedSkills?: readonly { id: string; path: string }[];
+  discoveredSkills?: readonly { id: string; name: string; path: string }[];
+  remoteSkillCatalogs?: readonly RemoteSkillCatalogEntry[];
+  remoteSkillCatalogStatus?: Readonly<Record<string, RemoteSkillCatalogOutcome>>;
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
   commitFileEdit?: (paths: readonly string[], commit: () => Promise<void>) => Promise<void>;
   isWebSiteApproved?: (siteKey: string) => boolean;

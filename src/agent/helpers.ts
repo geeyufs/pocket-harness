@@ -28,6 +28,7 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
       session.loadedNestedInstructions === undefined
         ? undefined
         : new Map([...session.loadedNestedInstructions.entries()].map(([k, v]) => [k, { directory: v.directory, file: v.file === undefined ? undefined : { ...v.file } }])),
+    discoveredSkills: session.discoveredSkills?.map((skill) => ({ ...skill })),
     messages: [...session.messages],
     archivedMessages: [...session.archivedMessages],
     historySummary: session.historySummary,
@@ -65,6 +66,7 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
       session.openingAmbientInstructions = original.openingAmbientInstructions;
       session.ambientInstructions = original.ambientInstructions;
       session.loadedNestedInstructions = original.loadedNestedInstructions;
+      session.discoveredSkills = original.discoveredSkills;
       session.messages = original.messages;
       session.archivedMessages = original.archivedMessages;
       session.historySummary = original.historySummary;
@@ -454,6 +456,10 @@ export function repairWireMessages(messages: readonly WireMessage[]): {
     if (msg.removedInstructionPaths !== undefined &&
         (!Array.isArray(msg.removedInstructionPaths) || !msg.removedInstructionPaths.every((entry) => typeof entry === "string"))) {
       invalidKeys.push("removedInstructionPaths");
+    }
+    if (msg.discoveredSkillPaths !== undefined &&
+        (!Array.isArray(msg.discoveredSkillPaths) || !msg.discoveredSkillPaths.every((entry) => typeof entry === "string"))) {
+      invalidKeys.push("discoveredSkillPaths");
     }
     if (msg.skillOutputLength !== undefined && (!Number.isSafeInteger(msg.skillOutputLength) || msg.skillOutputLength < 0)) {
       invalidKeys.push("skillOutputLength");

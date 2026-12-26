@@ -48,6 +48,7 @@ export const ALL_CONFIG_KEYS = [
   "providerRouting",
   "dataDir",
   "instructions",
+  "skills",
   "liveInstructionUpdates",
   "trustedExtensionDirs",
   "fullAccess",
@@ -59,7 +60,7 @@ export const ALL_CONFIG_KEYS = [
 export const KNOWN_KEY_SET = new Set<string>(ALL_CONFIG_KEYS);
 
 const JSON_ONLY_KEYS = new Set<string>(["compactionModels", "modelRoles", "modelCatalog"]);
-const JSON_STRING_LIST_KEYS = new Set<string>(["instructions", "trustedExtensionDirs"]);
+const JSON_STRING_LIST_KEYS = new Set<string>(["instructions", "skills", "trustedExtensionDirs"]);
 
 const BOOLEAN_KEYS = new Set<string>([
   "autoCompact",
@@ -732,6 +733,7 @@ export function validateAndSanitizePatch(
 
   checkString("dataDir");
   checkStringList("instructions");
+  checkStringList("skills");
   checkBoolean("liveInstructionUpdates");
   checkStringList("trustedExtensionDirs");
   checkBoolean("fullAccess");

@@ -116,7 +116,7 @@ test("ACP startup and session operation timings cover successful and failed requ
     assert.match(log, /Performance: ACP session\/new finished status=failed duration_ms=\d+/u);
     assert.match(log, /Performance: ACP MCP connect .*status=completed duration_ms=\d+/u);
     assert.match(log, /Performance: ACP model catalog .*status=completed duration_ms=\d+/u);
-    assert.match(sessionsLog, /Performance: instruction discovery finished directories=\d+ files=\d+ duration_ms=\d+/u);
+    assert.match(sessionsLog, /Performance: instruction discovery finished directories=\d+ files=\d+ subfolders=\d+ duration_ms=\d+/u);
     assert.match(sessionsLog, /Performance: session setup finished .*duration_ms=\d+/u);
     assert.match(log, /Performance: model catalog fetch finished source=fallback .*duration_ms=\d+/u);
     assert.match(log, /Performance: ACP model catalog result .*source=fallback/u);

@@ -349,12 +349,12 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "skill",
       description:
-        "Load the full instructions of a discovered workspace or personal skill by id. To reload a skill already loaded in this session, provide its path as well. Load a skill before following its instructions. Only use a manual-only skill when the user explicitly asks for it.",
+        "Load the full instructions of a discovered workspace or personal skill by id. Provide path when disambiguating skills with the same id or reloading a skill already loaded in this session. Load a skill before following its instructions. Only use a manual-only skill when the user explicitly asks for it.",
       parameters: {
         type: "object",
         properties: {
           id: { type: "string", description: "Skill id from the available skills list." },
-          path: { type: "string", description: "Exact path of a skill already loaded in this session, when reloading it." },
+          path: { type: "string", description: "Exact path of a discovered or previously loaded skill, when disambiguating or reloading it." },
         },
         required: ["id"],
         additionalProperties: false,

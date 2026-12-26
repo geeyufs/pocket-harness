@@ -1,3 +1,5 @@
+import * as path from "node:path";
+import { discoverSkills, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo, skillPathKey } from "../extensibility.js";
 import { isDirectoryWithinWorkspace, renderInstructionUpdate, type InstructionFile } from "../instructions.js";
 import type { StoredCursor } from "../sessionStore.js";
 import type { AgentHost, WireMessage } from "../types.js";
@@ -30,6 +32,9 @@ export class CheckpointManager {
       ...(session.title === undefined ? {} : { title: session.title }),
       todos: (session.todos ?? []).map((todo) => ({ ...todo })),
       loadedSkills: (session.loadedSkills ?? []).map((skill) => ({ ...skill })),
+      ...(session.discoveredSkills === undefined
+        ? {}
+        : { discoveredSkillPaths: session.discoveredSkills.map((skill) => skill.path) }),
       ...(session.openingAmbientInstructions === undefined
         ? {}
         : { openingAmbientInstructions: session.openingAmbientInstructions.map((file) => ({ ...file })) }),
@@ -64,6 +69,66 @@ export class CheckpointManager {
     session.title = checkpoint.title;
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
+    // Always rebuild discoveredSkills for the active workspace so pre-upgrade cursors
+    // drop post-cursor discoveries and cross-workspace cursor forks never retain foreign skills.
+    if (session.workspace !== undefined) {
+      const sessionCfg = this.rt.context.configForSession(session);
+      const skillOpts = {
+        ...(sessionCfg.skills === undefined ? {} : { configuredSkills: sessionCfg.skills }),
+        dataDir: sessionCfg.dataDir,
+        ...(session.remoteSkillCatalogs === undefined
+          ? {}
+          : {
+              remoteSkills: session.remoteSkillCatalogs.map(remoteSkillToCatalogSkillInfo),
+              remoteSkillCatalogs: session.remoteSkillCatalogs,
+            }),
+        ...(session.remoteSkillCatalogStatus === undefined
+          ? {}
+          : { remoteSkillCatalogStatus: session.remoteSkillCatalogStatus }),
+      };
+      const startupSet = new Set((session.startupSkillPaths ?? []).map(skillPathKey));
+      const startupSkills =
+        startupSet.size > 0
+          ? (session.discoveredSkills ?? []).filter((skill) => startupSet.has(skillPathKey(skill.path)))
+          : discoverSkills(session.workspace.roots, undefined, skillOpts);
+      const candidatePaths = new Set<string>();
+      for (const p of checkpoint.discoveredSkillPaths ?? []) {
+        if (typeof p === "string") candidatePaths.add(p);
+      }
+      for (const skill of checkpoint.discoveredSkills ?? []) {
+        if (typeof skill?.path === "string") candidatePaths.add(skill.path);
+      }
+      for (const message of session.messages) {
+        if (Array.isArray(message?.discoveredSkillPaths)) {
+          for (const p of message.discoveredSkillPaths) {
+            if (typeof p === "string") candidatePaths.add(p);
+          }
+        }
+      }
+      for (const loaded of session.loadedSkills ?? []) {
+        if (typeof loaded?.path === "string") candidatePaths.add(loaded.path);
+      }
+      const validByPath = loadSkillsByPaths(
+        session.workspace.roots,
+        [...candidatePaths],
+        undefined,
+        undefined,
+        { metadataOnly: true, ...skillOpts },
+      );
+      const mergedRestoredSkills = mergeDiscoveredSkills(startupSkills, [...validByPath.values()]);
+      session.messages = filterSkillDiscoveryMessages(
+        session.messages,
+        validByPath,
+        session.workspace.cwd,
+        mergedRestoredSkills,
+      ).messages;
+      session.discoveredSkills = mergedRestoredSkills;
+      session.workspace.setReadableSkillDirs(
+        (session.loadedSkills ?? [])
+          .filter((loaded) => validByPath.has(loaded.path))
+          .map((loaded) => path.dirname(loaded.path)),
+      );
+    }
     // Always preserve the session's active workspace systemPrompt and settings (such as efficientMode
     // and destination workspace rules on cursor-based forks). Align ambientInstructions to what the
     // model actually sees after restoring checkpoint.messages.

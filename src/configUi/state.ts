@@ -249,6 +249,7 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
       typeof sanitized.allowLocalWebRequests === "boolean" ? sanitized.allowLocalWebRequests : false,
     dataDir: typeof sanitized.dataDir === "string" ? sanitized.dataDir : resolveDefaultDataDir(),
     ...(Array.isArray(sanitized.instructions) ? { instructions: sanitized.instructions as string[] } : {}),
+    ...(Array.isArray(sanitized.skills) ? { skills: sanitized.skills as string[] } : {}),
     liveInstructionUpdates:
       typeof sanitized.liveInstructionUpdates === "boolean" ? sanitized.liveInstructionUpdates : false,
     fullAccess: typeof sanitized.fullAccess === "boolean" ? sanitized.fullAccess : false,

@@ -230,9 +230,17 @@ export function availableCommandsForSession(session: AgentSession): acp.Availabl
     });
   }
   if (!(session.disabledTools ?? []).includes("skill")) {
-    const skills = session.discoveredSkills ?? discoverSkills(session.workspace.roots);
+    const skills =
+      session.discoveredSkills ??
+      discoverSkills(session.workspace.roots, undefined, {
+        ...(session.config?.skills === undefined ? {} : { configuredSkills: session.config.skills }),
+        ...(session.config?.dataDir === undefined ? {} : { dataDir: session.config.dataDir }),
+      });
     for (const skill of skills) {
-      commands.push({ name: `$${skill.id}`, description: skill.description });
+      const cmdName = `$${skill.id}`;
+      if (reserved.has(cmdName)) continue;
+      reserved.add(cmdName);
+      commands.push({ name: cmdName, description: skill.description });
     }
   }
   return commands;

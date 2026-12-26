@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import type { HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
-import { loadSkillsByPaths, type SkillInfo } from "../extensibility.js";
+import { loadSkillsByPaths, mergeDiscoveredSkills, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { extractLoadedNestedInstructions } from "./sessions.js";
 import { addTokenUsage } from "../llm.js";
 import { writeSessionsLog } from "../debugLog.js";
@@ -187,6 +187,7 @@ export class ContextUsageManager {
       ) {
         skills = [];
       } else {
+        const sessionCfgForSkills = this.configForSession(session);
         const byPath =
           session.workspace === undefined
             ? new Map<string, SkillInfo>()
@@ -194,6 +195,19 @@ export class ContextUsageManager {
                 session.workspace.roots,
                 session.loadedSkills.map((ref) => ref.path),
                 this.rt.skillFileCache,
+                undefined,
+                {
+                  ...(sessionCfgForSkills.skills === undefined
+                    ? {}
+                    : { configuredSkills: sessionCfgForSkills.skills }),
+                  dataDir: sessionCfgForSkills.dataDir,
+                  ...(session.remoteSkillCatalogs === undefined
+                    ? {}
+                    : { remoteSkillCatalogs: session.remoteSkillCatalogs }),
+                  ...(session.remoteSkillCatalogStatus === undefined
+                    ? {}
+                    : { remoteSkillCatalogStatus: session.remoteSkillCatalogStatus }),
+                },
               );
         const recentSkillOutputs = this.skillsPresentInMessages(session.messages);
         skills = session.loadedSkills.map((ref) => {
@@ -279,6 +293,7 @@ export class ContextUsageManager {
     const existingIndex = current.findIndex((entry) => entry.path === resolvedPath);
     if (existingIndex >= 0) current.splice(existingIndex, 1);
     current.push({ id, path: resolvedPath });
+    session.workspace?.allowReadableSkillDir(path.dirname(resolvedPath));
   }
 
   recordCompaction(
@@ -302,6 +317,49 @@ export class ContextUsageManager {
         session.messages,
         session.workspace,
       );
+      // Keep live discoveredSkills consistent with resume and fork after compaction:
+      // retain startup skills, skills still announced in surviving messages, and loadedSkills.
+      const startupSet = new Set((session.startupSkillPaths ?? []).map(skillPathKey));
+      const startupSkills = (session.discoveredSkills ?? []).filter((skill) =>
+        startupSet.has(skillPathKey(skill.path)),
+      );
+      const activePaths = new Set<string>();
+      for (const message of session.messages) {
+        if (Array.isArray(message?.discoveredSkillPaths)) {
+          for (const p of message.discoveredSkillPaths) {
+            if (typeof p === "string") activePaths.add(p);
+          }
+        }
+      }
+      for (const loaded of session.loadedSkills ?? []) {
+        if (typeof loaded?.path === "string") activePaths.add(loaded.path);
+      }
+      const sessionCfgForCompaction = this.configForSession(session);
+      const activeExtra =
+        activePaths.size > 0
+          ? [
+              ...loadSkillsByPaths(
+                session.workspace.roots,
+                [...activePaths],
+                undefined,
+                undefined,
+                {
+                  metadataOnly: true,
+                  ...(sessionCfgForCompaction.skills === undefined
+                    ? {}
+                    : { configuredSkills: sessionCfgForCompaction.skills }),
+                  dataDir: sessionCfgForCompaction.dataDir,
+                  ...(session.remoteSkillCatalogs === undefined
+                    ? {}
+                    : { remoteSkillCatalogs: session.remoteSkillCatalogs }),
+                  ...(session.remoteSkillCatalogStatus === undefined
+                    ? {}
+                    : { remoteSkillCatalogStatus: session.remoteSkillCatalogStatus }),
+                },
+              ).values(),
+            ]
+          : [];
+      session.discoveredSkills = mergeDiscoveredSkills(startupSkills, activeExtra);
     }
 
     const finalKept = session.messages;

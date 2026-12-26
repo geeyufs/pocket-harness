@@ -632,6 +632,11 @@ export class ToolRunnerManager {
         ...(preSpawnAbort === undefined ? {} : { commandSignal: preSpawnAbort.signal }),
         shellOutputDirectory: usesSavedShellOutput ? this.rt.store.shellOutputDirectory(session.id) : undefined,
         loadedSkills: session.loadedSkills ?? [],
+        discoveredSkills: session.discoveredSkills ?? [],
+        remoteSkillCatalogs: session.remoteSkillCatalogs ?? [],
+        ...(session.remoteSkillCatalogStatus === undefined
+          ? {}
+          : { remoteSkillCatalogStatus: session.remoteSkillCatalogStatus }),
         onOutput: (stream, text) => {
           let offset = 0;
           while (offset < text.length) {

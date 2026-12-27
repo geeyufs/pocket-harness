@@ -3706,6 +3706,42 @@ test("ACP Full Access glob deletion requires fresh model confirmation for files 
   assert.ok(!client.incomingRequests.some((request) => ["elicitation/create", "session/request_permission"].includes(request.method)));
 });
 
+test("ACP Full Access glob deletion includes ignored folders only with a matching preview", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "full_access");
+  const visible = path.join(workspace, "cache-visible");
+  const ignored = path.join(workspace, "cache-ignored");
+  for (const folder of [visible, ignored]) {
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "data.txt"), "cached content");
+  }
+  fs.writeFileSync(path.join(workspace, ".gitignore"), "/cache-ignored/\n");
+  const run = async (text, args = {}) => {
+    await prompt(text, [["delete_file", { pattern: "cache-*/", ...args }]]);
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  };
+
+  const preview = await run("Preview visible caches");
+  assert.match(preview, /"cache-visible"/);
+  assert.doesNotMatch(preview, /"cache-ignored"/);
+  const expanded = await run("Include ignored caches with the earlier preview", {
+    include_ignored: true, preview_id: deletePreviewId(preview),
+  });
+  assert.match(expanded, /previous delete preview is no longer valid/);
+  assert.match(expanded, /"cache-ignored"/);
+  assert.match(expanded, /can match Git-ignored paths/);
+  assert.equal(fs.existsSync(visible), true);
+  assert.equal(fs.existsSync(ignored), true);
+
+  const output = await run("Confirm visible and ignored cache deletion", {
+    include_ignored: true, preview_id: deletePreviewId(expanded),
+  });
+  assert.match(output, /Deleted 2 folder/);
+  assert.equal(fs.existsSync(visible), false);
+  assert.equal(fs.existsSync(ignored), false);
+  assert.ok(!client.incomingRequests.some((request) => ["elicitation/create", "session/request_permission"].includes(request.method)));
+});
+
 test("ACP protected literal folders require model confirmation for nested Git metadata and workspace roots", async (t) => {
   const { workspace, client, prompt, set, model } = await issueSession(t);
   await set("access_mode", "full_access");

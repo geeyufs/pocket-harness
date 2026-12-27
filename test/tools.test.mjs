@@ -91,6 +91,8 @@ test("file operations reject unsafe paths and refuse incomplete or unconfirmed g
   assert.match((await run("copy_file", { source: "keep.txt", destination: outsideFile, overwrite: true })).output, /outside the workspace/);
   assert.match((await run("copy_file", { source: "keep.txt", destination: "./keep.txt", overwrite: true })).output, /same file/);
   assert.match((await run("delete_file", { path: "keep.txt", pattern: "*.txt" })).output, /exactly one/);
+  assert.match((await run("delete_file", { path: "keep.txt", include_ignored: true })).output, /requires "pattern"/);
+  assert.match((await run("delete_file", { pattern: "*.txt", include_ignored: "true" })).output, /must be a boolean/);
   for (const pattern of ["", "../*.txt", "nested\\..\\*.txt"]) {
     assert.match((await run("delete_file", { pattern })).output, /workspace-relative/);
   }

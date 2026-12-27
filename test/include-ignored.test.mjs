@@ -265,7 +265,7 @@ test("pagination carries include_ignored and include_noisy forward and rejects m
   assert.match(badSearch.output, /cursor does not match/i);
 });
 
-test("include_ignored preserves workspace boundaries and does not alter glob deletion ignore or confirmation behavior", async (t) => {
+test("include_ignored keeps workspace and Git metadata boundaries for search and deletion", async (t) => {
   const root = tempDir("boundary");
   const outside = tempDir("outside");
   t.after(() => {
@@ -306,6 +306,15 @@ test("include_ignored preserves workspace boundaries and does not alter glob del
   assert.match(directDelete.output, /Nothing deleted.*preview_id/);
   assert.equal(fs.existsSync(path.join(root, "ignored/keep-me.tmp")), true);
   assert.equal(fs.existsSync(path.join(root, "tracked.tmp")), true);
+  const sameMatches = await executeTool("delete_file", { pattern: "tracked.tmp" }, context);
+  const changedOption = await executeTool("delete_file", {
+    pattern: "tracked.tmp", include_ignored: true, preview_id: sameMatches.rawOutput.preview_id,
+  }, context);
+  assert.match(changedOption.output, /previous delete preview is no longer valid/);
+  assert.notEqual(changedOption.rawOutput.preview_id, sameMatches.rawOutput.preview_id);
+  const narrowDelete = await executeTool("delete_file", { pattern: "ignored/*.tmp", include_ignored: true }, context);
+  assert.deepEqual(narrowDelete.rawOutput.paths, [path.join(context.workspace.cwd, "ignored", "keep-me.tmp")]);
+  assert.match(narrowDelete.output, /Nothing deleted.*preview_id/);
 
   // Direct path inside an ignored directory and type: "dirs" with include_ignored: true
   const directGlob = await executeTool(
@@ -326,6 +335,12 @@ test("include_ignored preserves workspace boundaries and does not alter glob del
 
   // Explicit .git directory start path is still skipped even with include_ignored: true
   writeFile(root, ".git/config", "GIT_INTERNAL_SECRET\n");
+  writeFile(root, ".git/protected.tmp", "keep\n");
+  const gitDelete = await executeTool("delete_file", { pattern: ".git/*.tmp", include_ignored: true }, context);
+  assert.deepEqual(gitDelete.rawOutput.paths, []);
+  const broadDelete = await executeTool("delete_file", { pattern: "**/*.tmp", include_ignored: true }, context);
+  assert.deepEqual(broadDelete.rawOutput.paths.map((p) => path.relative(root, p).replace(/\\/g, "/")), ["ignored/keep-me.tmp", "tracked.tmp"]);
+  assert.equal(fs.existsSync(path.join(root, ".git/protected.tmp")), true);
   const gitDirGlob = await executeTool("glob", { pattern: "**/*", path: ".git", include_ignored: true }, context);
   assert.equal(gitDirGlob.isError, false);
   assert.deepEqual(gitDirGlob.rawOutput.files, []);

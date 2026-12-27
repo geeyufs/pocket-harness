@@ -258,6 +258,7 @@ export function describeFileOperation(
   if (name === "delete_file") {
     const input = stringArg(args, "path", { optional: true });
     const pattern = stringArg(args, "pattern", { optional: true });
+    const includeIgnored = booleanArg(args, "include_ignored");
     if ((input === undefined) === (pattern === undefined)) {
       throw new ToolInputError('Supply exactly one of "path" or "pattern".');
     }
@@ -269,9 +270,11 @@ export function describeFileOperation(
       }
       return {
         name, kind: "edit", title: "Delete files or folders matching glob",
-        rawInput: { pattern }, requiresPermission: true,
+        rawInput: { pattern, ...(includeIgnored === undefined ? {} : { include_ignored: includeIgnored }) },
+        requiresPermission: true,
       };
     }
+    if (includeIgnored !== undefined) throw new ToolInputError('Argument "include_ignored" requires "pattern".');
     const target = resolveOperationPath(workspace, input!, "write");
     return {
       name, kind: "edit", title: `Delete ${JSON.stringify(workspace.display(target))}`,
@@ -397,7 +400,12 @@ function verifyDeleteEntry(workspace: Workspace, entry: DeleteEntry, phase: "sna
 export async function prepareFileDeletion(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const { workspace, signal } = context;
   const descriptor = describeFileOperation("delete_file", args, workspace);
-  const { path: literal, pattern } = descriptor.rawInput as { path?: string; pattern?: string };
+  const deleteInput = descriptor.rawInput as {
+    path?: string;
+    pattern?: string;
+    include_ignored?: boolean;
+  };
+  const { path: literal, pattern, include_ignored: includeIgnored = false } = deleteInput;
   const suppliedPreview = stringArg(args, "preview_id", { optional: true });
   const throughGitPath = typeof args.path === "string" && isGitMetadataPath(path.resolve(workspace.cwd, args.path));
   const targets: DeleteEntry[] = [];
@@ -412,6 +420,7 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
     const state: GitIgnoreWalkState = { truncated: false };
     for await (const entry of walkGitIgnoredFiles(start, {
       root: workspace.cwd,
+      includeIgnored,
       entryTypes: foldersOnly ? "dirs" : "all",
       fileFilter: (entry) => !isGitMetadataPath(entry.relativePath, "/") && matcher.test(entry.relativePath),
       shouldDescend: (relativePath) => !isGitMetadataPath(relativePath, "/") && !matcher.test(relativePath),
@@ -475,17 +484,18 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
   const list = lines.join("\n");
   if (pattern !== undefined) {
     descriptor.title = `Delete ${counts || "matches"} matching ${JSON.stringify(pattern)}`;
-    descriptor.rawInput = { pattern, paths };
+    descriptor.rawInput = { ...deleteInput, paths };
     descriptor.locations = paths.flatMap(locationsFor);
   }
   descriptor.requiresPermission = paths.length > 0;
-  const preview = `Permanently delete ${counts}?\n\n${list}`;
+  const ignoreNote = includeIgnored ? "\nThe pattern can match Git-ignored paths." : "";
+  const preview = `Permanently delete ${counts}?${ignoreNote}\n\n${list}`;
   if (requiresConfirmation) {
     if (preview.length > MAX_DELETE_PREVIEW_CHARS) {
       throw new ToolInputError("Delete list is too long to preview. Use a narrower pattern.");
     }
     // The confirmation is valid only for this request and the snapshot the model reviewed.
-    const hash = createHash("sha256").update(JSON.stringify([DELETE_PREVIEW_SALT, workspace.cwd, literal, pattern]));
+    const hash = createHash("sha256").update(JSON.stringify([DELETE_PREVIEW_SALT, workspace.cwd, literal, pattern, includeIgnored]));
     for (const entries of groups) {
       for (const { path: entryPath, stat } of entries) {
         const identity = [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].map(String);

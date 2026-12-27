@@ -157,7 +157,15 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
       });
       assert.equal(invalid.status, 400);
     }
-    for (const values of [{ gitBackups: "sometimes" }, { gitBackupMaxMb: 0 }, { gitBackupMaxMb: 1e20 }, { gitBackupRetention: 1.5 }]) {
+    for (const values of [
+      { gitBackups: "sometimes" },
+      { gitBackupTimed: "sometimes" },
+      { gitBackupIntervalMinutes: 0 },
+      { gitBackupIntervalMinutes: 1.5 },
+      { gitBackupMaxMb: 0 },
+      { gitBackupMaxMb: 1e20 },
+      { gitBackupRetention: 1.5 },
+    ]) {
       const invalid = await apiFetch(server, "/api/config", {
         method: "POST", body: JSON.stringify({ scope: "personal", values }),
       });
@@ -215,6 +223,8 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
           extraHeaders: '{"X-App": "pocket"}',
           debug: true,
           gitBackups: false,
+          gitBackupTimed: true,
+          gitBackupIntervalMinutes: "30",
           gitBackupMaxMb: "750",
           gitBackupRetention: "3",
         },
@@ -225,7 +235,10 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
 
     const onDisk = JSON.parse(fs.readFileSync(personalPath, "utf8"));
     assert.equal(onDisk.customNote, "keep-me");
-    assert.deepEqual([onDisk.gitBackups, onDisk.gitBackupMaxMb, onDisk.gitBackupRetention], [false, 750, 3]);
+    assert.deepEqual(
+      [onDisk.gitBackups, onDisk.gitBackupTimed, onDisk.gitBackupIntervalMinutes, onDisk.gitBackupMaxMb, onDisk.gitBackupRetention],
+      [false, true, 30, 750, 3],
+    );
     assert.equal(onDisk.baseUrl, "https://api.example.com/v1");
     assert.equal(onDisk.apiKey, "sk-test-123");
     assert.equal(onDisk.model, "gpt-test");

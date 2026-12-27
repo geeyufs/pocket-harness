@@ -10,7 +10,7 @@ import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.
 import { detectImageMimeType, readBoundedFileBuffer } from "../tools/read/common.js";
 import { TurnFileRecorder } from "../turnFiles.js";
 import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
-import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction } from "./gitBackupFlow.js";
+import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction, startTimedGitBackup } from "./gitBackupFlow.js";
 import { matchRecycleBinCommand, runRecycleBinCommand } from "./recycleBinFlow.js";
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
 import { base64DecodedBytes, cleanupTempSessionImages, DROPPED_IMAGE_HISTORY_NOTICE, formatImageHandoffNote, linkOrAllowExternalImageFile, saveTempSessionImage } from "./oversizedImages.js";
@@ -25,6 +25,7 @@ export type PreparedPromptTurn =
       sessionCfg: HarnessConfig;
       turnFiles: TurnFileRecorder;
       promptCancelled: () => boolean;
+      stopTimedGitBackup: () => Promise<void>;
       firstTitle?: SessionTitleInput;
     };
 
@@ -95,6 +96,8 @@ export async function preparePromptTurn(
     | { kind: "handoff"; text: string };
   const createdTempFiles: string[] = [];
   let committedTempFiles = false;
+  let stopTimedGitBackup: (() => Promise<void>) | undefined;
+  let handedOffTimedBackup = false;
   try {
   let processedPromptImages: ProcessedPromptImage[] = [];
   let compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
@@ -267,6 +270,7 @@ export async function preparePromptTurn(
 
   await backupGitBeforeTurn(rt, session, host, signal);
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+  stopTimedGitBackup = startTimedGitBackup(rt, session, host, signal);
   await rt.subagentState.loadStoredSubagents(session);
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
 
@@ -451,8 +455,19 @@ export async function preparePromptTurn(
     if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   }
 
-  return { kind: "ready", sessionCfg, turnFiles, promptCancelled, firstTitle };
+  handedOffTimedBackup = true;
+  return {
+    kind: "ready",
+    sessionCfg,
+    turnFiles,
+    promptCancelled,
+    stopTimedGitBackup: stopTimedGitBackup ?? (async () => {}),
+    firstTitle,
+  };
   } finally {
+    if (!handedOffTimedBackup && stopTimedGitBackup !== undefined) {
+      await stopTimedGitBackup();
+    }
     if (!committedTempFiles && createdTempFiles.length > 0) {
       await cleanupTempSessionImages(createdTempFiles);
     }

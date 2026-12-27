@@ -2,7 +2,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
 import { isNoConfigEnv, projectRoot, userConfigDir } from "../config.js";
-import { BYTES_PER_MB, DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, MAX_GIT_BACKUP_MB } from "../config/types.js";
+import {
+  BYTES_PER_MB,
+  DEFAULT_GIT_BACKUP_INTERVAL_MINUTES,
+  DEFAULT_GIT_BACKUP_MAX_MB,
+  DEFAULT_GIT_BACKUP_RETENTION,
+  MAX_GIT_BACKUP_MB,
+  MAX_TIMER_DELAY_MS,
+} from "../config/types.js";
 import { acquireBakeryLock } from "../fileLock.js";
 import { GIT_BACKUP_ID } from "../gitBackups/id.js";
 import { findGitBackupProject, GitBackupTooLarge, type GitBackup, type RecoveryBackup, type RestoreScope } from "../gitBackups/store.js";
@@ -137,6 +144,83 @@ export async function backupGitBeforeTurn(rt: AgentRuntime, session: AgentSessio
   } catch (error) {
     if (!signal.aborted) await notice(`Git backup could not be completed. ${errorMessage(error)}`);
   }
+}
+
+async function backupGitSilently(rt: AgentRuntime, session: AgentSession, host: AgentHost, signal: AbortSignal): Promise<void> {
+  const config = rt.context.configForSession(session);
+  if (config.gitBackups === false || config.gitBackupTimed !== true || session.subagentParentSessionId !== undefined) return;
+  try {
+    const project = await findGitBackupProject(session.workspace, config.dataDir);
+    if (project === undefined) return;
+    const linked = await project.liveLayout(true);
+    const base = config.gitBackupMaxMb ?? DEFAULT_GIT_BACKUP_MAX_MB;
+    const saved = await project.projectLimit(linked);
+    const temporary = sessionLimits.get(session);
+    const limit = Math.max(base, saved?.base === base ? saved.limit : 0, temporary?.base === base ? temporary.limit : 0);
+    const retention = config.gitBackupRetention ?? DEFAULT_GIT_BACKUP_RETENTION;
+    await project.withLock([linked], signal, async () => {
+      const current = await project.liveLayout(true);
+      if (current?.common !== linked?.common || current?.admin !== linked?.admin) return;
+      const backup = await project.save(linked, signal, { limitBytes: limit * BYTES_PER_MB });
+      if (backup !== undefined) await project.prune(retention, backup);
+    });
+  } catch (error) {
+    if (!signal.aborted) host.debug?.(`Timed Git backup skipped: ${errorMessage(error)}`);
+  }
+}
+
+export function startTimedGitBackup(
+  rt: AgentRuntime,
+  session: AgentSession,
+  host: AgentHost,
+  signal: AbortSignal,
+  intervalMsOverride?: number,
+): () => Promise<void> {
+  const config = rt.context.configForSession(session);
+  if (config.gitBackups === false || config.gitBackupTimed !== true || session.subagentParentSessionId !== undefined) {
+    return async () => {};
+  }
+  const intervalMinutes = config.gitBackupIntervalMinutes ?? DEFAULT_GIT_BACKUP_INTERVAL_MINUTES;
+  const intervalMs = Math.max(1, Math.min(intervalMsOverride ?? intervalMinutes * 60_000, MAX_TIMER_DELAY_MS));
+  const timerController = new AbortController();
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  const scheduleNext = () => {
+    if (stopped || timerController.signal.aborted || session.deleted === true) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (stopped || timerController.signal.aborted || session.deleted === true) return;
+      inFlight = backupGitSilently(rt, session, host, timerController.signal).finally(() => {
+        inFlight = undefined;
+        scheduleNext();
+      });
+    }, intervalMs);
+    timer.unref?.();
+  };
+
+  const onAbort = () => {
+    stopped = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    timerController.abort();
+  };
+
+  if (signal.aborted) {
+    onAbort();
+  } else {
+    signal.addEventListener("abort", onAbort, { once: true });
+    scheduleNext();
+  }
+
+  return async () => {
+    signal.removeEventListener("abort", onAbort);
+    onAbort();
+    await inFlight;
+  };
 }
 
 export function matchRestoreGitCommand(prompt: PromptContent): RegExpExecArray | null {

@@ -6,6 +6,8 @@ export const DEFAULT_MAX_REQUEST_BYTES = 6 * 1024 * 1024;
 export const MIN_MAX_REQUEST_BYTES = 256 * 1024;
 export const DEFAULT_GIT_BACKUP_MAX_MB = 100;
 export const DEFAULT_GIT_BACKUP_RETENTION = 10;
+export const DEFAULT_GIT_BACKUP_INTERVAL_MINUTES = 15;
+export const MAX_GIT_BACKUP_INTERVAL_MINUTES = 10_080;
 export const BYTES_PER_MB = 1_000_000;
 export const MAX_GIT_BACKUP_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 export const MAX_RECYCLE_FILE_MB = MAX_GIT_BACKUP_MB;
@@ -177,6 +179,8 @@ export interface HarnessConfig {
   allowLocalWebRequests?: boolean;
   dataDir: string;
   gitBackups?: boolean;
+  gitBackupTimed?: boolean;
+  gitBackupIntervalMinutes?: number;
   gitBackupMaxMb?: number;
   gitBackupRetention?: number;
   recycleBinEnabled?: boolean;

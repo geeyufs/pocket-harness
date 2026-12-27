@@ -68,7 +68,7 @@ export class PromptRunner {
   ): Promise<StopReason> {
     const prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
     if (prepared.kind === "stop") return prepared.stopReason;
-    const { sessionCfg, turnFiles } = prepared;
+    const { sessionCfg, turnFiles, stopTimedGitBackup } = prepared;
     let firstTitle = prepared.firstTitle;
 
     const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
@@ -895,6 +895,7 @@ export class PromptRunner {
           await this.rt.store.pruneTurnFiles(session.id).catch((error) =>
             host.debug?.(`Could not prune turn checkpoints: ${errorMessage(error)}`));
         }
+        await stopTimedGitBackup();
         await this.rt.core.persistSessionAsync(session, host);
       }
     }

@@ -190,6 +190,7 @@ export class GitBackupProject {
         releases.push(await acquireBakeryLock(path.join(locks, key), {
           lockTimeoutMs: 10_000,
           lockStaleMs: 30_000,
+          signal,
           timeoutMessage: "Another Pocket Harness session is using this project's Git backups. Try again shortly.",
         }));
       }
@@ -365,6 +366,22 @@ export class GitBackupProject {
     return result;
   }
 
+  private async readFileManifest(folder: string): Promise<ReadonlyMap<string, string> | undefined> {
+  try {
+    const raw = await fs.readFile(path.join(folder, "files.json"), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const files = new Map<string, string>();
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value !== "string") return undefined;
+      files.set(key, value);
+    }
+    return files;
+  } catch {
+    return undefined;
+  }
+}
+
   async save(
     linked: LinkedLayout | undefined,
     signal: AbortSignal,
@@ -385,11 +402,14 @@ export class GitBackupProject {
     if (linked !== undefined && sharedStat !== undefined) sources.push(["shared", linked.common]);
     if (sources.length === 0) return undefined;
 
+    const existingBackups = await this.listCheckout(this.directory);
+    const matchesLayout = (item: GitBackup | undefined): item is GitBackup =>
+      item !== undefined && item.linked?.common === linked?.common && item.linked?.admin === linked?.admin;
+
     const measured = await inventory(sources, signal, { locks: "ignore" });
     if (limitBytes !== undefined && measured.bytes > limitBytes) throw new GitBackupTooLarge(measured.bytes);
-    const previous = limitBytes === undefined ? undefined : (await this.listCheckout(this.directory))[0];
-    const previousMatchesLayout = previous !== undefined &&
-        previous.linked?.common === linked?.common && previous.linked?.admin === linked?.admin;
+    const previous = limitBytes === undefined ? undefined : existingBackups[0];
+    const previousMatchesLayout = matchesLayout(previous);
     if (previousMatchesLayout && previous.sourceState === measured.state) {
       if (linked !== undefined) await this.rememberWorktree(linked, signal);
       return previous;
@@ -401,6 +421,10 @@ export class GitBackupProject {
       return previous;
     }
 
+    const reuseBase = previousMatchesLayout ? previous : existingBackups.find(matchesLayout);
+    const previousDir = reuseBase === undefined ? undefined : this.backupDirectory(reuseBase);
+    const previousFiles = previousDir === undefined ? undefined : await this.readFileManifest(previousDir);
+
     await fs.mkdir(path.join(this.checkouts(linked), pathId(this.root)), { recursive: true, mode: 0o700 });
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     const id = `${Date.now()}-${randomUUID()}`;
@@ -411,14 +435,34 @@ export class GitBackupProject {
       ...(limitBytes === undefined ? { beforeReplacement: true } : {}),
     };
     try {
-      const copies: NamedPath[] = [];
-      for (const [name, source] of sources) {
-        throwIfAborted(signal);
-        const target = path.join(temporary, name);
-        await copyGitMetadata(source, target);
-        copies.push([name, target]);
+      const usedReuse = previousDir !== undefined && previousFiles !== undefined && previousFiles.size > 0;
+      const stageCopies = async (allowReuse: boolean): Promise<NamedPath[]> => {
+        const staged: NamedPath[] = [];
+        for (const [name, source] of sources) {
+          throwIfAborted(signal);
+          const target = path.join(temporary, name);
+          const reuse = allowReuse && previousDir !== undefined && previousFiles !== undefined
+            ? { prefix: name, previousDir: path.join(previousDir, name), currentFiles: captured.files, previousFiles }
+            : undefined;
+          await copyGitMetadata(source, target, { reuse, signal });
+          staged.push([name, target]);
+        }
+        return staged;
+      };
+      let copies = await stageCopies(usedReuse);
+      let copyDigest: string | undefined;
+      try {
+        copyDigest = (await inventory(copies, signal, { content: true })).digest;
+      } catch (error) {
+        if (!usedReuse || signal.aborted) throw error;
       }
-      if ((await inventory(copies, signal, { content: true })).digest !== captured.digest ||
+      if (copyDigest !== captured.digest && usedReuse &&
+          (await inventory(sources, signal, { locks: "ignore" })).state === captured.state) {
+        for (const [, target] of copies) await fs.rm(target, { recursive: true, force: true });
+        copies = await stageCopies(false);
+        copyDigest = (await inventory(copies, signal, { content: true })).digest;
+      }
+      if (copyDigest !== captured.digest ||
           (await inventory(sources, signal, { locks: "ignore" })).state !== captured.state) {
         throw new Error("Git metadata changed during backup. Try again after Git finishes.");
       }
@@ -430,6 +474,9 @@ export class GitBackupProject {
           await this.rememberWorktree(linked, signal);
         }
         await this.rememberRegisteredWorktrees(linked?.common ?? this.entry, shared, signal);
+      }
+      if (captured.files.size > 0) {
+        await fs.writeFile(path.join(temporary, "files.json"), JSON.stringify(Object.fromEntries(captured.files)), { mode: 0o600 });
       }
       await fs.writeFile(path.join(temporary, "backup.json"), JSON.stringify(backup), { mode: 0o600 });
       throwIfAborted(signal);
@@ -520,7 +567,7 @@ export class GitBackupProject {
         const staging = await fs.mkdtemp(path.join(parent, ".pocket-harness-git-"));
         staged.push({ ...item, directory: staging, moved: false, installed: false });
         const replacement = path.join(staging, "replacement");
-        if (item.source !== undefined) await copyGitMetadata(item.source, replacement);
+        if (item.source !== undefined) await copyGitMetadata(item.source, replacement, { signal });
         else await fs.writeFile(replacement, item.contents, { flag: "wx" });
       }
       if ((await inventory(sources, signal)).state !== snapshot.state) {

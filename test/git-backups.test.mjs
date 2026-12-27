@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { HarnessCore } from "../dist/agent.js";
+import { startTimedGitBackup } from "../dist/agent/gitBackupFlow.js";
 import { CliHost } from "../dist/cliHost.js";
 import { loadConfig } from "../dist/config.js";
+import { findGitBackupProject } from "../dist/gitBackups/store.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function git(cwd, ...args) {
@@ -99,7 +101,10 @@ test("automatic Git backup defaults are enabled with a 100 MB limit and ten reta
   for (const [key] of inherited) delete process.env[key];
   try {
     const cfg = loadConfig({ noConfig: true }).config;
-    assert.deepEqual([cfg.gitBackups, cfg.gitBackupMaxMb, cfg.gitBackupRetention], [true, 100, 10]);
+    assert.deepEqual(
+      [cfg.gitBackups, cfg.gitBackupTimed, cfg.gitBackupIntervalMinutes, cfg.gitBackupMaxMb, cfg.gitBackupRetention],
+      [true, false, 15, 100, 10],
+    );
   } finally {
     Object.assign(process.env, Object.fromEntries(inherited));
   }
@@ -149,6 +154,40 @@ test("reloading harness settings does not change backup settings for an existing
   const fresh = { core: run.core, session: await run.core.newSession(f.repo) };
   await prompt(fresh, "Use the updated backup setting");
   assert.equal((await backups(fresh)).length, 1);
+});
+
+test("temporary Git object directories do not affect backups or appear after restore", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  const objects = path.join(f.gitDir, "objects");
+  const incoming = path.join(objects, "tmp_objdir-incoming-aB12Cd");
+  const temporary = [path.join(objects, "tmp_objdir-t3-status-example"), incoming];
+  const retained = [path.join(objects, "tmp_objdir"), path.join(f.gitDir, "hooks", "tmp_objdir-incoming-aB12Cd")];
+  for (const directory of [...temporary, ...retained]) {
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "data"), "keep only ordinary metadata");
+  }
+  assert.doesNotMatch(await prompt(run, "Back up while temporary object directories exist"), /could not be completed/);
+  const [id] = await backups(run);
+  assert.ok(id);
+  for (const directory of temporary) await fs.rm(directory, { recursive: true });
+  assert.doesNotMatch(await prompt(run, "Back up after temporary object directories disappear"), /could not be completed/);
+  assert.deepEqual(await backups(run), [id]);
+
+  const incomingDuringConfirmation = makeHost(async () => {
+    await fs.mkdir(incoming);
+    return "replace";
+  });
+  assert.match(await prompt(run, "/restore-git latest", incomingDuringConfirmation), /changed after confirmation/);
+  await fs.rmdir(incoming);
+
+  await fs.rename(f.gitDir, path.join(f.base, "lost-git"));
+  assert.match(await prompt(run, "/restore-git latest", makeHost("replace")), /Restored .git/);
+  for (const directory of temporary) await assert.rejects(fs.stat(directory), { code: "ENOENT" });
+  for (const directory of retained) {
+    assert.equal(await fs.readFile(path.join(directory, "data"), "utf8"), "keep only ordinary metadata");
+  }
+  git(f.repo, "status", "--porcelain");
 });
 
 test("Git lock files neither change a backup nor return during a restore", async (t) => {
@@ -574,4 +613,191 @@ test("the terminal offers the overwrite choices through its numbered prompt", as
   assert.deepEqual(prompts, ["Choose 1-3 (blank to cancel): "]);
   assert.equal(git(f.repo, "branch", "--list", "terminal-change"), "");
   assert.equal(f.modelRequests.length, 1);
+});
+
+test("subsequent backups reuse unchanged large files via hardlinks, recover from a damaged prior backup, and keep restores independent", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  const largeBlob = path.join(f.gitDir, "info", "large-reusable-blob");
+  await fs.writeFile(largeBlob, "A".repeat(8_192));
+  await prompt(run, "First backup");
+  const [firstId] = await backups(run);
+  git(f.repo, "branch", "second-branch");
+  await prompt(run, "Second backup after branch change");
+  const [secondId] = await backups(run);
+  assert.notEqual(secondId, firstId);
+
+  const storage = path.join(f.dataDir, "git-backups");
+  const [checkoutDir] = (await fs.readdir(storage)).filter((name) => name !== "checkouts" && name !== "limits");
+  const firstLarge = path.join(storage, checkoutDir, firstId, "entry", "info", "large-reusable-blob");
+  const secondLarge = path.join(storage, checkoutDir, secondId, "entry", "info", "large-reusable-blob");
+  const firstStat = await fs.lstat(firstLarge, { bigint: true });
+  const secondStat = await fs.lstat(secondLarge, { bigint: true });
+  assert.equal(firstStat.dev, secondStat.dev);
+  assert.equal(firstStat.ino, secondStat.ino);
+
+  // Small files (< 4 KB) are not listed in files.json.
+  const manifest = JSON.parse(await fs.readFile(path.join(storage, checkoutDir, secondId, "files.json"), "utf8"));
+  assert.ok("entry/info/large-reusable-blob" in manifest);
+  assert.equal("entry/config" in manifest, false);
+
+  // Corrupting a reused file in the latest backup (same size, 1 byte changed) must not block future backups.
+  await fs.unlink(secondLarge);
+  await fs.writeFile(secondLarge, "B" + "A".repeat(8_191));
+  git(f.repo, "branch", "third-branch");
+  await prompt(run, "Third backup recovers from damaged previous backup");
+  const [thirdId] = await backups(run);
+  assert.notEqual(thirdId, secondId);
+  assert.equal(await fs.readFile(path.join(storage, checkoutDir, thirdId, "entry", "info", "large-reusable-blob"), "utf8"), "A".repeat(8_192));
+
+  // Removing the older backups leaves the newest backup intact and restorable.
+  await fs.rm(path.join(storage, checkoutDir, firstId), { recursive: true, force: true });
+  await fs.rm(path.join(storage, checkoutDir, secondId), { recursive: true, force: true });
+  git(f.repo, "branch", "after-third");
+  assert.match(await prompt(run, `/restore-git ${thirdId}`, makeHost("replace")), /Restored .git/);
+  assert.equal(git(f.repo, "branch", "--list", "after-third"), "");
+  assert.match(git(f.repo, "branch", "--list", "third-branch"), /third-branch/);
+
+  // The restored live .git file must NOT share an inode with the backup.
+  const thirdStat = await fs.lstat(path.join(storage, checkoutDir, thirdId, "entry", "info", "large-reusable-blob"), { bigint: true });
+  const liveLargeStat = await fs.lstat(largeBlob, { bigint: true });
+  assert.notEqual(liveLargeStat.ino, thirdStat.ino);
+});
+
+test("backups preserve read-only Git directories and files across platforms", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 3 });
+  const run = await f.makeSession();
+  const infoDir = path.join(f.gitDir, "objects", "info");
+  const roFile = path.join(infoDir, "alternates-ro");
+  await fs.mkdir(infoDir, { recursive: true });
+  await fs.writeFile(roFile, "readonly\n");
+  await fs.chmod(roFile, 0o444);
+  await fs.chmod(infoDir, 0o555);
+  try {
+    await prompt(run, "Backup with read-only directory");
+    const [id] = await backups(run);
+    assert.ok(id);
+  } finally {
+    await fs.chmod(infoDir, 0o755).catch(() => {});
+    await fs.chmod(roFile, 0o644).catch(() => {});
+  }
+});
+
+test("disposable T3 checkpoint caches and refresh indexes (including index.t3-refresh.lock) are excluded from backups and restore checks", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  const cacheDir = path.join(f.gitDir, "t3-checkpoint-indexes", "abc");
+  await fs.mkdir(cacheDir, { recursive: true });
+  await fs.writeFile(path.join(cacheDir, "index.123"), "cache-v1");
+  await fs.writeFile(path.join(f.gitDir, "index.t3-refresh-999-1"), "refresh-v1");
+  await fs.writeFile(path.join(f.gitDir, "index.t3-refresh.lock"), "lock-v1");
+
+  await prompt(run, "Backup with T3 caches present");
+  const [firstId] = await backups(run);
+  const storage = path.join(f.dataDir, "git-backups");
+  const [checkoutDir] = (await fs.readdir(storage)).filter((name) => name !== "checkouts" && name !== "limits");
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, firstId, "entry", "t3-checkpoint-indexes")), { code: "ENOENT" });
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, firstId, "entry", "index.t3-refresh-999-1")), { code: "ENOENT" });
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, firstId, "entry", "index.t3-refresh.lock")), { code: "ENOENT" });
+
+  // Mutating or removing only disposable caches does not trigger a new backup.
+  await fs.writeFile(path.join(cacheDir, "index.123"), "cache-v2-changed");
+  await fs.rm(path.join(f.gitDir, "index.t3-refresh.lock"), { force: true });
+  await fs.writeFile(path.join(f.gitDir, "index.t3-refresh-999-2.lock"), "lock");
+  await prompt(run, "Turn after only T3 cache churn");
+  assert.deepEqual(await backups(run), [firstId]);
+
+  // Mutating disposable caches while confirming a restore does not abort the restore.
+  git(f.repo, "branch", "before-restore");
+  const host = makeHost(async () => {
+    await fs.writeFile(path.join(cacheDir, "index.123"), "cache-v3-during-confirm");
+    await fs.writeFile(path.join(f.gitDir, "index.t3-refresh.lock"), "lock-during-confirm");
+    return "replace";
+  });
+  assert.match(await prompt(run, `/restore-git ${firstId}`, host), /Restored .git/);
+  assert.equal(git(f.repo, "branch", "--list", "before-restore"), "");
+});
+
+test("extra timed backups run periodically during a turn when enabled and stop when the turn ends", async (t) => {
+  const f = await fixture(t, { gitBackupTimed: true, gitBackupIntervalMinutes: 15, gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  await prompt(run, "Initial turn backup");
+  const [firstId] = await backups(run);
+  assert.ok(firstId);
+
+  const controller = new AbortController();
+  const rt = { context: { configForSession: (s) => s.config } };
+  const stop = startTimedGitBackup(rt, run.session, makeHost(), controller.signal, 40);
+  try {
+    git(f.repo, "branch", "mid-turn-change");
+    const deadline = Date.now() + 3_000;
+    let list = await backups(run);
+    while (list.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      list = await backups(run);
+    }
+    assert.equal(list.length, 2);
+    assert.notEqual(list[0], firstId);
+  } finally {
+    await stop();
+  }
+
+  // After the turn stops, further Git changes do not trigger timed backups.
+  const countAfterStop = (await backups(run)).length;
+  git(f.repo, "branch", "idle-after-turn");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal((await backups(run)).length, countAfterStop);
+});
+
+test("extra timed backups abort lock waits promptly when a turn ends", async (t) => {
+  const f = await fixture(t, { gitBackupTimed: true, gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  const project = await findGitBackupProject(run.session.workspace, f.dataDir);
+  assert.ok(project);
+  const linked = await project.liveLayout(true);
+  let releaseLock;
+  const lockHeld = new Promise((resolve) => { releaseLock = resolve; });
+  let lockAcquired;
+  const acquired = new Promise((resolve) => { lockAcquired = resolve; });
+  const holder = project.withLock([linked], new AbortController().signal, async () => {
+    lockAcquired();
+    await lockHeld;
+  });
+  await acquired;
+  try {
+    const locksRoot = path.join(f.dataDir, "git-backups", "locks");
+    const [lockName] = await fs.readdir(locksRoot);
+    const lockDir = path.join(locksRoot, lockName);
+    const rt = { context: { configForSession: (s) => s.config } };
+    const stop = startTimedGitBackup(rt, run.session, makeHost(), new AbortController().signal, 20);
+    const deadline = Date.now() + 3_000;
+    let tickets = [];
+    while (tickets.length < 2 && Date.now() < deadline) {
+      tickets = (await fs.readdir(lockDir)).filter((name) => name.startsWith("ticket-"));
+      if (tickets.length < 2) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(tickets.length >= 2, "Timed backup should have entered the lock queue before stopping");
+    const started = Date.now();
+    await stop();
+    assert.ok(Date.now() - started < 1_000, "Stopping timed backup should abort lock wait immediately");
+  } finally {
+    releaseLock();
+    await holder;
+  }
+});
+
+test("extra timed backups do not run when disabled by default", async (t) => {
+  const f = await fixture(t, { gitBackupTimed: false, gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  await prompt(run, "Initial turn backup");
+  const [firstId] = await backups(run);
+  const rt = { context: { configForSession: (s) => s.config } };
+  const stop = startTimedGitBackup(rt, run.session, makeHost(), new AbortController().signal, 25);
+  try {
+    git(f.repo, "branch", "should-not-timed-backup");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(await backups(run), [firstId]);
+  } finally {
+    await stop();
+  }
 });

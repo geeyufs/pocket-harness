@@ -5,6 +5,7 @@ import { hookMatchesTool } from "../extensibility.js";
 import { addTokenUsage, hasVisibleWireContent, toTokenUsage, type LlmResult, type LlmToolCall } from "../llm.js";
 import type { StoredSession, TranscriptEntry } from "../sessionStore.js";
 import { MAX_ACP_TEXT_CHARS, TOOL_DEFINITIONS, describeToolCall, parseToolArguments, parseWebFetchArgs, truncateMiddle, webFetchSiteKey } from "../tools.js";
+import { parseUnifiedPatch } from "../tools/edit/patch.js";
 import type { AgentEvent, AgentHost, McpToolBinding, StopReason, ToolContent, WireContent, WireContentPart, WireMessage } from "../types.js";
 import { type AgentSession, PARALLEL_EDIT_BUILTIN_TOOLS, PARALLEL_READ_BUILTIN_TOOLS, SUBAGENT_TOOL_NAMES, type ToolBatchKind, errorMessage } from "./types.js";
 export { errorMessage };
@@ -149,6 +150,7 @@ export function toolBatchInfo(
   session: AgentSession,
   call: LlmToolCall,
   bindings?: readonly McpToolBinding[],
+  serializePatchDeletions = false,
 ): { kind: ToolBatchKind; editPaths?: string[] } {
   if (hasMatchingToolHooks(session, call.name)) {
     return { kind: "sequential" };
@@ -170,6 +172,10 @@ export function toolBatchInfo(
       const descriptor = describeToolCall(call.name, args, session.workspace);
       if (descriptor.kind === "read" && !descriptor.requiresPermission) {
         return { kind: "read" };
+      }
+      if (serializePatchDeletions && call.name === "apply_patch" && typeof args.patch === "string" &&
+          parseUnifiedPatch(args.patch).some((file) => file.newPath === null)) {
+        return { kind: "sequential" };
       }
       const locations = descriptor.locations ?? [];
       if (

@@ -125,6 +125,7 @@ export interface ToolResult {
 }
 
 export interface ToolContext {
+  deletionProtection?: import("./recycleBin/deletion.js").DeletionProtection;
   workspace: Workspace;
   config: HarnessConfig;
   signal: AbortSignal;

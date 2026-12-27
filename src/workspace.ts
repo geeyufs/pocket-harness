@@ -89,17 +89,23 @@ export class Workspace {
   readonly cwd: string;
   readonly roots: readonly string[];
   allowOutsideRoots: boolean;
+  private readonly privateDirectories: readonly string[];
   private readonly canReadSkillCompanions?: (dir: string) => boolean;
 
   constructor(
     cwd: string,
     additionalDirectories: readonly string[] = [],
-    options?: { allowOutsideRoots?: boolean; canReadSkillCompanions?: (dir: string) => boolean },
+    options?: { allowOutsideRoots?: boolean; canReadSkillCompanions?: (dir: string) => boolean; privateDirectory?: string },
   ) {
     if (!path.isAbsolute(cwd)) {
       throw new WorkspaceError(`Working directory must be absolute: ${cwd}`);
     }
+    this.privateDirectories = options?.privateDirectory === undefined ? [] : [
+      path.resolve(options.privateDirectory),
+      path.join(canonicalizeForContainment(path.dirname(options.privateDirectory)), path.basename(options.privateDirectory)),
+    ];
     const resolvedCwd = canonicalizeForContainment(cwd);
+    this.checkPrivatePath(resolvedCwd);
     let stat: fs.Stats;
     try {
       stat = fs.statSync(resolvedCwd);
@@ -117,6 +123,7 @@ export class Workspace {
         throw new WorkspaceError(`Additional directory must be absolute: ${extra}`);
       }
       const resolved = canonicalizeForContainment(extra);
+      this.checkPrivatePath(resolved);
       try {
         if (!fs.statSync(resolved).isDirectory()) {
           throw new WorkspaceError(`Additional directory is not a directory: ${extra}`);
@@ -137,6 +144,17 @@ export class Workspace {
   }
 
   t3AttachmentsDir?: string;
+  isPrivatePath(candidate: string): boolean {
+    return this.privateDirectories.some((directory) => pathIsWithinRoot(candidate, directory));
+  }
+
+  private checkPrivatePath(candidate: string): void {
+    if (this.isPrivatePath(candidate)) throw new WorkspaceError("Path is not available to file tools.");
+  }
+
+  containsPrivatePath(candidate: string): boolean {
+    return this.privateDirectories.some((directory) => pathIsWithinRoot(directory, candidate));
+  }
   private readonly readableSkillDirs = new Set<string>();
   private readonly readableExtraDirs = new Set<string>();
   private readonly readableExtraFiles = new Set<string>();
@@ -211,6 +229,7 @@ export class Workspace {
     if (root !== undefined && path.isAbsolute(inputPath) && !this.isForeignNetworkPath(inputPath) &&
         pathIsWithinRoot(path.resolve(inputPath), root)) {
       const canonical = canonicalizeForContainment(inputPath);
+      this.checkPrivatePath(canonical);
       if (this.isT3Attachment(canonical)) return canonical;
     }
     if (
@@ -229,6 +248,7 @@ export class Workspace {
         } catch (error) {
           throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
         }
+        this.checkPrivatePath(canonical);
         if (this.isReadableExtraPath(canonical) || this.isReadableSkillPath(canonical)) return canonical;
       }
     }
@@ -280,6 +300,7 @@ export class Workspace {
     const candidate = path.isAbsolute(inputPath)
       ? path.resolve(inputPath)
       : path.resolve(this.cwd, inputPath);
+    this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
@@ -303,6 +324,7 @@ export class Workspace {
     const candidate = path.isAbsolute(inputPath)
       ? inputPath
       : path.resolve(this.cwd, inputPath);
+    this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
@@ -314,6 +336,7 @@ export class Workspace {
     } catch (error) {
       throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
     }
+    this.checkPrivatePath(canonical);
     if (!this.allowOutsideRoots && !this.contains(canonical)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,

@@ -16,6 +16,7 @@ import { APP_TITLE } from "../version.js";
 import { enrichModelsWithCatalog, fetchProviderCatalog, MAX_BODY_BYTES, MODELS_DEV_URL, type ProviderCatalogResponse } from "./catalog.js";
 import { ALL_CONFIG_KEYS, isPlainObject, KNOWN_KEY_SET, normalizeEffectiveValue, readJsonFile, resolveRawKeyValue, validateAndSanitizePatch, writeFileAtomic } from "./validation.js";
 import { buildState, buildTestConfig, type ConfigUiOptions, type ConfigUiServer } from "./state.js";
+import { renderRecycleBin } from "../recycleBin/page.js";
 
 async function readJsonBody(request: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -47,6 +48,17 @@ function isAllowedHost(hostHeader: string | undefined, port: number): boolean {
   if (!hostHeader) return false;
   const normalized = hostHeader.trim().toLowerCase();
   return normalized === `127.0.0.1:${port}` || normalized === `localhost:${port}`;
+}
+
+async function openFolder(folder: string): Promise<void> {
+  const command = process.platform === "win32" ? path.join(path.dirname(windowsSystem32Path("cmd.exe")), "..", "explorer.exe")
+    : process.platform === "darwin" ? "open" : "xdg-open";
+  const child = spawn(command, [folder], { detached: true, stdio: "ignore", windowsHide: true, env: buildChildEnv(process.env) });
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("spawn", resolve);
+  });
+  child.unref();
 }
 
 export function openBrowser(url: string): boolean {
@@ -111,15 +123,19 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
       return;
     }
 
-    const pathname = (request.url ?? "/").split("?")[0] ?? "/";
+    const [pathname = "/", query] = (request.url ?? "/").split("?", 2);
+    const searchParams = new URLSearchParams(query);
+    const binKey = searchParams.get("session") ?? "";
+    const recycleBin = options.recycleBinPage?.(binKey);
 
-    if (request.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
+    if (request.method === "GET" && (pathname === "/" || pathname === "/index.html" ||
+        (pathname === "/recycle-bin" && recycleBin !== undefined))) {
       response.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
       });
-      response.end(html);
+      response.end(pathname === "/recycle-bin" ? renderRecycleBin(token, binKey) : html);
       return;
     }
 
@@ -128,6 +144,25 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
       if (typeof providedToken !== "string" || providedToken !== token) {
         sendJson(response, 403, { error: "Invalid session token." });
         return;
+      }
+      if (pathname === "/api/recycle-bin") {
+        if (recycleBin === undefined) {
+          sendJson(response, 404, { error: "This Recycle Bin page is no longer available." });
+          return;
+        }
+        try {
+          if (request.method === "GET") {
+            sendJson(response, 200, await recycleBin.list());
+            return;
+          }
+          if (request.method === "POST") {
+            sendJson(response, 200, await recycleBin.perform(await readJsonBody(request), openFolder));
+            return;
+          }
+        } catch (error) {
+          sendJson(response, 409, { error: error instanceof Error ? error.message : "Recycle Bin operation failed." });
+          return;
+        }
       }
 
       if (request.method === "GET" && pathname === "/api/config") {

@@ -11,6 +11,7 @@ import { detectImageMimeType, readBoundedFileBuffer } from "../tools/read/common
 import { TurnFileRecorder } from "../turnFiles.js";
 import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
 import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction } from "./gitBackupFlow.js";
+import { matchRecycleBinCommand, runRecycleBinCommand } from "./recycleBinFlow.js";
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
 import { base64DecodedBytes, cleanupTempSessionImages, DROPPED_IMAGE_HISTORY_NOTICE, formatImageHandoffNote, linkOrAllowExternalImageFile, saveTempSessionImage } from "./oversizedImages.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -41,6 +42,18 @@ export async function preparePromptTurn(
   const promptCancelled = () => signal.aborted || session.deleted === true;
   if (promptCancelled()) {
     return { kind: "stop", stopReason: "cancelled" };
+  }
+  const recycleBin = matchRecycleBinCommand(prompt);
+  if (recycleBin !== null) {
+    let notice: string;
+    try {
+      notice = await runRecycleBinCommand(rt, session, host, signal, recycleBin[1] ?? "");
+    } catch (error) {
+      notice = `Error: ${errorMessage(error)}`;
+    }
+    if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+    await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+    return { kind: "stop", stopReason: "end_turn" };
   }
   const restoreGit = matchRestoreGitCommand(prompt);
   if (restoreGit !== null) {

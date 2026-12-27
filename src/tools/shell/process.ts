@@ -3,8 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
-import { abortError } from "../../abort.js";
+import { abortError, throwIfAborted } from "../../abort.js";
 import { buildChildEnv } from "../../config.js";
+import { registerProjectWork } from "../../recycleBin/activity.js";
 import { SCRIPT_LANGUAGES, detectShell, windowsSystem32Path, type ScriptLanguage } from "../../shell.js";
 import { SHELL_OUTPUT_LIMIT_MIB, SHELL_PREVIEW_STREAM_CHARS, ShellOutputCapture } from "../../shellOutput.js";
 import type { ToolContext, ToolResult } from "../../types.js";
@@ -290,7 +291,10 @@ export async function runChildProcess(
   }
   const capture = context.shellOutputDirectory === undefined ? undefined : new ShellOutputCapture(context.shellOutputDirectory);
 
-  return await new Promise((resolve) => {
+  const signal = context.commandSignal === undefined ? context.signal : AbortSignal.any([context.signal, context.commandSignal]);
+  const release = await registerProjectWork(context.workspace.roots, signal);
+  return await new Promise<{ result: ToolResult; timedOut: boolean }>((resolve) => {
+    throwIfAborted(signal);
     let settled = false;
     let completing = false;
     let timedOut = false;
@@ -321,6 +325,7 @@ export async function runChildProcess(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
+    child.once("close", release);
 
     const isCancelled = (): boolean => aborted || commandCancelled;
 
@@ -625,6 +630,9 @@ export async function runChildProcess(
     });
     if (context.signal.aborted) onAbort();
     else context.signal.addEventListener("abort", onAbort, { once: true });
+  }).catch((error: unknown) => {
+    release();
+    throw error;
   });
 }
 

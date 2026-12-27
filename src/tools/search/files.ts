@@ -296,20 +296,19 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
       const narrowedSearch = stat.isDirectory()
         ? await narrowWalkStartPath(searchPath, run.query.include)
         : { walkPath: searchPath, missing: false, attemptedPath: searchPath };
-      const walkFileFilter =
-        includeMatcher === undefined && excludeMatcher === undefined
-          ? undefined
-          : (entry: import("../../gitignore.js").WorkspaceFileEntry) => {
-              const relativeForFilter = stat.isFile()
-                ? path.basename(searchPath)
-                : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
-              if (includeMatcher !== undefined && !includeMatcher.test(relativeForFilter)) return false;
-              if (excludeMatcher !== undefined && excludeMatcher.test(relativeForFilter)) return false;
-              return true;
-            };
+      const walkFileFilter = (entry: import("../../gitignore.js").WorkspaceFileEntry) => {
+        if (run.context.workspace.isPrivatePath(entry.absolutePath)) return false;
+        if (includeMatcher === undefined && excludeMatcher === undefined) return true;
+        const relativeForFilter = stat.isFile()
+          ? path.basename(searchPath)
+          : path.relative(searchPath, entry.absolutePath).split(path.sep).join("/");
+        if (includeMatcher !== undefined && !includeMatcher.test(relativeForFilter)) return false;
+        if (excludeMatcher !== undefined && excludeMatcher.test(relativeForFilter)) return false;
+        return true;
+      };
       const rootStartAfter = rootIndex === run.resume.startRootIndex ? run.resume.startAfter : undefined;
       const rootStartAfterLine = rootIndex === run.resume.startRootIndex ? run.resume.startAfterLine : undefined;
-      const iterator = narrowedSearch.missing
+      const iterator = narrowedSearch.missing || run.context.workspace.isPrivatePath(narrowedSearch.walkPath)
         ? (async function* (): AsyncGenerator<import("../../gitignore.js").WorkspaceFileEntry> {})()[Symbol.asyncIterator]()
         : walkGitIgnoredFiles(narrowedSearch.walkPath, {
             root: workspaceRoot,
@@ -318,7 +317,8 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
             includeIgnored,
             ...(rootStartAfter === undefined ? {} : { startAfter: rootStartAfter }),
             ...(rootStartAfterLine === undefined ? {} : { startInclusive: true }),
-            ...(walkFileFilter === undefined ? {} : { fileFilter: walkFileFilter }),
+            fileFilter: walkFileFilter,
+            shouldDescend: (relative) => !run.context.workspace.isPrivatePath(path.resolve(workspaceRoot, relative)),
             signal: run.context.signal,
             state: walkState,
           })[Symbol.asyncIterator]();

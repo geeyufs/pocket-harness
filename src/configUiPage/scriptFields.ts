@@ -1164,6 +1164,8 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
       const input = document.createElement("input");
       input.type = field.type === "number" ? "number" : "text";
       if (field.step) input.step = field.step;
+        if (field.min !== undefined) input.min = field.min;
+        if (field.max !== undefined) input.max = field.max;
       input.id = "field-" + field.key;
       const defaultHint =
         field.key === "dataDir" && serverState ? serverState.defaultDataDir : field.placeholder || "";

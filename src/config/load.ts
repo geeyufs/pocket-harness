@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, MAX_GIT_BACKUP_MB } from "./types.js";
+import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, MAX_GIT_BACKUP_MB, MAX_RECYCLE_FILE_MB } from "./types.js";
 import { DEFAULT_MAX_REQUEST_BYTES, DEFAULT_TITLE_EFFORT, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
 import { parseBoolean, pickBoolean, pickCompactBuffer, pickJsonObject, pickModelCatalog, pickModelEffort, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
@@ -151,6 +151,9 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     gitBackups: pickBoolean("gitBackups", raw, issues) ?? true,
     gitBackupMaxMb: pickNumber("gitBackupMaxMb", raw, issues, { integer: true, min: 1, max: MAX_GIT_BACKUP_MB }) ?? DEFAULT_GIT_BACKUP_MAX_MB,
     gitBackupRetention: pickNumber("gitBackupRetention", raw, issues, { integer: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? DEFAULT_GIT_BACKUP_RETENTION,
+    recycleBinEnabled: pickBoolean("recycleBinEnabled", raw, issues) ?? true,
+    recycleBinDays: pickNumber("recycleBinDays", raw, issues, { integer: true, min: 1, max: 30 }) ?? 1,
+    recycleBinMaxFileMb: pickNumber("recycleBinMaxFileMb", raw, issues, { min: 0, max: MAX_RECYCLE_FILE_MB }),
     instructions: pickStringList("instructions", raw, issues, [], {
       allowJsonString: true,
     }),

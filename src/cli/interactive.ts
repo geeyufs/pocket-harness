@@ -77,6 +77,7 @@ function createCore(
   loaded: LoadedConfig,
   runtime: RuntimeModules,
   forceFullAccess = false,
+  activeSessions?: () => Iterable<AgentSession>,
 ): HarnessCore {
   const catalog = new runtime.ModelCatalog(loaded.config, (message) => {
     if (loaded.config.debug) runtime.writeDebugLog(loaded.config.dataDir, message, "debug");
@@ -85,7 +86,7 @@ function createCore(
     loaded.config,
     new runtime.SessionStore(loaded.config.dataDir),
     catalog,
-    { forceFullAccess },
+    { forceFullAccess, activeSessions },
   );
 }
 
@@ -233,7 +234,7 @@ export async function runOneShot(
 export async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promise<void> {
   await assertConfigured(loaded.config, loaded.issues);
   const runtime = await loadRuntimeModules();
-  const core = createCore(loaded, runtime, options.fullAccess);
+  const core = createCore(loaded, runtime, options.fullAccess, () => [session]);
   let session: AgentSession =
     options.resume === undefined
       ? await core.newSession(options.cwd)
@@ -294,7 +295,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
   process.stderr.write(
     `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
-      `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /branch [title], /tree, /exit.\n`,
+      `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /recycle-bin, /branch [title], /tree, /exit.\n`,
   );
 
   try {
@@ -311,7 +312,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       if (trimmed === "/help") {
         const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /title [auto|new title] (generate or rename the session title), /efficient-mode [on|off|status], /operator-mode [on|off|status], /yap-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /title [auto|new title] (generate or rename the session title), /efficient-mode [on|off|status], /operator-mode [on|off|status], /yap-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /recycle-bin [--no-open|close|empty|on|off|status], /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
@@ -466,25 +467,25 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       const controller = new AbortController();
       activeController = controller;
       host.startTurn();
-      const restoreGit = /^\/restore-git(?:\s|$)/u.test(trimmed);
+      const localCommand = /^\/(?:restore-git|recycle-bin)(?:\s|$)/u.test(trimmed);
       const content: PromptContent = {
         text: trimmed,
         generateTitle: !options.noTitle,
-        ...(restoreGit || pendingImages.length === 0
+        ...(localCommand || pendingImages.length === 0
           ? {}
           : { images: pendingImages.map((entry) => entry.image) }),
       };
-      if (!restoreGit) pendingImages = [];
+      if (!localCommand) pendingImages = [];
       try {
         const sessionCfg = session.config ?? core.config;
         host.setLogging(sessionCfg.sessionsLog, sessionCfg.dataDir);
         const stopReason = await core.prompt(session, content, host, controller.signal);
-        host.endTurn(restoreGit ? undefined : session.tokenUsage);
+        host.endTurn(localCommand ? undefined : session.tokenUsage);
         if (stopReason !== "end_turn") {
           process.stderr.write(`[stopped: ${stopReason}]\n`);
         }
       } catch (error) {
-        host.endTurn(restoreGit ? undefined : session.tokenUsage);
+        host.endTurn(localCommand ? undefined : session.tokenUsage);
         process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
       } finally {
         activeController = undefined;

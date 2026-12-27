@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import * as NodePath from "node:path";
 import { type AgentSession } from "../agent.js";
 import { matchRestoreGitCommand } from "../agent/gitBackupFlow.js";
+import { matchRecycleBinCommand } from "../agent/recycleBinFlow.js";
 import { STARTUP_CATALOG_GRACE_MS, applyModelMetadata } from "../catalog.js";
 import { parseReasoningEffort, type ReasoningEffort } from "../config.js";
 import { effectiveContextWindow } from "../context.js";
@@ -254,13 +255,18 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             sessionId,
           });
         }
-        content = promptToContent(prompt, (session.config ?? config).apiStyle);
-        content.generateTitle = "acp";
+        const commandContent: PromptContent = {
+          text: prompt.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n\n"),
+        };
         // T3 can prepend app context and append runtime instructions as separate blocks.
         if (ctx.clientIsLegacyT3) {
           const request = prompt.find((block) => block.type === "text" && block.text.trimStart().startsWith("<t3_code_instructions>"));
-          if (request?.type === "text") content.wrappedRequestText = request.text;
+          if (request?.type === "text") commandContent.wrappedRequestText = request.text;
         }
+        content = matchRecycleBinCommand(commandContent) !== null
+          ? commandContent : promptToContent(prompt, (session.config ?? config).apiStyle);
+        content.generateTitle = "acp";
+        content.wrappedRequestText = commandContent.wrappedRequestText;
       } catch (error) {
         context.signal.removeEventListener("abort", abortFromRequest);
         if (startingPrompts.get(sessionId) === controller) {
@@ -281,8 +287,9 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
       };
       const activePrompt: ActivePrompt = { controller, session, recordTurnUsage };
       activePrompts.set(sessionId, activePrompt);
+      const localRecycleBin = matchRecycleBinCommand(content) !== null;
       try {
-        await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
+        if (!localRecycleBin) await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
         const host = makeAcpHost(context.client, sessionId, session.config ?? config, {
             supportsCompaction: ctx.clientSupportsCompaction,
             supportsElicitationForm: ctx.clientSupportsElicitationForm,
@@ -295,6 +302,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             supportsTokenUsage: ctx.clientSupportsTokenUsage,
             cursorDelivery: cursorDeliveryFor(sessionId),
             onTurnUsage: recordTurnUsage,
+            localCommand: localRecycleBin,
           }, session);
         host.sessionTitleChanged = (title) => notifyDuringPrompt(context.client, session, {
           sessionUpdate: "session_info_update",
@@ -307,7 +315,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           session.workspace.t3AttachmentsDir = NodePath.resolve(home, "userdata", "attachments");
         }
         const notices = mcpNotices.get(session);
-        if (notices !== undefined && notices.size > 0) {
+        if (!localRecycleBin && notices !== undefined && notices.size > 0) {
           const text = [...notices.values()].join("");
           notices.clear();
           await sendMcpNotice(session, context.client, text);
@@ -320,14 +328,14 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
         const stopReason = await core.prompt(session, content, host, controller.signal);
         await host.flushLiveDeltas();
         promptActive = false;
-        if (stopReason === "end_turn" && !controller.signal.aborted && matchRestoreGitCommand(content) === null) {
+        if (stopReason === "end_turn" && !controller.signal.aborted && !localRecycleBin && matchRestoreGitCommand(content) === null) {
           await core.publishEndCursor(session, host);
           publishSuggestions(session, context.client);
         }
         // ACP clients may release the runtime when the prompt response arrives.
         const titleDeadline = stopReason === "cancelled" ? AbortSignal.abort() :
           AbortSignal.any([controller.signal, AbortSignal.timeout(TITLE_UPDATE_GRACE_MS)]);
-        await core.waitForSessionTitle(session, titleDeadline);
+        if (!localRecycleBin) await core.waitForSessionTitle(session, titleDeadline);
         const usage = toPromptResponseUsage(turnUsage);
         return { stopReason, ...(usage === undefined ? {} : { usage }) };
       } catch (error) {

@@ -380,6 +380,16 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
 
   const SECURITY_SECTIONS = [
     {
+      id: "recycle-bin",
+      title: "Recycle Bin",
+      defaultOpen: true,
+      fields: [
+        { key: "recycleBinEnabled", label: "Enable Recycle Bin", type: "boolean", defaultVal: true },
+        { key: "recycleBinDays", label: "Days to Keep", type: "number", step: 1, min: 1, max: 30, placeholder: "1", help: "Applies to all items in the shared Recycle Bin." },
+        { key: "recycleBinMaxFileMb", label: "Maximum Size per File", type: "number", step: "any", min: 0, placeholder: "Unlimited", help: "In MB. Leave blank for unlimited." },
+      ],
+    },
+    {
       id: "git-backups",
       title: "Git Backups",
       description: "Recover lost or damaged Git metadata with /restore-git.",

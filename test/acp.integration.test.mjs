@@ -9,6 +9,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { SessionStore } from "../dist/sessionStore.js";
+import { RecycleBin } from "../dist/recycleBin/store.js";
 import { createAcpApp, makeAcpHost } from "../dist/acp.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1285,6 +1286,89 @@ test("ACP advertises /restore-git and asks for confirmation without calling the 
   }
 });
 
+test("ACP keeps Recycle Bin commands local, prompts on oversized deletes, and prunes on startup", async () => {
+  const parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-recycle-")));
+  const project = path.join(parent, "project");
+  const cwd = path.join(project, "nested");
+  const gitDirectory = path.join(project, ".git");
+  const dataDir = path.join(parent, "data");
+  const home = path.join(parent, "home");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(gitDirectory);
+  fs.mkdirSync(home);
+  const original = path.join(cwd, "big.txt");
+  fs.writeFileSync(original, "two bytes or more");
+  const bin = new RecycleBin(dataDir);
+  await bin.locked(() => bin.capture({ session: "expired", project }, [{ original, bytes: 17, kind: "file" }],
+    () => {}, new Date(Date.now() - 2 * 86_400_000)));
+  const model = await startFakeModel(new Map([["Delete big.txt", [["delete_file", { path: "big.txt" }]]]]));
+  const client = new AcpClient({
+    ...serverEnvironment(model.baseUrl, dataDir), HOME: home, USERPROFILE: home,
+    POCKET_HARNESS_FULL_ACCESS: "1", POCKET_HARNESS_RECYCLE_BIN_ENABLED: "",
+    POCKET_HARNESS_RECYCLE_BIN_DAYS: "1", POCKET_HARNESS_RECYCLE_BIN_MAX_FILE_MB: "0.000001",
+  });
+  try {
+    await client.request("initialize", t3InitializeParams());
+    assert.deepEqual(await bin.list(), []);
+    const { sessionId } = await client.request("session/new", { cwd, mcpServers: [] });
+    const { params: { update } } = await client.waitForNotification(entry => entry.params?.update?.sessionUpdate === "available_commands_update");
+    assert.ok(update.availableCommands.some(command => command.name === "recycle-bin"));
+    const prompt = text => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    client.elicitationHandler = ({ params }) => {
+      assert.equal(params.sessionId, sessionId);
+      assert.ok(params.toolCallId);
+      assert.equal(params.requestedSchema.properties.answer.oneOf[0].title, "Put in recycle bin anyway");
+      return { action: "accept", content: { answer: "keep" } };
+    };
+    assert.equal((await prompt("Delete big.txt")).stopReason, "end_turn");
+    assert.equal(fs.existsSync(original), false);
+    assert.equal((await bin.list()).length, 1);
+    const calls = model.calls.length;
+    client.elicitationHandler = ({ params }) => {
+      assert.deepEqual(params.requestedSchema.properties.answer.oneOf.map(choice => choice.title), ["This session only", "General settings", "Cancel"]);
+      return { action: "accept", content: { answer: "general" } };
+    };
+    await prompt("/recycle-bin off");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".pocket-harness", "config.json"), "utf8")).recycleBinEnabled, false);
+    const statusStart = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [
+      { type: "text", text: "/recycle-bin status" },
+      { type: "image", mimeType: "image/png", data: PNG.sync.write({ width: 1, height: 1, data: Buffer.alloc(4, 255) }).toString("base64") },
+      { type: "resource_link", uri: "file:///note.txt", name: "note.txt" },
+    ] });
+    assert.match(assistantTextSince(client, statusStart), /Recycle Bin is disabled/u);
+    const start = client.notifications.length;
+    await prompt("<t3_code_instructions>Client context</t3_code_instructions>\n<user_request>/recycle-bin --no-open</user_request>");
+    const link = assistantTextSince(client, start).match(/http:\/\/127\.0\.0\.1:\d+\/recycle-bin\?session=[\w-]+/u)[0];
+    assert.equal((await fetch(link)).status, 200);
+    const unrelatedFile = path.join(cwd, "unrelated.txt");
+    fs.writeFileSync(unrelatedFile, "keep");
+    await bin.locked(() => bin.capture(
+      { session: "unrelated", project: cwd },
+      [{ original: unrelatedFile, bytes: 4, kind: "file" }],
+      () => {},
+    ));
+    client.elicitationHandler = ({ params }) => {
+      assert.deepEqual(params.requestedSchema.properties.answer.oneOf.map(choice => choice.title),
+        ["Current session only", `Current project (${project})`, "Entire recycle bin", "Cancel"]);
+      fs.renameSync(gitDirectory, path.join(parent, "moved-git"));
+      return { action: "accept", content: { answer: "project" } };
+    };
+    await prompt("/recycle-bin empty");
+    assert.deepEqual((await bin.list()).map(batch => batch.context.project), [cwd]);
+    await prompt("/recycle-bin close");
+    assert.equal(model.calls.length, calls);
+    assert.ok(client.incomingRequests.every(request => request.method !== "session/request_permission"));
+    await prompt("Persist the next normal turn");
+    const stored = await new SessionStore(dataDir).loadAsync(sessionId);
+    assert.doesNotMatch(JSON.stringify([stored.messages, stored.transcript]), /\/recycle-bin|Pocket Harness Recycle Bin/u);
+  } finally {
+    await client.close();
+    await model.close();
+    fs.rmSync(parent, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
 test("ACP audio and PDF attachments reach the model and survive session replay", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-data-"));
@@ -1860,7 +1944,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.ok(commandsNotification, "expected advertised ACP commands");
     assert.deepEqual(
       commandsNotification.params.update.availableCommands.map((command) => command.name).filter((name) => !name.startsWith("$")),
-      ["compact", "undo", "redo", "restore-git", "branch", "efficient-mode", "operator-mode", "yap-mode", "config"],
+      ["compact", "undo", "redo", "restore-git", "recycle-bin", "branch", "efficient-mode", "operator-mode", "yap-mode", "config"],
     );
     const modelOption = newSession.configOptions.find((option) => option.id === "model");
     assert.ok(modelOption, "expected a model config option");

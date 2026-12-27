@@ -242,6 +242,7 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
         ? await narrowWalkStartPath(startPath, pattern)
         : { walkPath: startPath, missing: false, attemptedPath: startPath };
     const globFileFilter = (entry: import("../../gitignore.js").WorkspaceFileEntry) => {
+      if (context.workspace.isPrivatePath(entry.absolutePath)) return false;
       const relative = stat.isFile()
         ? path.basename(startPath)
         : path.relative(startPath, entry.absolutePath).split(path.sep).join("/");
@@ -255,7 +256,7 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
 
     const matchedBeforeRoot = matchedItems.length;
     const rootStartAfter = rootIndex === startRootIndex ? startAfter : undefined;
-    if (!narrowedGlob.missing) {
+    if (!narrowedGlob.missing && !context.workspace.isPrivatePath(narrowedGlob.walkPath)) {
       const statBatch: Array<{
         entry: import("../../gitignore.js").WorkspaceFileEntry;
         skippedNoisyAtEntry: number;
@@ -378,6 +379,7 @@ export async function toolGlob(args: Record<string, unknown>, context: ToolConte
         ...(rootStartAfter === undefined ? {} : { startAfter: rootStartAfter }),
         entryTypes: entryType,
         fileFilter: globFileFilter,
+        shouldDescend: (relative) => !context.workspace.isPrivatePath(path.resolve(workspaceRoot, relative)),
         signal: context.signal,
         state: walkState,
       })) {

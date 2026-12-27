@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
@@ -95,11 +96,16 @@ export function extractLoadedNestedInstructions(
   return result;
 }
 import { Workspace } from "../workspace.js";
+import { binContext } from "./recycleBinFlow.js";
+import { projectsOverlap } from "../recycleBin/activity.js";
+import { BrowserBin } from "../recycleBin/browser.js";
+import { binPath, projectFor } from "../recycleBin/store.js";
 import { errorMessage, expandDisabledTools, newId, toStoredSession } from "./helpers.js";
 import type { AgentSession } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class SessionManager {
+  private readonly binPages = new Map<string, { session: AgentSession; page: BrowserBin }>();
   constructor(private readonly rt: AgentRuntime) {}
 
   async newSession(
@@ -122,6 +128,7 @@ export class SessionManager {
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
+      privateDirectory: effectiveConfig.dataDir && binPath(effectiveConfig.dataDir),
       canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     debug?.(`Performance: workspace setup duration_ms=${Math.round(performance.now() - workspaceStarted)}`);
@@ -265,6 +272,7 @@ export class SessionManager {
     const effectiveYapMode = yapModeOverride ?? (effectiveConfig.yapMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
+      privateDirectory: effectiveConfig.dataDir && binPath(effectiveConfig.dataDir),
       canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
@@ -496,6 +504,7 @@ export class SessionManager {
         : source.additionalDirectories,
       {
         allowOutsideRoots: fullAccess,
+        privateDirectory: sourceCfg.dataDir && binPath(sourceCfg.dataDir),
         canReadSkillCompanions: (dir) => canReadSkillCompanions(sourceCfg.dataDir, dir),
       },
     );
@@ -941,6 +950,7 @@ export class SessionManager {
   }
 
   async closeConfigUi(): Promise<void> {
+    this.binPages.clear();
     this.rt.configUiGeneration += 1;
     const starting = this.rt.configUiStarting;
     const existing = this.rt.configUiServer;
@@ -953,7 +963,7 @@ export class SessionManager {
     }
   }
 
-  async handleConfigCommand(arg?: string, signal?: AbortSignal): Promise<string> {
+  async handleConfigCommand(arg?: string, signal?: AbortSignal, binSession?: AgentSession): Promise<string> {
     if (signal?.aborted) return "";
     const normalized = (arg ?? "").trim().toLowerCase();
     if (normalized === "close" || normalized === "stop") {
@@ -978,6 +988,7 @@ export class SessionManager {
           const started = await startConfigUiServer({
             open: false,
             allowSaveWhileRunning: true,
+            recycleBinPage: (key) => this.binPages.get(key)?.page,
             onSaved: () => {
               this.reloadConfig();
             },
@@ -989,7 +1000,10 @@ export class SessionManager {
           }
           this.rt.configUiServer = started;
           void started.waitUntilClosed().then(() => {
-            if (this.rt.configUiServer === started) this.rt.configUiServer = undefined;
+            if (this.rt.configUiServer === started) {
+              this.rt.configUiServer = undefined;
+              this.binPages.clear();
+            }
           });
           return started;
         })().finally(() => {
@@ -1009,6 +1023,35 @@ export class SessionManager {
     if (handle === undefined || this.rt.configUiServer !== handle) {
       return `Closed the ${APP_TITLE} settings helper.`;
     }
+    let url = handle.url;
+    if (binSession !== undefined) {
+      let key = [...this.binPages].find(([, entry]) => entry.session === binSession)?.[0];
+      if (key === undefined) {
+        key = randomUUID();
+        const page = new BrowserBin({
+          dataDir: () => this.rt.config.dataDir,
+          days: () => this.rt.config.recycleBinDays ?? 1,
+          context: () => binContext(binSession),
+          isBusy: async (affected) => {
+            const sessions = new Set([binSession, ...(this.rt.activeSessions?.() ?? []),
+              ...[...this.binPages.values()].map((entry) => entry.session)]);
+            for (const session of sessions) {
+              if (!session.shellJobs.hasRunningJobs() && session.shellJobs.listForegroundIds().length === 0 &&
+                  !session.activeSubagents?.size) continue;
+              const roots = await Promise.all(session.workspace.roots.map(projectFor));
+              if (projectsOverlap(affected, roots)) return true;
+              for (const child of session.activeSubagents ?? []) {
+                const childRoots = await Promise.all(child.workspace.roots.map(projectFor));
+                if (projectsOverlap(affected, childRoots)) return true;
+              }
+            }
+            return false;
+          },
+        });
+        this.binPages.set(key, { session: binSession, page });
+      }
+      url = new URL(`recycle-bin?session=${key}`, handle.url).href;
+    }
     let opened = false;
     if (!noOpen) {
       const { openBrowser } = await import("../configUi.js");
@@ -1016,7 +1059,12 @@ export class SessionManager {
       if (this.rt.configUiServer !== handle) {
         return `Closed the ${APP_TITLE} settings helper.`;
       }
-      opened = openBrowser(handle.url);
+      opened = openBrowser(url);
+    }
+    if (binSession !== undefined) {
+      return `${APP_TITLE} Recycle Bin running at ${url}` +
+        (noOpen ? "" : opened ? " (opened in your browser)." : " (open this URL in your browser).") +
+        " Click 'Close helper' in the page or run /recycle-bin close when finished.";
     }
     return (
       `${APP_TITLE} settings helper running at ${handle.url}` +
@@ -1027,7 +1075,7 @@ export class SessionManager {
           : " (open this URL in your browser).") +
       (isNoConfigEnv()
         ? " Saved changes will not apply in this run because clean-slate mode (--no-config / POCKET_HARNESS_NO_CONFIG) is active; restart normally to use them."
-        : " Start a new thread after saving. Running sessions keep their current settings. Changing dataDir requires a restart.") +
+        : " Start a new thread after saving. Running sessions keep their current settings. Recycle Bin retention applies immediately to the shared bin. Changing dataDir requires a restart.") +
       " Click 'Close helper' in the page or run /config close when finished."
     );
   }

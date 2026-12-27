@@ -19,6 +19,7 @@ export interface ConfigUiOptions {
   searchTestProviderTimeoutMs?: number;
   onReady?: (info: { url: string; port: number; token: string }) => void;
   onSaved?: () => void;
+  recycleBinPage?: (key: string) => import("../recycleBin/browser.js").BrowserBin | undefined;
 }
 
 export interface ConfigUiServer {

@@ -422,8 +422,9 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
       root: workspace.cwd,
       includeIgnored,
       entryTypes: foldersOnly ? "dirs" : "all",
-      fileFilter: (entry) => !isGitMetadataPath(entry.relativePath, "/") && matcher.test(entry.relativePath),
-      shouldDescend: (relativePath) => !isGitMetadataPath(relativePath, "/") && !matcher.test(relativePath),
+      fileFilter: (entry) => !workspace.isPrivatePath(entry.absolutePath) && !isGitMetadataPath(entry.relativePath, "/") && matcher.test(entry.relativePath),
+      shouldDescend: (relativePath) => !workspace.isPrivatePath(path.resolve(workspace.cwd, relativePath)) &&
+        !isGitMetadataPath(relativePath, "/") && !matcher.test(relativePath),
       maxFiles: MAX_DELETE_MATCHES,
       deadlineMs: deadline,
       signal,
@@ -457,6 +458,7 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
   let requiresConfirmation = pattern !== undefined && paths.length > 0;
   const lines: string[] = [];
   for (const target of targets) {
+    if (workspace.containsPrivatePath(target.path)) throw new ToolInputError("This deletion overlaps private application storage.");
     const entries = await collectDeleteEntries(target, workspace, signal, deadline);
     groups.push(entries);
     const label = JSON.stringify(workspace.display(target.path));
@@ -489,7 +491,7 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
   }
   descriptor.requiresPermission = paths.length > 0;
   const ignoreNote = includeIgnored ? "\nThe pattern can match Git-ignored paths." : "";
-  const preview = `Permanently delete ${counts}?${ignoreNote}\n\n${list}`;
+  const preview = `Delete ${counts}?${ignoreNote}\n\n${list}`;
   if (requiresConfirmation) {
     if (preview.length > MAX_DELETE_PREVIEW_CHARS) {
       throw new ToolInputError("Delete list is too long to preview. Use a narrower pattern.");
@@ -521,17 +523,7 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
   const unrestorablePaths = groups.flatMap((entries) => entries.filter((entry) =>
     !entry.stat.isFile() || throughGitPath || isGitMetadataPath(entry.path),
   ).map((entry) => entry.path));
-  return {
-    descriptor,
-    paths: groups.flatMap((entries) => entries.filter((entry) => entry.stat.isFile()).map((entry) => entry.path)),
-    ...(unrestorablePaths.length > 0 ? { unrestorablePaths } : {}),
-    ...(requiresConfirmation ? { preview: textContent(preview) } : {}),
-    result: {
-      output: paths.length === 0 ? "No files or folders matched. Nothing deleted." : `Deleted ${counts}.\n${list}`,
-      isError: false,
-      rawOutput: { paths },
-    },
-    async commit() {
+  const commit = async () => {
       throwIfAborted(signal);
       for (const entries of groups) {
         for (const entry of entries) {
@@ -558,7 +550,19 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
           }
         }
       }
+  };
+  return {
+    descriptor,
+    paths: groups.flatMap((entries) => entries.filter((entry) => entry.stat.isFile()).map((entry) => entry.path)),
+    ...(unrestorablePaths.length > 0 ? { unrestorablePaths } : {}),
+    ...(requiresConfirmation ? { preview: textContent(preview) } : {}),
+    result: {
+      output: paths.length === 0 ? "No files or folders matched. Nothing deleted." : `Deleted ${counts}.\n${list}`,
+      isError: false,
+      rawOutput: { paths },
     },
+    commit: context.deletionProtection === undefined || throughGitPath ? commit :
+      () => context.deletionProtection!.protect(groups, (entry) => verifyDeleteEntry(workspace, entry), commit),
   };
 }
 

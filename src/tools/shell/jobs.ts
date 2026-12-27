@@ -124,6 +124,7 @@ export class ShellJobManager {
     timeoutMs: number,
     cwd: string,
     persistent = false,
+    onClose?: () => void,
   ): { id: string; pid: number | undefined; status: ShellJobStatus } {
     const shell = detectShell();
     const script = shell.kind === "powershell" ? wrapPowerShellCommand(command) : command;
@@ -211,6 +212,7 @@ export class ShellJobManager {
       job.exitCode = null;
     });
     child.on("close", (code, signal) => {
+      onClose?.();
       const stdoutTail = stdoutAnsi.push(stdoutDecoder.end()) + stdoutAnsi.end();
       if (stdoutTail.length > 0) {
         appendText("stdout", stdoutTail);

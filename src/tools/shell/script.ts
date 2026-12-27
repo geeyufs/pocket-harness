@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { throwIfAborted } from "../../abort.js";
+import { registerProjectWork } from "../../recycleBin/activity.js";
 import { detectScriptRuntime, isWindowsFullyQualifiedPath, listAvailableScriptLanguages, type ScriptLanguage } from "../../shell.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import type { Workspace } from "../../workspace.js";
@@ -341,7 +342,15 @@ export async function toolShell(args: Record<string, unknown>, context: ToolCont
     if (context.jobs === undefined) {
       throw new Error("Background jobs are not available in this context.");
     }
-    const started = context.jobs.start(command, timeoutMs, context.workspace.cwd, persistent);
+    const release = await registerProjectWork(context.workspace.roots, context.signal);
+    let started;
+    try {
+      throwIfAborted(context.signal);
+      started = context.jobs.start(command, timeoutMs, context.workspace.cwd, persistent, release);
+    } catch (error) {
+      release();
+      throw error;
+    }
     const output = `Started background job ${started.id}${started.pid === undefined ? "" : ` (pid ${started.pid})`}. Use job_wait, job_output, job_kill, or job_list.`;
     return {
       output,

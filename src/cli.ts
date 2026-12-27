@@ -4,9 +4,21 @@ import * as path from "node:path";
 import { APP_TITLE, VERSION } from "./version.js";
 import { parseArgs, USAGE } from "./cli/args.js";
 import { runInteractive, runOneShot, runSessions } from "./cli/interactive.js";
+import type { HarnessConfig } from "./config.js";
 
 if (process.platform === "win32") {
   process.env.NoDefaultCurrentDirectoryInExePath = "1";
+}
+
+async function pruneRecycleBin(config: HarnessConfig): Promise<void> {
+  try {
+    if (!fs.existsSync(path.resolve(config.dataDir, "recycle-bin"))) return;
+    const { RecycleBin } = await import("./recycleBin/store.js");
+    const bin = new RecycleBin(config.dataDir);
+    await bin.locked(() => bin.prune(config.recycleBinDays ?? 1));
+  } catch (error) {
+    process.stderr.write(`Could not remove expired Recycle Bin items: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
 }
 
 async function runEmbeddedNodeScript(
@@ -64,7 +76,8 @@ async function main(): Promise<void> {
     process.env.POCKET_HARNESS_NO_CONFIG = "1";
   }
   if (options.command === "config") {
-    const { runConfigUi } = await import("./configUi.js");
+    const [{ runConfigUi }, { loadConfig }] = await Promise.all([import("./configUi.js"), import("./config.js")]);
+    await pruneRecycleBin(loadConfig().config);
     await runConfigUi({
       ...(options.noOpen ? { open: false } : {}),
       ...(options.port === undefined ? {} : { port: options.port }),
@@ -109,6 +122,7 @@ async function main(): Promise<void> {
       const configStarted = performance.now();
       const loaded = loadConfig();
       if (loaded.config.debug) writeDebugLog(loaded.config.dataDir, `Performance: startup mode=acp registration_ms=${registrationMs} config_ms=${Math.round(performance.now() - configStarted)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`, "debug");
+      await pruneRecycleBin(loaded.config);
       if (options.fullAccess) loaded.config.fullAccess = true;
       await runAcpServer(loaded.config, { forceFullAccess: options.fullAccess });
     } finally {
@@ -124,6 +138,7 @@ async function main(): Promise<void> {
     const release = await registerRunningAgent("run", options.cwd);
     try {
       const loaded = loadConfig();
+      await pruneRecycleBin(loaded.config);
       if (options.fullAccess) loaded.config.fullAccess = true;
       await runOneShot(loaded, options);
     } finally {
@@ -138,6 +153,7 @@ async function main(): Promise<void> {
   const release = await registerRunningAgent("interactive", options.cwd);
   try {
     const loaded = loadConfig();
+    await pruneRecycleBin(loaded.config);
     if (options.fullAccess) loaded.config.fullAccess = true;
     await runInteractive(loaded, options);
   } finally {

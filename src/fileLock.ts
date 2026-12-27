@@ -2,6 +2,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { buildChildEnv } from "./config.js";
 import { windowsSystem32Path } from "./shell.js";
@@ -167,14 +168,16 @@ function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
 }
 
-export function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number, expectedIdentity?: string): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "EPERM";
   }
+  if (expectedIdentity === undefined) return true;
+  const identity = readProcessIdentity(pid);
+  return identity === undefined || identity === expectedIdentity;
 }
 
 function parseLockMetadata(rawText: string): LockMetadata | undefined {
@@ -594,7 +597,7 @@ async function registerTicketAsync(
 
 export async function acquireBakeryLock(
   lockPath: string,
-  options: AcquireLockOptions,
+  options: AcquireLockOptions & { signal?: AbortSignal },
 ): Promise<() => void> {
   const lockDir = `${lockPath}.d`;
   const token = NodeCrypto.randomUUID();
@@ -606,12 +609,13 @@ export async function acquireBakeryLock(
   let ticketInfo: { choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number } | undefined;
   try {
     while (ticketInfo === undefined) {
+      options.signal?.throwIfAborted();
       try {
         ticketInfo = await registerTicketAsync(lockDir, token);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           if (Date.now() >= deadline) throw new Error(timeoutMessage);
-          await new Promise((resolve) => setTimeout(resolve, pollMs));
+          await delay(pollMs, undefined, { signal: options.signal });
           continue;
         }
         throw error;
@@ -619,6 +623,7 @@ export async function acquireBakeryLock(
     }
 
     while (true) {
+      options.signal?.throwIfAborted();
       const status = await checkWaitStatusAsync(
         lockDir,
         token,
@@ -628,9 +633,10 @@ export async function acquireBakeryLock(
       if (status === "ready") break;
       if (status === "evicted") throw new Error(timeoutMessage);
       if (Date.now() >= deadline) throw new Error(timeoutMessage);
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await delay(pollMs, undefined, { signal: options.signal });
     }
 
+    options.signal?.throwIfAborted();
     const stopHeartbeat = startLockHeartbeat(
       ticketInfo.ticketPath,
       token,

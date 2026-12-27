@@ -5,6 +5,7 @@ import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGit
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { runGitBackupAction } from "./gitBackupFlow.js";
+import { protectionFor } from "./recycleBinFlow.js";
 import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
@@ -111,12 +112,14 @@ export class ToolRunnerManager {
       const fileOperation = FILE_OPERATION_TOOLS.has(call.name);
       const checkpointTool = call.name === "diff_turn" || call.name === "restore_turn";
       const initialDescriptor = fileOperation || checkpointTool ? undefined : describeToolCall(call.name, args, session.workspace);
-      const context = { workspace: session.workspace, config: this.rt.context.configForSession(session), signal };
+      const deletionProtection = call.name === "delete_file" || call.name === "apply_patch" ?
+        protectionFor(this.rt, session, host, signal, call.id) : undefined;
+      const context = { workspace: session.workspace, config: this.rt.context.configForSession(session), signal, deletionProtection };
       if (call.name === "diff_turn" || call.name === "restore_turn") {
         edit = await prepareTurnFileTool(call.name, args, context, (id) =>
           this.rt.store.loadTurnFiles(session.id, id, toolMetadata?.turnFiles?.id));
       } else if (
-        fileOperation ||
+        fileOperation || (call.name === "apply_patch" && deletionProtection !== undefined && !isReadOnlyDryRun) ||
         (session.fullAccess !== true &&
           PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name) &&
           initialDescriptor?.requiresPermission !== false)
@@ -776,14 +779,16 @@ export class ToolRunnerManager {
         });
         throw abortError(detailedAbort ? error.message : "Aborted");
       }
-      const message = [errorMessage(error), checkpointWarning].filter(Boolean).join("\n\n");
+      const message = [error instanceof CancelledWithOutputError ? error.output : `Error: ${errorMessage(error)}`, checkpointWarning]
+        .filter(Boolean).join("\n\n");
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,
         status: "failed",
-        content: textUpdate(`Error: ${message}`),
+        content: textUpdate(message),
       });
-      return `Error: ${message}`;
+      if (error instanceof CancelledWithOutputError) throw error;
+      return message;
     }
   }
 }

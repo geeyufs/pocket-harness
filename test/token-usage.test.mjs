@@ -542,7 +542,7 @@ test("CLI shows token summary after replies, in /usage, and in /sessions and ses
   };
   try {
     // 1. One-shot run: stdout has reply only, stderr has [tokens] summary
-    const oneShot = await runCli(["run", "--cwd", workspace, "--yes", "say hi"], { env });
+    const oneShot = await runCli(["run", "--cwd", workspace, "--yes", "--no-title", "say hi"], { env });
     assert.equal(oneShot.code, 0, oneShot.stderr);
     assert.equal(oneShot.stdout.trim(), "Hello from fake model");
     assert.match(oneShot.stderr, /\[tokens\] turn: 150 \(120 in, 30 out, 40 cached\)/u);
@@ -554,7 +554,7 @@ test("CLI shows token summary after replies, in /usage, and in /sessions and ses
 
     // 3. Interactive mode: /usage before turn, send prompt, /usage after turn, /sessions
     const interactive = await runInteractiveCli(
-      ["--cwd", workspace, "--yes"],
+      ["--cwd", workspace, "--yes", "--no-title"],
       ["/usage", "hello again", "/usage", "/sessions", "/exit"],
       { env },
     );

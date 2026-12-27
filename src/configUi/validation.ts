@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, REASONING_EFFORTS, WEB_SEARCH_PROVIDER_TYPES, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import type { FieldOverrideInfo } from "./state.js";
-import { MAX_GIT_BACKUP_MB } from "../config/types.js";
+import { MAX_GIT_BACKUP_MB, MAX_RECYCLE_FILE_MB } from "../config/types.js";
 
 export const ALL_CONFIG_KEYS = [
   "baseUrl",
@@ -55,6 +55,9 @@ export const ALL_CONFIG_KEYS = [
   "gitBackups",
   "gitBackupMaxMb",
   "gitBackupRetention",
+  "recycleBinEnabled",
+  "recycleBinDays",
+  "recycleBinMaxFileMb",
   "instructions",
   "skills",
   "liveInstructionUpdates",
@@ -82,6 +85,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "allowLocalWebRequests",
   "liveInstructionUpdates",
   "gitBackups",
+  "recycleBinEnabled",
   "fullAccess",
   "efficientMode",
   "operatorMode",
@@ -762,6 +766,9 @@ export function validateAndSanitizePatch(
   checkBoolean("gitBackups");
   checkNumber("gitBackupMaxMb", { integer: true, min: 1, max: MAX_GIT_BACKUP_MB });
   checkNumber("gitBackupRetention", { integer: true, min: 1, max: Number.MAX_SAFE_INTEGER });
+  checkBoolean("recycleBinEnabled");
+  checkNumber("recycleBinDays", { integer: true, min: 1, max: 30 });
+  checkNumber("recycleBinMaxFileMb", { min: 0, max: MAX_RECYCLE_FILE_MB });
 
   return { sanitized, errors };
 }

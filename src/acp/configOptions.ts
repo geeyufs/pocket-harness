@@ -210,6 +210,11 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     input: { hint: "list | latest | backup ID" },
   },
   {
+    name: "recycle-bin",
+    description: "Open or manage the local Recycle Bin",
+    input: { hint: "--no-open | close | empty | on | off | status" },
+  },
+  {
     name: "branch",
     description: "Create a branched session copy from this conversation",
   },
@@ -232,8 +237,9 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
 ];
 
 export function availableCommandsForSession(session: AgentSession): acp.AvailableCommand[] {
-  const commands = [...AVAILABLE_COMMANDS];
-  const reserved = new Set(commands.map((command) => command.name));
+  const commands = AVAILABLE_COMMANDS.filter((command) =>
+    command.name !== "recycle-bin" || session.subagentParentSessionId === undefined);
+  const reserved = new Set(AVAILABLE_COMMANDS.map((command) => command.name));
   for (const command of discoverCommands(session.workspace.roots)) {
     if (reserved.has(command.name)) continue;
     reserved.add(command.name);

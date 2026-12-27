@@ -359,7 +359,20 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
       updateScopeChrome();
       renderSections();
       loadProviderCatalog(false);
-      window.addEventListener("focus", refreshRunningAgents);
+      window.addEventListener("focus", async () => {
+        void refreshRunningAgents();
+        if (dirty || activeTab !== "security") return;
+        try {
+          const latest = await api("/api/config");
+          if (dirty || activeTab !== "security") return;
+          serverState = latest;
+          loadDraftFromScope();
+          updateScopeChrome();
+          renderSections();
+        } catch {
+          // Keep the visible draft if the helper is no longer reachable.
+        }
+      });
       setInterval(refreshRunningAgents, 3000);
     } catch (err) {
       showBanner("err", "Could not load settings: " + err.message);

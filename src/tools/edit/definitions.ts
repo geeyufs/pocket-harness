@@ -50,7 +50,7 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "delete_file",
-      description: "Permanently delete a regular file or recursively delete a folder by literal path, or delete up to 100 files or folders matching a workspace-relative glob. Glob matching honors gitignore by default. Deleting a folder includes all of its contents. Matching globs, paths named .git or inside .git, and folders containing .git or a workspace root return a preview. Review it and repeat the exact call with its preview_id to confirm. In Full Access, model confirmation is sufficient.",
+      description: "Delete a regular file or recursively delete a folder by literal path, or delete up to 100 files or folders matching a workspace-relative glob. Glob matching honors gitignore by default. Deleting a folder includes all of its contents. Matching globs, paths named .git or inside .git, and folders containing .git or a workspace root return a preview. Review it and repeat the exact call with its preview_id to confirm. In Full Access, model confirmation is sufficient.",
       parameters: {
         type: "object",
         properties: {

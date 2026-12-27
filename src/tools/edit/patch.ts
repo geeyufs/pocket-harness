@@ -4,6 +4,8 @@ import type { ToolContext } from "../../types.js";
 import { booleanArg, stringArg, textContent, ToolInputError } from "../common.js";
 import { createGitRevisionRepoResolver, lookupGitTreeEntry, parseGitRevisionArg, readGitRevisionTextFile, toGitRepoRelativePathLexical } from "../git/exec.js";
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile } from "./atomic.js";
+import { sameEntry } from "../../recycleBin/deletion.js";
+import { isGitPath, statIfPresent } from "../../recycleBin/store.js";
 import { preparedEdit, type PreparedEdit, toolEditBatch } from "./ops.js";
 
 interface PatchLine {
@@ -527,12 +529,14 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       : undefined;
 
   const pending = new Map<string, PendingFileWrite>();
+  const gitTargets = new Set<string>();
   for (const { filePatch, filePath, displayPath } of resolvedFiles) {
     if (pending.has(filePath)) {
       throw new ToolInputError(`Patch contains multiple sections for ${displayPath}.`);
     }
     const creating = filePatch.oldPath === null;
     const deleting = filePatch.newPath === null;
+    if (deleting && isGitPath(path.resolve(context.workspace.cwd, filePatch.oldPath!))) gitTargets.add(filePath);
     const displayTarget = rev === undefined ? displayPath : `${displayPath} @ ${rev}`;
     let original = "";
     let originalBytes: Buffer | undefined;
@@ -653,5 +657,26 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       })),
     },
   );
-  return preparedEdit(context, fileList.map((file) => file.filePath), () => commitPendingWrites(fileList, context.signal), result);
+  const commit = async () => {
+    const protection = context.deletionProtection;
+    const write = () => commitPendingWrites(fileList, context.signal);
+    if (protection === undefined) return write();
+    const deletions = new Map(fileList.filter((file) =>
+      file.deleted && !gitTargets.has(file.filePath) && !isGitPath(file.filePath)).map((file) => [file.filePath, file]));
+    const groups = await Promise.all([...deletions.keys()].map(async (filePath) => {
+      const stat = await statIfPresent(filePath);
+      if (stat === undefined || !stat.isFile()) throw new Error(`Path changed after preview: ${filePath}`);
+      return [{ path: filePath, stat }];
+    }));
+    await protection.protect(groups, async (entry) => {
+      const file = deletions.get(entry.path)!;
+      const expected = file.originalBytes ?? Buffer.from(file.original, "utf8");
+      if (path.relative(entry.path, context.workspace.resolve(entry.path, "write")) !== "" ||
+          !sameEntry(await statIfPresent(entry.path), entry.stat) ||
+          !(await fs.promises.readFile(entry.path)).equals(expected)) {
+        throw new Error(`Path changed after preview: ${entry.path}`);
+      }
+    }, write);
+  };
+  return preparedEdit(context, fileList.map((file) => file.filePath), commit, result);
 }

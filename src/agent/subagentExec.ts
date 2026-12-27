@@ -1,9 +1,11 @@
 import { abortError } from "../abort.js";
 import type { LlmToolCall } from "../llm.js";
+import { registerProjectWork } from "../recycleBin/activity.js";
 import type { AgentEvent, AgentHost } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { type AgentSession, CancelledWithOutputError, type ManagedSubagent, type SubagentRunStatus, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
+import { setRecycleBinParent } from "./recycleBinFlow.js";
 
 export class SubagentExecManager {
   constructor(private readonly rt: AgentRuntime) {}
@@ -19,6 +21,7 @@ export class SubagentExecManager {
     options: { background: boolean; isFollowUp: boolean },
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const child = entry.session;
+    setRecycleBinParent(child, session);
     const runController = new AbortController();
     const onParentAbort = () => runController.abort();
     if (!options.background) {
@@ -229,7 +232,9 @@ export class SubagentExecManager {
 
     let run!: Promise<void>;
     run = (async () => {
+      let release: (() => void) | undefined;
       try {
+        release = await registerProjectWork([...session.workspace.roots, ...child.workspace.roots], runController.signal);
         const stop = await this.rt.promptRunner.prompt(child, { text: promptText }, childHost, runController.signal);
         if (
           exposedChild !== undefined &&
@@ -313,6 +318,7 @@ export class SubagentExecManager {
           }
         }
       } finally {
+        release?.();
         if (!options.background) signal.removeEventListener("abort", onParentAbort);
         if (this.rt.runningSubagentIds.get(child.id) === runDone) {
           this.rt.runningSubagentIds.delete(child.id);

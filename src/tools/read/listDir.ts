@@ -153,6 +153,7 @@ async function toolListDirSummary(
   };
 
   const fileFilter = (entry: import("../../gitignore.js").WorkspaceFileEntry): boolean => {
+    if (context.workspace.isPrivatePath(entry.absolutePath)) return false;
     if (skipNoisy && isNoisyFileName(entry.absolutePath)) {
       skippedNoisy += 1;
       return false;
@@ -167,6 +168,7 @@ async function toolListDirSummary(
     includeIgnored,
     entryTypes: "files",
     fileFilter,
+    shouldDescend: (relative) => !context.workspace.isPrivatePath(path.resolve(workspaceRoot, relative)),
     signal: context.signal,
     state: walkState,
   })) {
@@ -361,7 +363,8 @@ export async function toolListDir(args: Record<string, unknown>, context: ToolCo
       context,
     );
   }
-  const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  const entries = (await fs.promises.readdir(dirPath, { withFileTypes: true }))
+    .filter((entry) => !context.workspace.isPrivatePath(path.join(dirPath, entry.name)));
   entries.sort((left, right) => {
     if (left.isDirectory() !== right.isDirectory()) return left.isDirectory() ? -1 : 1;
     return left.name.localeCompare(right.name);

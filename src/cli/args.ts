@@ -67,7 +67,7 @@ Usage:
       Open a local browser settings page to view and edit configuration.
 
 Interactive commands:
-  /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit
+  /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /recycle-bin [--no-open|close|empty|on|off|status], /branch [title], /tree, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL

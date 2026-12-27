@@ -21,6 +21,7 @@ import {
   toolOutcomeMessage,
 } from "./types.js";
 import { editPathsOverlap, errorMessage, toolBatchInfo } from "./helpers.js";
+import { recycleBinFileSettings } from "./recycleBinFlow.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class PromptToolBatchManager {
@@ -324,8 +325,9 @@ export class PromptToolBatchManager {
     // or persist their results, so their combined size obeys the quota.
     const reservedToolImages: ToolAttachment[] = [];
     const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[]; editPaths?: Set<string> }> = [];
+    const { enabled, max } = recycleBinFileSettings(this.rt, session);
     for (const call of toolCalls) {
-      const info = toolBatchInfo(session, call, stepBindings);
+      const info = toolBatchInfo(session, call, stepBindings, enabled && max !== undefined);
       const previous = batches.at(-1);
       if (
         info.kind === "edit" &&

@@ -232,6 +232,7 @@ export interface AcpHostOptions {
   supportsTokenUsage: boolean;
   cursorDelivery?: AcpCursorDelivery;
   replay?: boolean;
+  localCommand?: boolean;
   onTurnUsage?: (usage: TokenUsage) => void;
 }
 

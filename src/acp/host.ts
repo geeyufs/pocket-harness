@@ -379,7 +379,7 @@ export function makeAcpHost(
     host.emit = async (event) => {
       const ephemeralUsage = event.type === "token_usage" ||
         (event.type === "subagent_event" && event.event.type === "token_usage");
-      if (event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
+      if (!options.localCommand && event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
         recordTranscriptEvent(session.transcript, event);
       }
       return batcher.emit(event);

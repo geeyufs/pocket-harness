@@ -34,6 +34,26 @@ test("a failed file tool does not mark a concurrent edit as restorable", async (
   assert.equal(await fs.readFile(file, "utf8"), "concurrent edit");
 });
 
+test("a partial folder deletion retains checkpoint issues for entries it removed", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const removed = path.join(workspace.cwd, "removed");
+  const remaining = path.join(workspace.cwd, "remaining");
+  await fs.mkdir(removed);
+  await fs.mkdir(remaining);
+  let stored;
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  const failure = new Error("Could not remove remaining folder");
+
+  await assert.rejects(recorder.record([], signal, async () => {
+    await fs.rmdir(removed);
+    throw failure;
+  }, assert.fail, [removed, remaining]), (error) => error === failure);
+  const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.deepEqual(checkpoint.files.map((entry) => entry.path), [removed]);
+  assert.match(checkpoint.files[0].issue, /cannot restore/);
+  assert.equal((await fs.stat(remaining)).isDirectory(), true);
+});
+
 test("checkpoint save failures preserve whether the file operation ran and its original error", async (t) => {
   const { workspace, file, signal } = await fixture(t);
   const diskError = new Error("Disk full");

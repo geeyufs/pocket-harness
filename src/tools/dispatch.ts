@@ -48,10 +48,10 @@ export async function executeTool(
       case "apply_patch": {
         const edit = await prepareEdit(name, args, context);
         if (edit.descriptor?.explicitApproval) {
-          throw new ToolInputError("Glob deletion requires an interactive client to confirm the matched paths.");
+          throw new ToolInputError("This deletion requires an interactive client to approve the preview.");
         }
         if (context.commitFileEdit !== undefined && edit.paths !== undefined) {
-          await context.commitFileEdit(edit.paths, edit.commit);
+          await context.commitFileEdit(edit.paths, edit.commit, edit.unrestorablePaths);
         } else {
           await edit.commit();
         }

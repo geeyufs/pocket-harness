@@ -73,7 +73,8 @@ test("file operations preserve binary data and require explicit overwrite", asyn
   assert.equal(fs.existsSync(path.join(root, destination)), false);
   assert.equal((await run("delete_file", { path: source })).isError, false);
   assert.match((await run("delete_file", { path: source })).output, /does not exist/);
-  assert.match((await run("delete_file", { path: "nested" })).output, /regular file/);
+  assert.equal((await run("delete_file", { path: "nested" })).isError, false);
+  assert.equal(fs.existsSync(path.join(root, "nested")), false);
 });
 
 test("file operations reject unsafe paths and refuse incomplete or unconfirmed glob deletion", async (t) => {
@@ -93,12 +94,63 @@ test("file operations reject unsafe paths and refuse incomplete or unconfirmed g
   for (const pattern of ["", "../*.txt", "nested\\..\\*.txt"]) {
     assert.match((await run("delete_file", { pattern })).output, /workspace-relative/);
   }
-  assert.match((await run("delete_file", { pattern: "*.txt" })).output, /requires an interactive client/);
+  const preview = await run("delete_file", { pattern: "*.txt" });
+  assert.match(preview.output, /Nothing deleted.*preview_id/);
+  assert.match((await run("delete_file", { pattern: "*.txt", preview_id: preview.rawOutput.preview_id })).output, /requires an interactive client/);
   assert.equal((await run("delete_file", { pattern: "*.missing" })).isError, false);
   for (let index = 0; index < 101; index++) fs.writeFileSync(path.join(root, `file-${index}.tmp`), "");
   assert.match((await run("delete_file", { pattern: "*.tmp" })).output, /complete delete list/);
   assert.equal(fs.readdirSync(root).length, 102);
   assert.equal(fs.readFileSync(outsideFile, "utf8"), "safe");
+});
+
+test("literal folder deletion removes nested contents without following links", async (t) => {
+  const root = tempDir("delete-recursive");
+  const outside = tempDir("delete-link-target");
+  t.after(() => { removeDir(root); removeDir(outside); });
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const target = path.join(root, "scratch [1]");
+  const foreignFile = path.join(outside, "keep.txt");
+  fs.mkdirSync(path.join(target, "nested", "empty"), { recursive: true });
+  fs.writeFileSync(path.join(target, "nested", "delete.txt"), "scratch");
+  fs.writeFileSync(foreignFile, "safe");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  fs.symlinkSync(outside, path.join(target, "linked"), linkType);
+  const localLink = path.join(target, "local-link");
+  fs.symlinkSync(path.join(target, "nested"), localLink, linkType);
+
+  const rejected = await executeTool("delete_file", { path: localLink }, context);
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.output, /Symbolic links are unsupported/);
+  assert.equal(fs.lstatSync(localLink).isSymbolicLink(), true);
+
+  const result = await executeTool("delete_file", { path: "scratch [1]" }, context);
+  assert.equal(result.isError, false, result.output);
+  assert.match(result.output, /Deleted 1 folder/);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(fs.readFileSync(foreignFile, "utf8"), "safe");
+});
+
+test("folder deletion preserves new entries when it cannot finish", async (t) => {
+  const root = tempDir("delete-new-child");
+  t.after(() => removeDir(root));
+  const context = contextFor(new Workspace(root), makeConfig(root));
+  const folder = path.join(root, "scratch");
+  const original = path.join(folder, "original.txt");
+  const late = path.join(folder, "late.txt");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(original, "scratch");
+  const unlink = fs.promises.unlink;
+  t.mock.method(fs.promises, "unlink", async (file) => {
+    await unlink(file);
+    if (path.relative(file, original) === "") fs.writeFileSync(late, "new content");
+  });
+
+  const result = await executeTool("delete_file", { path: "scratch" }, context);
+  assert.equal(result.isError, true);
+  assert.match(result.output, /Deleted 1 item.*before stopping.*ENOTEMPTY/);
+  assert.equal(fs.existsSync(original), false);
+  assert.equal(fs.readFileSync(late, "utf8"), "new content");
 });
 
 test("narrow delete glob skips unrelated unreadable directories and honors parent ignores", async (t) => {
@@ -119,11 +171,11 @@ test("narrow delete glob skips unrelated unreadable directories and honors paren
   });
 
   const result = await executeTool("delete_file", { pattern: "scratch/*.tmp" }, context);
-  assert.match(result.output, /requires an interactive client/);
+  assert.match(result.output, /Nothing deleted.*preview_id/);
   assert.equal(probe.mock.calls.some((call) => path.relative(unrelated, call.arguments[0]) === ""), false);
   const ignored = await executeTool("delete_file", { pattern: "scratch/ignore*.tmp" }, context);
   assert.equal(ignored.isError, false);
-  assert.match(ignored.output, /No files matched/);
+  assert.match(ignored.output, /No files or folders matched/);
   const broad = await executeTool("delete_file", { pattern: "**/*.tmp" }, context);
   assert.match(broad.output, /directories or ignore rules could not be read/);
 });
@@ -1247,20 +1299,23 @@ test("system prompt and shell tool descriptions direct file inspection to built-
     assert.match(defaultPrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
     assert.match(defaultPrompt, /Batch independent read, search, and git inspection tool calls in parallel in the same turn/);
     assert.match(defaultPrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+    assert.match(defaultPrompt, /Use delete_file for deleting files and folders\. Do not use shell/);
     assert.match(defaultPrompt, /checking working-tree status \("status"\), viewing recent commit history \("log"\)/);
 
     const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base prompt." });
     assert.match(overridePrompt, /Use the dedicated built-in tools for reading files \(read_file\)/);
     assert.match(overridePrompt, /Batch independent read, search, and git inspection tool calls in parallel in the same turn/);
     assert.match(overridePrompt, /Reserve shell(?: and run_snippet)? for actual command execution/);
+    assert.match(overridePrompt, /Use delete_file for deleting files and folders/);
     assert.match(overridePrompt, /slices \(batch-read up to 20/);
     assert.match(overridePrompt, /compact folder-rollup summary \(summary: true/);
     assert.match(overridePrompt, /per-file stats with totals \(include_stats: true\)/);
     assert.match(overridePrompt, /checking working-tree status \("status"\), viewing recent commit history \("log"\)/);
 
-    const withoutDisabled = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet", "inspect_git"] });
+    const withoutDisabled = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet", "inspect_git", "delete_file"] });
     assert.doesNotMatch(withoutDisabled, /run_snippet/);
     assert.doesNotMatch(withoutDisabled, /inspect_git/);
+    assert.doesNotMatch(withoutDisabled, /delete_file/);
     assert.match(withoutDisabled, /Batch independent read and search tool calls in parallel in the same turn/);
     assert.match(withoutDisabled, /Reserve shell for actual command execution/);
 

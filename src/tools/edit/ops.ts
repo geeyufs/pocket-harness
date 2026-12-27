@@ -1,10 +1,11 @@
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { abortError, throwIfAborted } from "../../abort.js";
 import { writeDebugLog } from "../../debugLog.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles, type GitIgnoreWalkState } from "../../gitignore.js";
 import type { ToolContext, ToolContent, ToolDescriptor, ToolResult } from "../../types.js";
-import type { Workspace } from "../../workspace.js";
+import { pathIsWithinRoot, type Workspace } from "../../workspace.js";
 import { readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
 import { readExistingSnapshotIfPresent } from "../read/common.js";
@@ -18,6 +19,7 @@ export interface PreparedEdit {
   descriptor?: ToolDescriptor;
   preview?: ToolContent[];
   paths?: readonly string[];
+  unrestorablePaths?: readonly string[];
 }
 
 const TURN_FILE_SCOPE = "Covers this session's built-in file mutations within workspace roots, including restores. Checkpoints hold up to 200 paths, 8 MiB per file, and 32 MiB per turn.";
@@ -234,6 +236,7 @@ export async function toolWriteFile(args: Record<string, unknown>, context: Tool
 const MAX_DELETE_MATCHES = 100;
 
 const MAX_DELETE_PREVIEW_CHARS = 12_000;
+const DELETE_PREVIEW_SALT = randomUUID();
 
 function resolveOperationPath(workspace: Workspace, input: string, mode: "read" | "write"): string {
   const literal = path.resolve(workspace.cwd, input);
@@ -242,7 +245,7 @@ function resolveOperationPath(workspace: Workspace, input: string, mode: "read" 
   }
   const resolved = workspace.resolve(input, mode);
   if (fs.lstatSync(literal, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new ToolInputError(`Expected a regular file, found a symbolic link: ${input}`);
+    throw new ToolInputError(`Symbolic links are unsupported by file operations: ${input}`);
   }
   return resolved;
 }
@@ -265,8 +268,8 @@ export function describeFileOperation(
         throw new ToolInputError("Delete pattern must be a non-empty workspace-relative glob without parent traversal.");
       }
       return {
-        name, kind: "edit", title: "Delete files matching glob",
-        rawInput: { pattern }, requiresPermission: true, explicitApproval: true,
+        name, kind: "edit", title: "Delete files or folders matching glob",
+        rawInput: { pattern }, requiresPermission: true,
       };
     }
     const target = resolveOperationPath(workspace, input!, "write");
@@ -322,11 +325,15 @@ function verifyFileOperationTarget(
   }
 }
 
+function isGitMetadataPath(filePath: string, separator: string = path.sep): boolean {
+  return filePath.split(separator).some((part) => part.toLowerCase() === ".git");
+}
+
 function deleteGlobStart(workspace: Workspace, pattern: string): string | undefined {
   const prefix = extractGlobDirectoryPrefix(pattern);
+  if (prefix !== undefined && isGitMetadataPath(prefix, "/")) return undefined;
   let candidate = workspace.cwd;
   for (const part of prefix?.split("/") ?? []) {
-    if (part.toLowerCase() === ".git") return undefined;
     candidate = path.join(candidate, part);
     // Match the walker, which skips symbolic-link directories.
     if (!fs.lstatSync(candidate, { throwIfNoEntry: false })?.isDirectory()) return undefined;
@@ -335,23 +342,81 @@ function deleteGlobStart(workspace: Workspace, pattern: string): string | undefi
   return path.relative(candidate, resolved) === "" ? resolved : undefined;
 }
 
+interface DeleteEntry {
+  path: string;
+  stat: fs.BigIntStats;
+}
+
+function deleteTarget(filePath: string): DeleteEntry {
+  const stat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) throw new ToolInputError(`File or folder does not exist: ${filePath}`);
+  if (!stat.isFile() && !stat.isDirectory()) {
+    throw new ToolInputError(`Expected a regular file or folder: ${filePath}`);
+  }
+  if (path.relative(path.parse(filePath).root, filePath) === "") {
+    throw new ToolInputError(`Cannot delete a filesystem root: ${filePath}`);
+  }
+  return { path: filePath, stat };
+}
+
+async function collectDeleteEntries(target: DeleteEntry, workspace: Workspace, signal: AbortSignal, deadline: number): Promise<DeleteEntry[]> {
+  const entries = [target];
+  for (const entry of entries) {
+    throwIfAborted(signal);
+    if (!entry.stat.isDirectory()) continue;
+    verifyDeleteEntry(workspace, entry);
+    const names = await fs.promises.readdir(entry.path);
+    names.sort();
+    for (const name of names) {
+      throwIfAborted(signal);
+      if (performance.now() >= deadline) {
+        throw new ToolInputError("Timed out while inspecting folder contents. Delete smaller folders or files separately.");
+      }
+      const child = path.join(entry.path, name);
+      const stat = await fs.promises.lstat(child, { bigint: true });
+      entries.push({ path: child, stat });
+    }
+  }
+  return entries;
+}
+
+function verifyDeleteEntry(workspace: Workspace, entry: DeleteEntry, phase: "snapshot" | "remove" = "snapshot"): void {
+  // Resolve the parent so links inside a deleted folder can be unlinked without following them.
+  const checkedPath = entry.stat.isSymbolicLink() ? path.dirname(entry.path) : entry.path;
+  const resolved = workspace.resolve(checkedPath, "write");
+  const current = fs.lstatSync(entry.path, { bigint: true, throwIfNoEntry: false });
+  const checkSizeAndTime = phase === "snapshot" || !entry.stat.isDirectory();
+  if (path.relative(checkedPath, resolved) !== "" || current === undefined ||
+      !sameFileIdentity(entry.stat, current) || entry.stat.mode !== current.mode ||
+      (phase === "snapshot" && entry.stat.ctimeNs !== current.ctimeNs) ||
+      (checkSizeAndTime && (entry.stat.size !== current.size || entry.stat.mtimeNs !== current.mtimeNs))) {
+    throw new Error(`Path changed after preview: ${entry.path}`);
+  }
+}
+
 export async function prepareFileDeletion(args: Record<string, unknown>, context: ToolContext): Promise<PreparedEdit> {
   const { workspace, signal } = context;
   const descriptor = describeFileOperation("delete_file", args, workspace);
   const { path: literal, pattern } = descriptor.rawInput as { path?: string; pattern?: string };
-  const files: Array<{ path: string; stat: fs.BigIntStats }> = [];
-  const start = pattern === undefined ? undefined : deleteGlobStart(workspace, pattern);
+  const suppliedPreview = stringArg(args, "preview_id", { optional: true });
+  const throughGitPath = typeof args.path === "string" && isGitMetadataPath(path.resolve(workspace.cwd, args.path));
+  const targets: DeleteEntry[] = [];
+  const glob = pattern?.replace(/[\\/]+$/u, "");
+  const start = glob === undefined ? undefined : deleteGlobStart(workspace, glob);
+  const deadline = performance.now() + DEFAULT_SEARCH_TIME_BUDGET_MS;
   if (literal !== undefined) {
-    files.push({ path: literal, stat: requireRegularFile(literal) });
-  } else if (pattern !== undefined && start !== undefined) {
-    const matcher = compilePathGlob(pattern);
+    targets.push(deleteTarget(literal));
+  } else if (glob !== undefined && start !== undefined) {
+    const matcher = compilePathGlob(glob);
+    const foldersOnly = glob !== pattern;
     const state: GitIgnoreWalkState = { truncated: false };
     for await (const entry of walkGitIgnoredFiles(start, {
       root: workspace.cwd,
-      fileFilter: (entry) => !entry.relativePath.split("/").some((part) => part.toLowerCase() === ".git") &&
-        matcher.test(entry.relativePath),
+      entryTypes: foldersOnly ? "dirs" : "all",
+      fileFilter: (entry) => !isGitMetadataPath(entry.relativePath, "/") && matcher.test(entry.relativePath),
+      shouldDescend: (relativePath) => !isGitMetadataPath(relativePath, "/") && !matcher.test(relativePath),
       maxFiles: MAX_DELETE_MATCHES,
-      deadlineMs: performance.now() + DEFAULT_SEARCH_TIME_BUDGET_MS,
+      deadlineMs: deadline,
       signal,
       state,
     })) {
@@ -359,7 +424,11 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
       if (path.relative(resolved, entry.absolutePath) !== "" || !workspace.contains(resolved)) {
         throw new Error(`Glob target changed during traversal: ${entry.absolutePath}`);
       }
-      files.push({ path: resolved, stat: requireRegularFile(resolved) });
+      const target = deleteTarget(resolved);
+      if (target.stat.isDirectory() !== (entry.kind === "dir")) {
+        throw new Error(`Glob target changed during traversal: ${entry.absolutePath}`);
+      }
+      targets.push(target);
     }
     throwIfAborted(signal);
     if (state.unreadableDirs) {
@@ -369,47 +438,114 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
       throw new ToolInputError("Timed out while enumerating the delete list. Use a narrower pattern or a literal path.");
     }
     if (state.truncated) {
-      throw new ToolInputError(`Could not enumerate a complete delete list (maximum ${MAX_DELETE_MATCHES} files). Use a narrower pattern or a literal path.`);
+      throw new ToolInputError(`Could not enumerate a complete delete list (maximum ${MAX_DELETE_MATCHES} matches). Use a narrower pattern or a literal path.`);
     }
   }
 
-  const paths = files.map((file) => file.path);
-  const list = paths.map((filePath) => JSON.stringify(workspace.display(filePath))).join("\n");
-  const preview = pattern === undefined ? undefined : `Permanently delete these ${paths.length} files?\n\n${list}`;
-  if (preview !== undefined && preview.length > MAX_DELETE_PREVIEW_CHARS) {
-    throw new ToolInputError("Delete list is too long to preview. Use a narrower pattern.");
+  const paths = targets.map((target) => target.path);
+  const groups: DeleteEntry[][] = [];
+  let folderCount = 0;
+  let requiresConfirmation = pattern !== undefined && paths.length > 0;
+  const lines: string[] = [];
+  for (const target of targets) {
+    const entries = await collectDeleteEntries(target, workspace, signal, deadline);
+    groups.push(entries);
+    const label = JSON.stringify(workspace.display(target.path));
+    const details: string[] = [];
+    if (target.stat.isDirectory()) {
+      const itemCount = entries.length - 1;
+      details.push("folder and all contents", `${itemCount} ${itemCount === 1 ? "item" : "items"} inside`);
+      folderCount++;
+      if (workspace.roots.some((root) => pathIsWithinRoot(root, target.path))) {
+        details.push("includes a workspace root");
+        requiresConfirmation = true;
+      }
+    }
+    if (throughGitPath || isGitMetadataPath(target.path) ||
+        entries.some((entry) => path.basename(entry.path).toLowerCase() === ".git")) {
+      details.push("includes Git metadata (.git)");
+      requiresConfirmation = true;
+    }
+    lines.push(details.length === 0 ? label : `${label} (${details.join(", ")})`);
   }
+  const counts = [
+    ...(paths.length > folderCount ? [`${paths.length - folderCount} file(s)`] : []),
+    ...(folderCount > 0 ? [`${folderCount} folder(s)`] : []),
+  ].join(" and ");
+  const list = lines.join("\n");
   if (pattern !== undefined) {
-    descriptor.title = `Delete ${paths.length} file(s) matching ${JSON.stringify(pattern)}`;
+    descriptor.title = `Delete ${counts || "matches"} matching ${JSON.stringify(pattern)}`;
     descriptor.rawInput = { pattern, paths };
     descriptor.locations = paths.flatMap(locationsFor);
-    descriptor.requiresPermission = paths.length > 0;
-    descriptor.explicitApproval = paths.length > 0;
   }
+  descriptor.requiresPermission = paths.length > 0;
+  const preview = `Permanently delete ${counts}?\n\n${list}`;
+  if (requiresConfirmation) {
+    if (preview.length > MAX_DELETE_PREVIEW_CHARS) {
+      throw new ToolInputError("Delete list is too long to preview. Use a narrower pattern.");
+    }
+    // The confirmation is valid only for this request and the snapshot the model reviewed.
+    const hash = createHash("sha256").update(JSON.stringify([DELETE_PREVIEW_SALT, workspace.cwd, literal, pattern]));
+    for (const entries of groups) {
+      for (const { path: entryPath, stat } of entries) {
+        const identity = [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].map(String);
+        hash.update(JSON.stringify([entryPath, identity]));
+      }
+    }
+    const previewId = hash.digest("hex").slice(0, 24);
+    if (suppliedPreview !== previewId) {
+      const stale = suppliedPreview === undefined ? "" : "The previous delete preview is no longer valid. ";
+      const output = `${stale}Nothing deleted. Review the preview below. If it matches the user's request, confirm by repeating the same delete_file call with preview_id: ${JSON.stringify(previewId)}.\n\n${preview}`;
+      return {
+        descriptor: { ...descriptor, title: `Preview: ${descriptor.title}`, requiresPermission: false },
+        result: { output, isError: false, rawOutput: { paths, preview_id: previewId } },
+        async commit() {},
+      };
+    }
+    descriptor.explicitApproval = !workspace.allowOutsideRoots;
+  } else if (suppliedPreview !== undefined) {
+    throw new ToolInputError("The previous delete preview is no longer valid. Nothing deleted.");
+  }
+
+  // A file checkpoint cannot recreate directory permissions, other non-file entries, or Git metadata.
+  const unrestorablePaths = groups.flatMap((entries) => entries.filter((entry) =>
+    !entry.stat.isFile() || throughGitPath || isGitMetadataPath(entry.path),
+  ).map((entry) => entry.path));
   return {
     descriptor,
-    paths,
-    ...(descriptor.explicitApproval && preview !== undefined ? { preview: textContent(preview) } : {}),
+    paths: groups.flatMap((entries) => entries.filter((entry) => entry.stat.isFile()).map((entry) => entry.path)),
+    ...(unrestorablePaths.length > 0 ? { unrestorablePaths } : {}),
+    ...(requiresConfirmation ? { preview: textContent(preview) } : {}),
     result: {
-      output: paths.length === 0 ? "No files matched. Nothing deleted." : `Deleted ${paths.length} file(s).\n${list}`,
+      output: paths.length === 0 ? "No files or folders matched. Nothing deleted." : `Deleted ${counts}.\n${list}`,
       isError: false,
       rawOutput: { paths },
     },
     async commit() {
       throwIfAborted(signal);
-      for (const file of files) verifyFileOperationTarget(workspace, file.path, file.stat);
-      let deleted = 0;
-      for (const file of files) {
-        try {
+      for (const entries of groups) {
+        for (const entry of entries) {
           throwIfAborted(signal);
-          verifyFileOperationTarget(workspace, file.path, file.stat);
-          await fs.promises.unlink(file.path);
-          deleted++;
-        } catch (error) {
-          if (deleted === 0) throw error;
-          const message = `Deleted ${deleted} of ${paths.length} approved files. Stopped at ${JSON.stringify(file.path)}: ${errorMessage(error)}`;
-          if (signal.aborted) throw abortError(message);
-          throw new Error(message);
+          verifyDeleteEntry(workspace, entry);
+        }
+      }
+      let deleted = 0;
+      for (const entries of groups) {
+        // Remove only entries in the snapshot, children first. rmdir fails if new children appeared.
+        for (const entry of entries.toReversed()) {
+          try {
+            throwIfAborted(signal);
+            const isDirectory = entry.stat.isDirectory();
+            verifyDeleteEntry(workspace, entry, "remove");
+            if (isDirectory) await fs.promises.rmdir(entry.path);
+            else await fs.promises.unlink(entry.path);
+            deleted++;
+          } catch (error) {
+            if (deleted === 0) throw error;
+            const message = `Deleted ${deleted} item(s) before stopping at ${JSON.stringify(entry.path)}: ${errorMessage(error)}`;
+            if (signal.aborted) throw abortError(message);
+            throw new Error(message);
+          }
         }
       }
     },

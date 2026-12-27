@@ -50,12 +50,13 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "delete_file",
-      description: "Permanently delete one regular file by literal path, or delete up to 100 regular files matching a workspace-relative glob after the user confirms the exact list, including in Full Access. Glob deletion honors gitignore.",
+      description: "Permanently delete a regular file or recursively delete a folder by literal path, or delete up to 100 files or folders matching a workspace-relative glob. Glob matching honors gitignore. Deleting a folder includes all of its contents. Matching globs, paths named .git or inside .git, and folders containing .git or a workspace root return a preview. Review it and repeat the exact call with its preview_id to confirm. In Full Access, model confirmation is sufficient.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Literal file path. Supply either path or pattern." },
-          pattern: { type: "string", description: "Glob relative to the working directory, such as scratch/**/*.tmp. Supply either path or pattern." },
+          path: { type: "string", description: "Literal file or folder path. Supply either path or pattern." },
+          pattern: { type: "string", description: "Glob relative to the working directory, such as scratch/**/*.tmp. End with / to match only folders. Supply either path or pattern." },
+          preview_id: { type: "string", description: "Confirmation ID returned by the delete preview. Repeat the same path or pattern with this ID to proceed." },
         },
         additionalProperties: false,
       },

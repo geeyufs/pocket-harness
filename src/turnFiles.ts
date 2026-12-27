@@ -156,16 +156,24 @@ export class TurnFileRecorder {
     signal: AbortSignal,
     mutate: () => Promise<void>,
     warn: (message: string) => void,
+    unrestorablePaths: readonly string[] = [],
   ): Promise<void> {
     const targets = new Map(paths.filter((filePath) => isInTurnFileScope(this.workspace, filePath))
       .map((filePath) => [pathKey(filePath), filePath]));
+    const unrestorable = new Set<string>();
+    for (const filePath of unrestorablePaths) {
+      if (!path.isAbsolute(filePath) || !this.workspace.contains(filePath)) continue;
+      const key = pathKey(filePath);
+      unrestorable.add(key);
+      targets.set(key, filePath);
+    }
     if (targets.size === 0) return mutate();
     const recorded = await this.enqueue(async () => {
       throwIfAborted(signal);
       const previousFiles = new Map(this.files);
       const previousDataChars = this.fileDataChars;
       const previouslyIncomplete = this.incomplete;
-      const touched: Array<{ file: TurnFile; current: TurnFileState | undefined }> = [];
+      const touched: Array<{ file: TurnFile; current: TurnFileState | undefined; newUnrestorable?: boolean }> = [];
       for (const [key, filePath] of targets) {
         const previous = this.files.get(key);
         if (previous === undefined && this.files.size >= MAX_PATHS) {
@@ -173,6 +181,12 @@ export class TurnFileRecorder {
           continue;
         }
         const file = previous === undefined ? { path: filePath } : { ...previous };
+        if (unrestorable.has(key)) {
+          file.issue ??= "A turn checkpoint cannot restore this folder entry.";
+          this.files.set(key, file);
+          touched.push({ file, current: undefined, newUnrestorable: previous === undefined });
+          continue;
+        }
         let current: TurnFileState | undefined;
         if (file.issue === undefined) {
           current = await this.capture(file);
@@ -203,8 +217,17 @@ export class TurnFileRecorder {
       succeeded = true;
     } finally {
       await this.enqueue(async () => {
-        for (const { file, current } of recorded) {
-          if (file.issue !== undefined || this.files.get(pathKey(file.path)) !== file) continue;
+        for (const { file, current, newUnrestorable } of recorded) {
+          const key = pathKey(file.path);
+          if (this.files.get(key) !== file) continue;
+          if (file.issue !== undefined) {
+            // A failure before the entry was removed does not make it unrecoverable.
+            if (!succeeded && newUnrestorable) {
+              const remainingEntry = await fs.lstat(file.path).catch(() => undefined);
+              if (remainingEntry !== undefined) this.files.delete(key);
+            }
+            continue;
+          }
           const after = await this.capture(file);
           if (!succeeded && current !== undefined && after !== undefined && !sameTurnFileState(current, after)) {
             file.issue = "File changed while the tool failed. The checkpoint cannot attribute this change to the turn.";
@@ -214,7 +237,7 @@ export class TurnFileRecorder {
           if (file.before !== undefined && file.after !== undefined && sameTurnFileState(file.before, file.after)) {
             this.setState(file, "before", undefined);
             this.setState(file, "after", undefined);
-            this.files.delete(pathKey(file.path));
+            this.files.delete(key);
           }
         }
         await this.persist();

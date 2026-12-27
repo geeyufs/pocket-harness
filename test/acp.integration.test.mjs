@@ -3649,46 +3649,147 @@ test("T3 Plan blocks direct tool calls in full access and Build restores edits",
   assert.equal(fs.readFileSync(path.join(workspace, "hello.txt"), "utf8"), "hello from pocket harness\n");
 });
 
-test("ACP glob deletion confirms exact files in full access and rejects stale previews", async (t) => {
+function deletePreviewId(output) {
+  const match = /preview_id: "([0-9a-f]+)"/.exec(output);
+  assert.ok(match, output);
+  return match[1];
+}
+
+test("ACP Full Access glob deletion requires fresh model confirmation for files and folders", async (t) => {
   const { workspace, client, prompt, set, model } = await issueSession(t);
   await set("access_mode", "full_access");
   const first = path.join(workspace, "a.tmp");
-  const second = path.join(workspace, "b.tmp");
+  const folder = path.join(workspace, "b.tmp");
+  const second = path.join(folder, "nested", "keep.txt");
+  const ignoredChild = path.join(folder, "ignored.txt");
   const ignored = path.join(workspace, "ignored.tmp");
   const late = path.join(workspace, "late.tmp");
-  for (const file of [first, second, ignored]) fs.writeFileSync(file, "keep");
-  fs.writeFileSync(path.join(workspace, ".gitignore"), "ignored.tmp\n");
-  const calls = [["delete_file", { pattern: "*.tmp" }]];
-  const forms = () => client.incomingRequests.filter((request) => request.method === "elicitation/create");
-
-  client.elicitationHandler = () => ({ action: "decline" });
-  await prompt("Decline cleanup", calls);
-  assert.equal(forms().length, 1);
-  assert.match(forms()[0].params.message, /"a\.tmp"\n"b\.tmp"/);
-  assert.doesNotMatch(forms()[0].params.message, /ignored\.tmp/);
-  assert.equal(fs.existsSync(first), true);
-
-  client.elicitationHandler = () => {
-    fs.writeFileSync(second, "changed while awaiting confirmation");
-    return { action: "accept", content: { allow: true } };
+  fs.mkdirSync(path.dirname(second), { recursive: true });
+  for (const file of [first, second, ignoredChild, ignored]) fs.writeFileSync(file, "keep");
+  fs.writeFileSync(path.join(workspace, ".gitignore"), "ignored.tmp\n/b.tmp/ignored.txt\n");
+  const run = async (text, args) => {
+    await prompt(text, [["delete_file", { pattern: "*.tmp", ...args }]]);
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
   };
-  await prompt("Allow stale cleanup", calls);
-  assert.equal(forms().length, 2);
+  const preview = await run("Preview cleanup");
+  assert.match(preview, /"a\.tmp"\n"b\.tmp" \(folder and all contents, 3 items inside\)/);
+  assert.doesNotMatch(preview, /ignored\.tmp/);
+  assert.equal(fs.existsSync(first), true);
+  assert.equal(fs.existsSync(second), true);
+
+  fs.writeFileSync(second, "changed while awaiting confirmation");
+  const stale = await run("Confirm stale cleanup", { preview_id: deletePreviewId(preview) });
+  assert.match(stale, /previous delete preview is no longer valid/);
+  assert.notEqual(deletePreviewId(stale), deletePreviewId(preview));
   assert.equal(fs.existsSync(first), true);
   assert.equal(fs.readFileSync(second, "utf8"), "changed while awaiting confirmation");
-  assert.ok(model.calls.at(-1).messages.some((message) => message.role === "tool" && /changed after preview/.test(message.content)));
 
+  fs.writeFileSync(late, "new after preview");
+  const expanded = await run("Confirm before late file", { preview_id: deletePreviewId(stale) });
+  assert.match(expanded, /previous delete preview is no longer valid.*Nothing deleted/);
+  assert.match(expanded, /"late\.tmp"/);
+  assert.equal(fs.existsSync(late), true);
+  const folderPreview = await run("Preview folders only", { pattern: "*.tmp/" });
+  assert.match(folderPreview, /"b\.tmp"/);
+  assert.doesNotMatch(folderPreview, /"(?:a|late)\.tmp"/);
+  const wrongPattern = await run("Confirm different pattern", { preview_id: deletePreviewId(folderPreview) });
+  assert.match(wrongPattern, /Nothing deleted/);
+  assert.equal(fs.existsSync(folder), true);
+
+  const output = await run("Confirm current cleanup", { preview_id: deletePreviewId(expanded) });
+  assert.match(output, /Deleted 2 file\(s\) and 1 folder/);
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(fs.existsSync(folder), false);
+  assert.equal(fs.existsSync(ignoredChild), false);
+  assert.equal(fs.readFileSync(ignored, "utf8"), "keep");
+  assert.equal(fs.existsSync(late), false);
+  assert.ok(!client.incomingRequests.some((request) => ["elicitation/create", "session/request_permission"].includes(request.method)));
+});
+
+test("ACP protected literal folders require model confirmation for nested Git metadata and workspace roots", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "full_access");
+  const repo = path.join(workspace, "container", "worktree");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, ".git"), "gitdir: metadata elsewhere\n");
+  const run = async (text, args) => {
+    await prompt(text, [["delete_file", args]]);
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  };
+  const repoPreview = await run("Preview nested worktree deletion", { path: "container" });
+  assert.match(repoPreview, /2 items inside/);
+  assert.match(repoPreview, /includes Git metadata \(\.git\)/);
+  assert.equal(fs.existsSync(repo), true);
+  const repoOutput = await run("Confirm nested worktree deletion", { path: "container", preview_id: deletePreviewId(repoPreview) });
+  assert.match(repoOutput, /Deleted 1 folder/);
+  assert.equal(fs.existsSync(repo), false);
+
+  const rootPreview = await run("Preview workspace deletion", { path: "." });
+  assert.match(rootPreview, /0 items inside/);
+  assert.match(rootPreview, /includes a workspace root/);
+  assert.equal(fs.existsSync(workspace), true);
+  const rootOutput = await run("Confirm workspace deletion", { path: ".", preview_id: deletePreviewId(rootPreview) });
+  assert.match(rootOutput, /Deleted 1 folder/);
+  assert.equal(fs.existsSync(workspace), false);
+  assert.ok(!client.incomingRequests.some((request) => ["elicitation/create", "session/request_permission"].includes(request.method)));
+});
+
+test("ACP Full Access requires model confirmation for literal Git metadata files", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "full_access");
+  const worktree = path.join(workspace, "worktree");
+  const refs = path.join(workspace, "repo", ".git", "refs", "heads");
+  const redirected = path.join(workspace, "redirected");
+  const metadata = path.join(workspace, "metadata");
+  for (const directory of [worktree, refs, redirected, metadata]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(path.join(worktree, ".git"), "gitdir: ../repo/.git\n");
+  fs.writeFileSync(path.join(refs, "main"), "1234567890abcdef1234567890abcdef12345678\n");
+  fs.writeFileSync(path.join(metadata, "config"), "[core]\n\tbare = false\n");
+  fs.symlinkSync(metadata, path.join(redirected, ".git"), process.platform === "win32" ? "junction" : "dir");
+  const run = async (text, args) => {
+    await prompt(text, [["delete_file", args]]);
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  };
+
+  for (const file of ["worktree/.git", "repo/.git/refs/heads/main", "redirected/.git/config"]) {
+    const absolutePath = path.join(workspace, file);
+    const preview = await run(`Preview deletion of ${file}`, { path: file });
+    assert.match(preview, /includes Git metadata \(\.git\)/);
+    assert.equal(fs.existsSync(absolutePath), true);
+    const output = await run(`Confirm deletion of ${file}`, { path: file, preview_id: deletePreviewId(preview) });
+    assert.match(output, /Deleted 1 file/);
+    assert.equal(fs.existsSync(absolutePath), false);
+  }
+  assert.ok(!client.incomingRequests.some((request) => ["elicitation/create", "session/request_permission"].includes(request.method)));
+});
+
+test("ACP restricted glob deletion requests user approval after model confirmation", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "default");
+  const folder = path.join(workspace, "scratch");
+  const file = path.join(folder, "scratch.txt");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(file, "keep");
+  const run = (text, args) => prompt(text, [["delete_file", { pattern: "scratch/", ...args }]]);
+  const forms = () => client.incomingRequests.filter((request) => request.method === "elicitation/create");
+  await run("Preview restricted cleanup");
+  assert.equal(forms().length, 0);
+  const preview = model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  const confirm = { preview_id: deletePreviewId(preview) };
+
+  client.elicitationHandler = () => ({ action: "decline" });
+  await run("Decline restricted cleanup", confirm);
+  assert.equal(forms().length, 1);
+  assert.match(forms()[0].params.message, /"scratch" \(folder and all contents, 1 item inside\)/);
+  assert.equal(fs.existsSync(file), true);
   client.elicitationHandler = () => {
-    fs.writeFileSync(late, "new after preview");
+    fs.writeFileSync(file, "changed during user approval");
     return { action: "accept", content: { allow: true } };
   };
-  await prompt("Allow current cleanup", calls);
-  assert.equal(forms().length, 3);
-  assert.equal(fs.existsSync(first), false);
-  assert.equal(fs.existsSync(second), false);
-  assert.equal(fs.readFileSync(ignored, "utf8"), "keep");
-  assert.equal(fs.readFileSync(late, "utf8"), "new after preview");
-  assert.ok(!client.incomingRequests.some((request) => request.method === "session/request_permission"));
+  await run("Approve stale restricted cleanup", confirm);
+  assert.equal(forms().length, 2);
+  assert.equal(fs.readFileSync(file, "utf8"), "changed during user approval");
+  assert.match(model.calls.at(-1).messages.findLast((message) => message.role === "tool").content, /changed after preview/);
 });
 
 test("ACP literal file operations use the edit permission flow", async (t) => {
@@ -3788,6 +3889,52 @@ test("ACP turn checkpoints survive a restart and restore working files without c
   assert.match(await run("Delete beyond the checkpoint limit", "delete_file", { path: "large.bin" }), /Deleted 1 file/);
   assert.match(await run("Refuse an incomplete checkpoint", "restore_turn"), /incomplete/);
   assert.equal(fs.existsSync(large), false);
+});
+
+test("ACP turn checkpoints flag folder entries they cannot restore", async (t) => {
+  const { workspace, root, client, prompt, set, model } = await issueSession(t);
+  await set("access_mode", "full_access");
+  client.elicitationHandler = () => ({ action: "accept", content: { allow: true } });
+  const run = async (text, name, args = {}) => {
+    await prompt(text, [[name, args]]);
+    return model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  };
+
+  const privateFolder = path.join(workspace, "private");
+  const privateFile = path.join(privateFolder, "file.txt");
+  fs.mkdirSync(privateFolder, { mode: 0o700 });
+  fs.writeFileSync(privateFile, "private contents", { mode: 0o644 });
+  assert.match(await run("Delete private folder", "delete_file", { path: "private" }), /Deleted 1 folder/);
+  const privateDiff = await run("Inspect deleted private folder", "diff_turn");
+  assert.match(privateDiff, /private.*unavailable/);
+  assert.match(privateDiff, /file\.txt.*deleted/);
+  assert.match(await run("Reject restore without directory permissions", "restore_turn"), /incomplete/);
+  assert.equal(fs.existsSync(privateFolder), false);
+
+  const empty = path.join(workspace, "empty");
+  fs.mkdirSync(empty);
+  assert.match(await run("Delete empty folder", "delete_file", { path: "empty" }), /Deleted 1 folder/);
+  assert.match(await run("Inspect deleted empty folder", "diff_turn"), /empty.*unavailable/);
+  assert.match(await run("Reject restore of empty folder", "restore_turn"), /incomplete/);
+  assert.equal(fs.existsSync(empty), false);
+
+  const folder = path.join(workspace, "repo");
+  const linkTarget = path.join(root, "link-target");
+  fs.mkdirSync(linkTarget);
+  fs.mkdirSync(path.join(folder, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(folder, ".git", "HEAD"), "ref: refs/heads/main\n");
+  fs.writeFileSync(path.join(folder, "tracked.txt"), "working file");
+  fs.symlinkSync(linkTarget, path.join(folder, "linked"), process.platform === "win32" ? "junction" : "dir");
+  const preview = await run("Preview folder with non-restorable entries", "delete_file", { path: "repo" });
+  const confirmed = { path: "repo", preview_id: deletePreviewId(preview) };
+  assert.match(await run("Delete folder with non-restorable entries", "delete_file", confirmed), /Deleted 1 folder/);
+  const diff = await run("Inspect incomplete folder checkpoint", "diff_turn");
+  assert.match(diff, /linked.*unavailable/);
+  assert.match(diff, /\.git.*HEAD.*unavailable/);
+  assert.match(diff, /tracked\.txt.*deleted/);
+  assert.match(await run("Reject restore of partial folder", "restore_turn"), /incomplete/);
+  assert.equal(fs.existsSync(folder), false);
+  assert.equal(fs.existsSync(linkTarget), true);
 });
 
 test("T3 wrapped requests supply titles and read attached PDFs without exposing neighboring files", async (t) => {

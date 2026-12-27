@@ -138,7 +138,7 @@ export interface ToolContext {
   remoteSkillCatalogs?: readonly RemoteSkillCatalogEntry[];
   remoteSkillCatalogStatus?: Readonly<Record<string, RemoteSkillCatalogOutcome>>;
   onOutput?: (stream: "stdout" | "stderr", text: string) => void;
-  commitFileEdit?: (paths: readonly string[], commit: () => Promise<void>) => Promise<void>;
+  commitFileEdit?: (paths: readonly string[], commit: () => Promise<void>, unrestorablePaths?: readonly string[]) => Promise<void>;
   isWebSiteApproved?: (siteKey: string) => boolean;
   searchTimeBudgetMs?: number;
   searchMaxVisitedFiles?: number;

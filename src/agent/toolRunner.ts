@@ -604,13 +604,14 @@ export class ToolRunnerManager {
       }
       const recorder = toolMetadata?.turnFiles;
       const commitFileEdit = recorder === undefined ? undefined :
-        (paths: readonly string[], commit: () => Promise<void>) => recorder.record(paths, signal, commit, (warning) => {
-          checkpointWarning = warning;
-          host.debug?.(warning);
-        });
+        (paths: readonly string[], commit: () => Promise<void>, unrestorablePaths?: readonly string[]) =>
+          recorder.record(paths, signal, commit, (warning) => {
+            checkpointWarning = warning;
+            host.debug?.(warning);
+          }, unrestorablePaths);
       if (edit !== undefined) {
         if (edit.paths !== undefined && commitFileEdit !== undefined) {
-          await commitFileEdit(edit.paths, edit.commit);
+          await commitFileEdit(edit.paths, edit.commit, edit.unrestorablePaths);
         } else {
           await edit.commit();
         }

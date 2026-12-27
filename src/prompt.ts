@@ -262,8 +262,11 @@ export function buildSystemPrompt(
   const parallelBatchClause = disabledTools.has("inspect_git")
     ? "Batch independent read and search tool calls in parallel in the same turn instead of combining them in one shell command."
     : "Batch independent read, search, and git inspection tool calls in parallel in the same turn instead of combining them in one shell command.";
+  const deleteToolRule = disabledTools.has("delete_file")
+    ? ""
+    : ` Use delete_file for deleting files and folders. Do not use ${shellExecutionTools} to delete them or to bypass delete_file confirmation.`;
   const preferBuiltInToolsRule =
-    `Use the dedicated built-in tools for reading files (read_file), editing files, listing folders or summaries (list_dir), finding or sorting files by name/size/line count/mtime (glob), searching file contents (search_files)${gitInspectionClause}. ${parallelBatchClause} Reserve ${shellExecutionTools} for actual command execution (builds, tests, package installs, git writes, and scripts that built-in tools cannot do).`;
+    `Use the dedicated built-in tools for reading files (read_file), editing files, listing folders or summaries (list_dir), finding or sorting files by name/size/line count/mtime (glob), searching file contents (search_files)${gitInspectionClause}.${deleteToolRule} ${parallelBatchClause} Reserve ${shellExecutionTools} for actual command execution (builds, tests, package installs, git writes, and scripts that built-in tools cannot do).`;
 
   const builtInToolCapabilities = [
     "- read_file shows byte size alongside line counts and supports symbol (read a specific declaration's exact line span by name), slices (batch-read up to 20 targeted { path, offset, limit } slices in one call), metadata_only: true (size/line count without contents), and outline: true (structural declarations; supports offset, limit, cursor pagination, and top_level_only: true on huge files); metadata_only and outline also accept paths (up to 50 files) for one-shot batch inspection.",

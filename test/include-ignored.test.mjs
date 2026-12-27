@@ -292,19 +292,18 @@ test("include_ignored preserves workspace boundaries and does not alter glob del
   assert.equal(outsideSearch.isError, true);
   assert.match(outsideSearch.output, /outside the workspace/i);
 
-  // Glob deletion still honors .gitignore and requires explicit approval
+  // Glob deletion still honors .gitignore and previews the matched paths.
   const desc = describeToolCall("delete_file", { pattern: "**/*.tmp" }, context.workspace);
   assert.equal(desc.requiresPermission, true);
-  assert.equal(desc.explicitApproval, true);
 
   const prepared = await prepareEdit("delete_file", { pattern: "**/*.tmp" }, context);
   assert.deepEqual(
-    prepared.paths.map((p) => path.relative(root, p).replace(/\\/g, "/")),
+    prepared.result.rawOutput.paths.map((p) => path.relative(root, p).replace(/\\/g, "/")),
     ["tracked.tmp"],
   );
-  // Direct executeTool without confirmation still refuses glob deletion
+  // Direct executeTool previews the action and leaves the files in place.
   const directDelete = await executeTool("delete_file", { pattern: "**/*.tmp" }, context);
-  assert.equal(directDelete.isError, true);
+  assert.match(directDelete.output, /Nothing deleted.*preview_id/);
   assert.equal(fs.existsSync(path.join(root, "ignored/keep-me.tmp")), true);
   assert.equal(fs.existsSync(path.join(root, "tracked.tmp")), true);
 

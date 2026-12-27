@@ -247,7 +247,7 @@ export function makeAcpHost(
                 allow: {
                   type: "boolean",
                   title: workspaceExtensions ? "Allow untrusted workspace extensions to load" :
-                    request.name === "delete_file" ? "Permanently delete the listed files" :
+                    request.name === "delete_file" ? "Permanently delete the listed files or folders" :
                     request.name === "restore_turn" ? "Restore the listed files" : "Allow this action",
                   default: false,
                 },

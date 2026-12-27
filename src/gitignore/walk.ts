@@ -341,6 +341,7 @@ export async function* walkGitIgnoredFiles(
       fullPath: string;
       relativePath: string;
       childOnResumePath: boolean;
+      descend: boolean;
     }> = [];
     const childDirPosByEntryIndex = new Map<number, number>();
     for (let i = 0; i < snapshot.entries.length; i++) {
@@ -362,6 +363,7 @@ export async function* walkGitIgnoredFiles(
         fullPath: path.join(directory, entry.name),
         relativePath,
         childOnResumePath,
+        descend: options.shouldDescend?.(relativePath) ?? true,
       });
     }
 
@@ -375,6 +377,7 @@ export async function* walkGitIgnoredFiles(
       ) {
         const pos = nextPrefetchPos++;
         const child = pendingChildDirs[pos]!;
+        if (!child.descend) continue;
         prefetchedDirs.set(
           pos,
           readDirectorySnapshot(child.fullPath, child.relativePath, true),
@@ -438,14 +441,16 @@ export async function* walkGitIgnoredFiles(
             }
           }
         }
-        yield* visit(
-          child.fullPath,
-          child.relativePath,
-          dirRules,
-          true,
-          childPrefetch,
-          child.childOnResumePath,
-        );
+        if (child.descend) {
+          yield* visit(
+            child.fullPath,
+            child.relativePath,
+            dirRules,
+            true,
+            childPrefetch,
+            child.childOnResumePath,
+          );
+        }
       } else if (entry.isFile()) {
         if (entry.name === ".git") continue;
         scanned += 1;

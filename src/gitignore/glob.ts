@@ -19,6 +19,7 @@ export interface GitIgnoreWalkOptions {
   entryTypes?: "files" | "dirs" | "all";
   includeIgnored?: boolean;
   fileFilter?: (entry: WorkspaceFileEntry) => boolean;
+  shouldDescend?: (relativePath: string) => boolean;
   signal?: AbortSignal;
   state?: GitIgnoreWalkState;
 }

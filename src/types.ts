@@ -221,6 +221,7 @@ export interface ElicitationResponse {
 export interface AgentHost {
   /** ACP session used for tool attribution, when this session is exposed to the client. */
   mcpSessionId?: string;
+  supportsFormElicitation?: boolean;
   emit(event: AgentEvent): void | Promise<void>;
   requestPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome>;
   elicit?(

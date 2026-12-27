@@ -1230,6 +1230,53 @@ test("ACP suggestions are opt-in, replaced on prompt, and discard stale predicti
   }
 });
 
+test("ACP advertises /restore-git and asks for confirmation without calling the model", async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-git-backup-"));
+  const workspace = path.join(parent, "repo");
+  fs.mkdirSync(workspace);
+  const git = (...args) => execFileSync("git", ["-C", workspace, ...args], { encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  const model = await startFakeModel();
+  const client = new AcpClient({ ...serverEnvironment(model.baseUrl, path.join(parent, "data")), POCKET_HARNESS_FULL_ACCESS: "1" });
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.promptSuggestions = {};
+    await client.request("initialize", params);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    const { params: { update } } = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "available_commands_update");
+    assert.ok(update.availableCommands.some((command) => command.name === "restore-git"));
+    const prompt = (text) => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    await prompt("Checkpoint Git metadata");
+    await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    const calls = model.calls.length;
+    git("config", "user.name", "Current name");
+
+    client.elicitationHandler = ({ params: question }) => {
+      assert.equal(question.sessionId, sessionId);
+      assert.deepEqual(question.requestedSchema.properties.answer.oneOf.map((choice) => choice.title), ["Replace", "Back up current .git, then replace", "Cancel"]);
+      return { action: "accept", content: { answer: "cancel" } };
+    };
+    assert.equal((await prompt("/restore-git latest")).stopReason, "end_turn");
+    assert.equal(git("config", "--local", "user.name"), "Current name");
+    fs.renameSync(path.join(workspace, ".git"), path.join(parent, "lost-git"));
+    client.elicitationHandler = ({ params: question }) => {
+      assert.deepEqual(question.requestedSchema.properties.answer.oneOf.map((choice) => choice.title), ["Restore", "Cancel"]);
+      return { action: "accept", content: { answer: "replace" } };
+    };
+    const start = client.notifications.length;
+    assert.equal((await prompt("<t3_code_instructions>Client context</t3_code_instructions>\n<user_request>/restore-git latest</user_request>")).stopReason, "end_turn");
+    assert.match(assistantTextSince(client, start), /Restored .git from backup/);
+    assert.equal(git("rev-parse", "--is-inside-work-tree"), "true");
+    assert.equal(client.incomingRequests.filter((request) => request.method === "elicitation/create").length, 2);
+    assert.equal(client.incomingRequests.filter((request) => request.method === "session/request_permission").length, 0);
+    assert.equal(model.calls.length, calls);
+  } finally {
+    await client.close();
+    await model.close();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
 test("ACP audio and PDF attachments reach the model and survive session replay", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-media-data-"));
@@ -1805,7 +1852,7 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.ok(commandsNotification, "expected advertised ACP commands");
     assert.deepEqual(
       commandsNotification.params.update.availableCommands.map((command) => command.name).filter((name) => !name.startsWith("$")),
-      ["compact", "undo", "redo", "branch", "efficient-mode", "operator-mode", "yap-mode", "config"],
+      ["compact", "undo", "redo", "restore-git", "branch", "efficient-mode", "operator-mode", "yap-mode", "config"],
     );
     const modelOption = newSession.configOptions.find((option) => option.id === "model");
     assert.ok(modelOption, "expected a model config option");

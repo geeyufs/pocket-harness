@@ -69,6 +69,7 @@ test("config UI serves HTML and enforces session token and Host header", async (
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes("Pocket Harness Settings"));
+    assert.match(html, /data-tab="harness">Harness Settings<\/button>\s*<button[^>]+data-tab="security">Security &amp; Sandbox<\/button>/u);
     assert.ok(html.includes(server.token));
     const scriptMatch = /<script>([\s\S]*?)<\/script>/u.exec(html);
     assert.ok(scriptMatch, "Expected inline script block in HTML");
@@ -148,6 +149,13 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
       }),
     });
     assert.equal(badNums.status, 400);
+    for (const values of [{ gitBackups: "sometimes" }, { gitBackupMaxMb: 0 }, { gitBackupMaxMb: 1e20 }, { gitBackupRetention: 1.5 }]) {
+      const invalid = await apiFetch(server, "/api/config", {
+        method: "POST", body: JSON.stringify({ scope: "personal", values }),
+      });
+      assert.equal(invalid.status, 400);
+      assert.match(invalid.body.error, new RegExp(Object.keys(values)[0], "u"));
+    }
 
     // Reject non-string value in extraHeaders
     const badHeaders = await apiFetch(server, "/api/config", {
@@ -194,6 +202,9 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
           compactionModel: "fast-a, fast-b",
           extraHeaders: '{"X-App": "pocket"}',
           debug: true,
+          gitBackups: false,
+          gitBackupMaxMb: "750",
+          gitBackupRetention: "3",
         },
       }),
     });
@@ -202,6 +213,7 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
 
     const onDisk = JSON.parse(fs.readFileSync(personalPath, "utf8"));
     assert.equal(onDisk.customNote, "keep-me");
+    assert.deepEqual([onDisk.gitBackups, onDisk.gitBackupMaxMb, onDisk.gitBackupRetention], [false, 750, 3]);
     assert.equal(onDisk.baseUrl, "https://api.example.com/v1");
     assert.equal(onDisk.apiKey, "sk-test-123");
     assert.equal(onDisk.model, "gpt-test");

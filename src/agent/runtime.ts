@@ -25,6 +25,7 @@ export interface AgentRuntime {
   readonly store: SessionStore;
   readonly catalog?: CatalogLookup;
   readonly forceFullAccess: boolean;
+  readonly activeSessions?: () => Iterable<AgentSession>;
   readonly runCompaction: CompactionManager["runCompaction"];
   readonly runningSubagentIds: Map<string, Promise<void>>;
   readonly failedActiveCompactions: WeakMap<

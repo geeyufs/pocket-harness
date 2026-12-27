@@ -1,0 +1,577 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs/promises";
+import * as http from "node:http";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import test from "node:test";
+import { HarnessCore } from "../dist/agent.js";
+import { CliHost } from "../dist/cliHost.js";
+import { loadConfig } from "../dist/config.js";
+import { SessionStore } from "../dist/sessionStore.js";
+
+function git(cwd, ...args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+}
+
+async function fixture(t, configuration = {}) {
+  const base = await fs.mkdtemp(path.join(tmpdir(), "ph-git-backup-"));
+  const repo = path.join(base, "repo");
+  const dataDir = path.join(base, "data");
+  const gitDir = path.join(repo, ".git");
+  await fs.mkdir(repo);
+  const modelRequests = [];
+  let requestedTool;
+  let onModelRequest;
+  const server = http.createServer(async (request, response) => {
+    let json = "";
+    for await (const chunk of request) json += chunk;
+    const body = JSON.parse(json);
+    modelRequests.push(body);
+    const call = requestedTool;
+    requestedTool = undefined;
+    await onModelRequest?.(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const delta = call === undefined ? { content: "Done." } : {
+      tool_calls: [{ index: 0, id: "call_git_restore", type: "function", function: {
+        name: "restore_git", arguments: JSON.stringify(call),
+      } }],
+    };
+    response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: call === undefined ? "stop" : "tool_calls" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  t.after(async () => {
+    const closed = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections();
+    await closed;
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  git(repo, "init", "-b", "main");
+  await fs.writeFile(path.join(repo, "tracked.txt"), "original\n");
+  git(repo, "add", "tracked.txt");
+  git(repo, "-c", "user.name=Pocket Harness Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Initial commit");
+  const config = {
+    ...loadConfig({ noConfig: true }).config,
+    dataDir, model: "local-test", apiKey: "", baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiStyle: "chat", gitBackups: true, gitBackupMaxMb: 100, gitBackupRetention: 10, autoCompact: false,
+    precomputeCompaction: false, fullAccess: true, ...configuration,
+  };
+  const makeSession = async (cwd = repo, activeSessions) => {
+    const core = new HarnessCore({ ...config }, new SessionStore(dataDir), undefined, { forceFullAccess: true, activeSessions });
+    return { core, session: await core.newSession(cwd) };
+  };
+  return {
+    base, repo, dataDir, gitDir, modelRequests, makeSession,
+    tool(args) { requestedTool = args; },
+    atModelRequest(callback) { onModelRequest = callback; },
+  };
+}
+
+function makeHost(...answers) {
+  const events = [];
+  const questions = [];
+  return {
+    events, questions,
+    emit(event) { events.push(event); },
+    requestPermission() { assert.fail("Git restore must use an explicit interactive question"); },
+    async elicit(request, signal, toolCallId) {
+      questions.push({ request, toolCallId });
+      assert.ok(request.requestedSchema.required.includes("answer"));
+      const response = answers.shift();
+      assert.notEqual(response, undefined, `Unexpected question ${request.message}`);
+      const answer = typeof response === "function" ? await response(request, signal) : response;
+      return { action: "accept", content: { answer } };
+    },
+  };
+}
+
+async function prompt({ core, session }, text, host = makeHost()) {
+  assert.equal(await core.prompt(session, { text }, host, new AbortController().signal), "end_turn");
+  return host.events.filter((event) => event.type === "message_delta").map((event) => event.text).join("");
+}
+
+async function backups(run) {
+  return [...(await prompt(run, "/restore-git list")).matchAll(/^- (\S+) \(/gmu)].map((match) => match[1]);
+}
+
+test("automatic Git backup defaults are enabled with a 100 MB limit and ten retained backups", () => {
+  const inherited = Object.entries(process.env).filter(([key]) => key.toUpperCase().startsWith("POCKET_HARNESS_"));
+  for (const [key] of inherited) delete process.env[key];
+  try {
+    const cfg = loadConfig({ noConfig: true }).config;
+    assert.deepEqual([cfg.gitBackups, cfg.gitBackupMaxMb, cfg.gitBackupRetention], [true, 100, 10]);
+  } finally {
+    Object.assign(process.env, Object.fromEntries(inherited));
+  }
+});
+
+test("turns save Git metadata before calling the model, reuse unchanged backups, and prune old snapshots", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 2 });
+  const run = await f.makeSession();
+  const inspector = await f.makeSession();
+  const duringFirstModelCall = [];
+  f.atModelRequest(async () => {
+    if (f.modelRequests.length === 1) duringFirstModelCall.push(...await backups(inspector));
+  });
+  await prompt(run, "First turn");
+  const [first] = await backups(run);
+  assert.ok(first);
+  assert.deepEqual(duringFirstModelCall, [first]);
+  await prompt(run, "Same Git metadata");
+  assert.deepEqual(await backups(run), [first]);
+
+  const commit = git(f.repo, "rev-parse", "HEAD");
+  git(f.repo, "branch", "branch-a", commit);
+  await prompt(run, "New branch in Git metadata");
+  const [second] = await backups(run);
+  assert.notEqual(second, first);
+  git(f.repo, "branch", "branch-b", commit);
+  await prompt(run, "Another Git metadata change");
+  const afterPrune = await backups(run);
+  assert.equal(afterPrune.length, 2);
+  assert.equal(afterPrune[1], second);
+  assert.ok(!afterPrune.includes(first));
+  assert.equal(f.modelRequests.length, 4);
+  assert.deepEqual(await fs.readdir(f.repo), [".git", "tracked.txt"]);
+
+  run.session.config.gitBackups = false;
+  git(f.repo, "branch", "never-backed-up", commit);
+  await prompt(run, "Backup disabled");
+  assert.deepEqual(await backups(run), afterPrune);
+});
+
+test("reloading harness settings does not change backup settings for an existing session", async (t) => {
+  const f = await fixture(t, { gitBackups: false });
+  const run = await f.makeSession();
+  run.core.reloadConfig({ ...run.core.config, gitBackups: true, gitBackupRetention: 1 });
+  await prompt(run, "Keep this session's backup setting");
+  assert.deepEqual(await backups(run), []);
+  const fresh = { core: run.core, session: await run.core.newSession(f.repo) };
+  await prompt(fresh, "Use the updated backup setting");
+  assert.equal((await backups(fresh)).length, 1);
+});
+
+test("Git lock files neither change a backup nor return during a restore", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  const indexLock = path.join(f.gitDir, "index.lock");
+  const refLock = path.join(f.gitDir, "refs", "heads", "temporary.lock");
+  const objectLock = path.join(f.gitDir, "objects", "info", "commit-graph.lock");
+  const custom = path.join(f.gitDir, "hooks", "keep.lock");
+  await fs.writeFile(indexLock, "transient index lock");
+  await fs.writeFile(refLock, "transient ref lock");
+  await fs.writeFile(objectLock, "transient commit graph lock");
+  await fs.mkdir(path.dirname(custom), { recursive: true });
+  await fs.writeFile(custom, "ordinary user data");
+  assert.doesNotMatch(await prompt(run, "Capture while locks exist"), /could not be completed/);
+  const [id] = await backups(run);
+  assert.ok(id);
+  await fs.unlink(indexLock);
+  await fs.unlink(refLock);
+  await fs.unlink(objectLock);
+  await prompt(run, "Git released its locks");
+  assert.deepEqual(await backups(run), [id]);
+  await fs.rename(f.gitDir, path.join(f.base, "lost-git"));
+  assert.match(await prompt(run, "/restore-git latest", makeHost("replace")), /Restored .git/);
+  await assert.rejects(fs.stat(indexLock), { code: "ENOENT" });
+  await assert.rejects(fs.stat(refLock), { code: "ENOENT" });
+  await assert.rejects(fs.stat(objectLock), { code: "ENOENT" });
+  assert.equal(await fs.readFile(custom, "utf8"), "ordinary user data");
+  git(f.repo, "add", "tracked.txt");
+});
+
+test("missing Git objects cannot replace a healthy automatic recovery point", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 1 });
+  const run = await f.makeSession();
+  await prompt(run, "Capture the healthy repository");
+  const [id] = await backups(run);
+  const head = git(f.repo, "rev-parse", "HEAD");
+  await fs.rename(path.join(f.gitDir, "objects"), path.join(f.base, "lost-objects"));
+  assert.match(await prompt(run, "The repository is damaged"), /objects directory is missing/);
+  assert.deepEqual(await backups(run), [id]);
+  await prompt(run, "/restore-git latest", makeHost("replace"));
+  assert.equal(git(f.repo, "cat-file", "-t", head), "commit");
+});
+
+test("slash restore is local, confirms a missing .git, restores the index, and preserves working files", async (t) => {
+  const f = await fixture(t);
+  const file = path.join(f.repo, "tracked.txt");
+  const nested = path.join(f.repo, "nested");
+  await fs.mkdir(nested);
+  await fs.writeFile(file, "staged\n");
+  git(f.repo, "add", "tracked.txt");
+  const run = await f.makeSession(nested);
+  await prompt(run, "Checkpoint the index");
+  const [id] = await backups(run);
+  await fs.rename(f.gitDir, path.join(f.base, "lost-git"));
+  await fs.writeFile(file, "working file\n");
+
+  const host = makeHost(id, "replace");
+  assert.match(await prompt(run, "/restore-git", host), /Restored .git/);
+  assert.equal(host.questions.length, 2);
+  assert.deepEqual(host.questions[0].request.requestedSchema.properties.answer.oneOf.map((choice) => choice.const), [id, "cancel"]);
+  assert.deepEqual(host.questions[1].request.requestedSchema.properties.answer.oneOf.map((choice) => choice.title), ["Restore", "Cancel"]);
+  assert.equal(git(f.repo, "show", ":tracked.txt"), "staged");
+  assert.equal(await fs.readFile(file, "utf8"), "working file\n");
+  assert.equal(f.modelRequests.length, 1);
+});
+
+test("full access restore rejects unsupported or forged answers and can back up the live .git before replacing it", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 1 });
+  const run = await f.makeSession();
+  await prompt(run, "Create a recovery point");
+  const [original] = await backups(run);
+  git(f.repo, "branch", "current-only");
+  const noQuestions = { ...makeHost(), supportsFormElicitation: false };
+  assert.match(await prompt(run, "/restore-git latest", noQuestions), /requires explicit confirmation/);
+  assert.match(await prompt(run, "/restore-git latest", makeHost("unrecognized")), /cancelled/);
+  assert.match(await prompt(run, "/restore-git latest", makeHost("cancel")), /cancelled/);
+  assert.match(await prompt(run, "/restore-git ../../outside", makeHost()), /Usage/);
+  assert.match(git(f.repo, "branch", "--list"), /current-only/);
+
+  const host = makeHost("backup");
+  const notice = await prompt(run, `/restore-git ${original}`, host);
+  assert.match(notice, /Saved the previous Git metadata as/);
+  assert.deepEqual(host.questions[0].request.requestedSchema.properties.answer.oneOf.map((choice) => choice.title), [
+    "Replace", "Back up current .git, then replace", "Cancel",
+  ]);
+  assert.equal(git(f.repo, "branch", "--list", "current-only"), "");
+  const saved = await backups(run);
+  assert.equal(saved.length, 1);
+  assert.notEqual(saved[0], original);
+  await prompt(run, "/restore-git latest", makeHost("replace"));
+  assert.match(git(f.repo, "branch", "--list"), /current-only/);
+  assert.equal(f.modelRequests.length, 1);
+});
+
+test("a modified backup and Git changes while waiting for confirmation both stop replacement", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  await prompt(run, "Make backup");
+  const changed = makeHost(() => {
+    git(f.repo, "branch", "while-confirming");
+    return "replace";
+  });
+  assert.match(await prompt(run, "/restore-git latest", changed), /changed after confirmation/);
+  const [id] = await backups(run);
+  const storage = path.join(f.dataDir, "git-backups");
+  const checkout = (await fs.readdir(storage)).find((entry) => /^[a-f0-9]{64}$/u.test(entry));
+  await fs.writeFile(path.join(storage, checkout, id, "entry", "HEAD"), "corrupted backup");
+  assert.match(await prompt(run, "/restore-git latest", makeHost("replace")), /backup is missing or damaged/);
+  assert.match(git(f.repo, "branch", "--list"), /while-confirming/);
+});
+
+test("restore tolerates temporary lock churn but defers if a new Git lock remains", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  await prompt(run, "Make backup");
+  git(f.repo, "branch", "keep-until-restored");
+  const indexLock = path.join(f.gitDir, "index.lock");
+  const locked = makeHost(async () => {
+    await fs.writeFile(indexLock, "pending index update", { flag: "wx" });
+    return "replace";
+  });
+  assert.match(await prompt(run, "/restore-git latest", locked), /Git lock is still present/);
+  assert.equal(await fs.readFile(indexLock, "utf8"), "pending index update");
+  assert.match(git(f.repo, "branch", "--list"), /keep-until-restored/);
+
+  const cleared = makeHost(async () => {
+    await fs.unlink(indexLock);
+    const refLock = path.join(f.gitDir, "refs", "heads", "short-lived.lock");
+    await fs.writeFile(refLock, "pending ref update", { flag: "wx" });
+    await fs.unlink(refLock);
+    return "replace";
+  });
+  assert.match(await prompt(run, "/restore-git latest", cleared), /Restored .git/);
+  assert.equal(git(f.repo, "branch", "--list", "keep-until-restored"), "");
+});
+
+test("Git worktree recovery offers a local restore and a shared restore", async (t) => {
+  const f = await fixture(t);
+  const linked = path.join(f.base, "linked");
+  const pointer = path.join(linked, ".git");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const commit = git(linked, "rev-parse", "HEAD");
+  const run = await f.makeSession(linked);
+  await prompt(run, "Back up the worktree");
+  const [id] = await backups(run);
+  assert.ok(id);
+  git(f.repo, "branch", "shared-change", commit);
+  await fs.rename(pointer, path.join(f.base, "lost-pointer"));
+
+  const local = makeHost("checkout", "replace");
+  assert.match(await prompt(run, "/restore-git latest", local), /Restored .git/);
+  assert.deepEqual(local.questions[0].request.requestedSchema.properties.answer.oneOf.map((choice) => choice.const), ["checkout", "shared", "cancel"]);
+  assert.equal(git(linked, "rev-parse", "HEAD"), commit);
+  assert.match(git(f.repo, "branch", "--list"), /shared-change/);
+
+  await fs.rename(pointer, path.join(f.base, "lost-pointer-again"));
+  await fs.rename(f.gitDir, path.join(f.base, "lost-common"));
+  const shared = makeHost("shared", "replace");
+  assert.match(await prompt(run, "/restore-git latest", shared), /Restored shared Git metadata/);
+  assert.match(shared.questions[1].request.message, /other worktrees/);
+  assert.equal(git(linked, "rev-parse", "HEAD"), commit);
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), commit);
+  assert.equal(git(f.repo, "branch", "--list", "shared-change"), "");
+});
+
+test("the main checkout and its linked worktrees share the project's retention limit", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 1 });
+  const main = await f.makeSession();
+  await prompt(main, "Back up the main checkout");
+  assert.equal((await backups(main)).length, 1);
+  const linked = path.join(f.base, "linked");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const worktree = await f.makeSession(linked);
+  await prompt(worktree, "Back up the linked checkout");
+  const retained = await backups(worktree);
+  assert.equal(retained.length, 1);
+  assert.deepEqual(await backups(main), retained);
+  await fs.rename(f.gitDir, path.join(f.base, "lost-main"));
+  assert.match(await prompt(main, "/restore-git latest", makeHost("replace")), /Restored .git/);
+  assert.equal(git(f.repo, "rev-parse", "--is-inside-work-tree"), "true");
+
+  git(f.repo, "branch", "new-shared-ref");
+  await prompt(main, "Capture a newer shared snapshot from the main checkout");
+  const newer = await backups(main);
+  assert.notDeepEqual(newer, retained);
+  assert.equal(newer.length, 1);
+  await fs.rename(path.join(linked, ".git"), path.join(f.base, "lost-pointer"));
+  assert.deepEqual(await backups(worktree), newer);
+  assert.match(await prompt(worktree, "/restore-git latest", makeHost("checkout", "replace")), /Restored .git/);
+  assert.equal(git(linked, "branch", "--show-current"), "linked");
+});
+
+test("the main checkout can recover from a linked snapshot when it has never been backed up", async (t) => {
+  const f = await fixture(t);
+  const linked = path.join(f.base, "linked");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const worktree = await f.makeSession(linked);
+  await prompt(worktree, "Back up only the linked checkout");
+  const [id] = await backups(worktree);
+  assert.ok(id);
+
+  await fs.rename(f.gitDir, path.join(f.base, "lost-main"));
+  const main = await f.makeSession(f.repo);
+  assert.deepEqual(await backups(main), [id]);
+  const confirm = makeHost("replace");
+  assert.match(await prompt(main, "/restore-git latest", confirm), /Restored .git/);
+  assert.match(confirm.questions[0].request.message, /other worktrees/);
+  assert.equal(git(f.repo, "branch", "--show-current"), "main");
+  assert.equal(git(linked, "branch", "--show-current"), "linked");
+});
+
+test("a linked checkout can recover its lost pointer from a main-checkout snapshot", async (t) => {
+  const f = await fixture(t);
+  const linked = path.join(f.base, "linked");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const main = await f.makeSession();
+  await prompt(main, "Back up only the main checkout");
+  const [id] = await backups(main);
+  assert.ok(id);
+
+  await fs.rename(path.join(linked, ".git"), path.join(f.base, "lost-pointer"));
+  const worktree = await f.makeSession(linked);
+  assert.deepEqual(await backups(worktree), [id]);
+  git(f.repo, "branch", "keep-shared");
+  assert.match(await prompt(worktree, "/restore-git latest", makeHost("checkout", "replace")), /Restored .git/);
+  assert.equal(git(linked, "branch", "--show-current"), "linked");
+  assert.match(git(f.repo, "branch", "--list"), /keep-shared/);
+});
+
+test("backing up a broken worktree .git preserves its actual layout for later recovery", async (t) => {
+  const f = await fixture(t);
+  const linked = path.join(f.base, "linked");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const worktree = await f.makeSession(linked);
+  await prompt(worktree, "Capture a healthy linked checkout");
+  const entry = path.join(linked, ".git");
+  await fs.rename(entry, path.join(f.base, "lost-pointer"));
+  await fs.rename(f.gitDir, path.join(f.base, "lost-common"));
+  await fs.mkdir(entry);
+  await fs.writeFile(path.join(entry, "recover-me"), "previous directory contents");
+
+  const repaired = await prompt(worktree, "/restore-git latest", makeHost("shared", "backup"));
+  const savedId = /Saved the previous Git metadata as ([\w-]+)\./u.exec(repaired)?.[1];
+  assert.ok(savedId);
+  assert.equal(git(linked, "branch", "--show-current"), "linked");
+  const restore = makeHost("replace");
+  assert.match(await prompt(worktree, `/restore-git ${savedId}`, restore), /Restored .git/);
+  assert.equal(restore.questions.length, 1);
+  assert.equal(await fs.readFile(path.join(entry, "recover-me"), "utf8"), "previous directory contents");
+});
+
+test("oversized automatic backups warn, offer limit scopes, and retry with an approved project limit", async (t) => {
+  const f = await fixture(t, { gitBackupMaxMb: 1 });
+  const run = await f.makeSession();
+  const large = path.join(f.gitDir, "large.bin");
+  await fs.writeFile(large, Buffer.alloc(1_000_001));
+  const unavailable = { ...makeHost(), supportsFormElicitation: false };
+  assert.match(await prompt(run, "Too large without questions", unavailable), /needs 2 MB.*limit is 1 MB/);
+  assert.deepEqual(await backups(run), []);
+
+  const host = makeHost("project");
+  assert.match(await prompt(run, "Raise the limit", host), /Raised the Git backup limit to 2 MB/);
+  assert.deepEqual(host.questions[0].request.requestedSchema.properties.answer.oneOf.map((choice) => choice.const), ["project", "harness", "session", "skip"]);
+  assert.equal((await backups(run)).length, 1);
+  await fs.appendFile(large, "more data");
+  const freshSession = await f.makeSession();
+  await prompt(freshSession, "Project limit survived a new harness without prompting");
+  assert.equal((await backups(freshSession)).length, 2);
+});
+
+test("a session-only size increase allows later backups in that session", async (t) => {
+  const f = await fixture(t, { gitBackupMaxMb: 1 });
+  const run = await f.makeSession();
+  const large = path.join(f.gitDir, "large.bin");
+  await fs.writeFile(large, Buffer.alloc(1_000_001));
+  await prompt(run, "Increase the limit for this session", makeHost("session"));
+  await fs.appendFile(large, "first change");
+  await prompt(run, "Reuse this session's limit");
+  const before = await backups(run);
+  assert.equal(before.length, 2);
+  await fs.appendFile(large, "second change");
+  const other = await f.makeSession();
+  assert.match(await prompt(other, "Start a different session", makeHost("skip")), /limit is 1 MB/);
+  assert.deepEqual(await backups(other), before);
+});
+
+test("skipping an oversized backup suppresses repeat prompts and resumes when Git metadata fits", async (t) => {
+  const f = await fixture(t, { gitBackupMaxMb: 1 });
+  const run = await f.makeSession();
+  const large = path.join(f.gitDir, "large.bin");
+  await fs.writeFile(large, Buffer.alloc(1_000_001));
+  assert.match(await prompt(run, "Decline the limit increase", makeHost("skip")), /Git backup skipped/);
+  assert.doesNotMatch(await prompt(run, "Continue without another warning"), /Git backup skipped/);
+  assert.deepEqual(await backups(run), []);
+  await fs.unlink(large);
+  await prompt(run, "Metadata is small again");
+  assert.equal((await backups(run)).length, 1);
+});
+
+test("a malformed project limit falls back to the session's configured limit", async (t) => {
+  const f = await fixture(t, { gitBackupMaxMb: 1 });
+  const run = await f.makeSession();
+  const large = path.join(f.gitDir, "large.bin");
+  await fs.writeFile(large, Buffer.alloc(1_000_001));
+  await prompt(run, "Remember a project limit", makeHost("project"));
+  const limits = path.join(f.dataDir, "git-backups", "limits");
+  const [limit] = await fs.readdir(limits);
+  await fs.writeFile(path.join(limits, limit), "not valid JSON");
+  await fs.unlink(large);
+  assert.doesNotMatch(await prompt(run, "Use the configured fallback"), /could not be completed/);
+  assert.equal((await backups(run)).length, 2);
+});
+
+test("subagents have no automatic Git prompts or restore tool access", async (t) => {
+  const f = await fixture(t, { gitBackupMaxMb: 1 });
+  const parent = await f.makeSession();
+  const child = {
+    core: parent.core,
+    session: await parent.core.newSession(f.repo, [], undefined, { subagentParentSessionId: parent.session.id }),
+  };
+  await fs.writeFile(path.join(f.gitDir, "large.bin"), Buffer.alloc(1_000_001));
+  f.tool({ action: "restore" });
+  const host = makeHost();
+  assert.doesNotMatch(await prompt(child, "Try automatic backup and model restore in a child session", host), /Git backup skipped/);
+  assert.equal(host.questions.length, 0);
+  assert.ok(f.modelRequests.every((body) => !body.tools.some((tool) => tool.function.name === "restore_git")));
+  assert.ok(f.modelRequests.at(-1).messages.some((message) => message.role === "tool" && /not available in this subagent/u.test(message.content)));
+  assert.match(await prompt(child, "/restore-git latest"), /available in the parent session/);
+  assert.deepEqual(await backups(parent), []);
+});
+
+test("restore refuses replacement while a background job or subagent is running", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  await prompt(run, "Create backup");
+  git(f.repo, "branch", "keep-current");
+  const child = await run.core.newSession(f.repo, [], undefined, { subagentParentSessionId: run.session.id });
+  run.session.activeSubagents = new Set([child]);
+  assert.match(await prompt(run, "/restore-git latest", makeHost()), /background jobs or subagents are running/);
+  assert.equal((await backups(run)).length, 1);
+  run.session.activeSubagents.clear();
+  const late = makeHost(() => {
+    run.session.activeSubagents.add(child);
+    return "replace";
+  });
+  assert.match(await prompt(run, "/restore-git latest", late), /background jobs or subagents are running/);
+  assert.match(git(f.repo, "branch", "--list"), /keep-current/);
+  run.session.activeSubagents.clear();
+  const jobs = run.session.shellJobs;
+  const { id } = jobs.start('node -e "setTimeout(() => {}, 1500)"', 5_000, f.repo);
+  try {
+    assert.match(await prompt(run, "/restore-git latest"), /background jobs or subagents are running/);
+  } finally {
+    await jobs.wait(id, 6_000, new AbortController().signal);
+    jobs.closeAll();
+  }
+});
+
+test("restore protects shared Git metadata while another session is working in a linked checkout", async (t) => {
+  const f = await fixture(t);
+  const active = [];
+  const run = await f.makeSession(f.repo, () => active);
+  const linked = path.join(f.base, "linked");
+  git(f.repo, "worktree", "add", "-b", "linked", linked);
+  const peer = await run.core.newSession(linked);
+  active.push(run.session, peer);
+  await prompt(run, "Back up shared metadata");
+  git(f.repo, "branch", "keep-current");
+  const jobs = peer.shellJobs;
+  const { id } = jobs.start('node -e "setTimeout(() => {}, 1500)"', 5_000, linked);
+  try {
+    assert.match(await prompt(run, "/restore-git latest"), /background jobs or subagents are running/);
+    assert.match(git(f.repo, "branch", "--list"), /keep-current/);
+  } finally {
+    await jobs.wait(id, 6_000, new AbortController().signal);
+    jobs.closeAll();
+  }
+
+  const unrelatedRoot = path.join(f.base, "unrelated");
+  await fs.mkdir(unrelatedRoot);
+  const unrelated = await run.core.newSession(unrelatedRoot);
+  const child = await run.core.newSession(unrelatedRoot, [], undefined, { subagentParentSessionId: unrelated.id });
+  unrelated.activeSubagents = new Set([child]);
+  active.push(unrelated);
+  assert.match(await prompt(run, "/restore-git latest", makeHost("replace")), /Restored .git/);
+  assert.equal(git(f.repo, "branch", "--list", "keep-current"), "");
+});
+
+test("restore_git uses the same confirmation in full access and is marked recovery-only for the model", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  await prompt(run, "Back up metadata");
+  const [id] = await backups(run);
+  f.tool({ action: "list" });
+  await prompt(run, "Show backups through the model tool");
+  assert.ok(f.modelRequests.at(-1).messages.some((message) => message.role === "tool" && message.content.includes(id)));
+  const tool = f.modelRequests.at(-1).tools.find((entry) => entry.function.name === "restore_git");
+  assert.match(tool.function.description, /never for normal Git operations/);
+  await fs.rename(f.gitDir, path.join(f.base, "gone"));
+  f.tool({ action: "restore", backup_id: id });
+  const host = makeHost("replace");
+  await prompt(run, "Recover the lost Git metadata", host);
+  assert.equal(host.questions[0].toolCallId, "call_git_restore");
+  assert.equal(git(f.repo, "rev-parse", "--is-inside-work-tree"), "true");
+});
+
+test("the terminal offers the overwrite choices through its numbered prompt", async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  await prompt(run, "Create backup");
+  git(f.repo, "branch", "terminal-change");
+  const host = new CliHost("local-test", true, { isTTY: true });
+  host.setReadline({});
+  const prompts = [];
+  host.askLine = async (label) => {
+    prompts.push(label);
+    return "1";
+  };
+  host.startTurn();
+  assert.equal(await run.core.prompt(run.session, { text: "/restore-git latest" }, host, new AbortController().signal), "end_turn");
+  host.endTurn();
+  assert.deepEqual(prompts, ["Choose 1-3 (blank to cancel): "]);
+  assert.equal(git(f.repo, "branch", "--list", "terminal-change"), "");
+  assert.equal(f.modelRequests.length, 1);
+});

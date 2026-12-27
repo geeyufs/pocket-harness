@@ -1,3 +1,5 @@
+import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION } from "../config/types.js";
+
 // Browser script part 1/6: field & section schema definitions, shared mutable UI state, and DOM element references.
 // Concatenated inside the settings page IIFE in src/configUiPage.ts.
 export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
@@ -361,6 +363,20 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
         { key: "fullAccess", label: "Full Access", type: "boolean", defaultVal: false, help: "Auto-approve edits, shell, web fetches, MCP tools, and plugin tools and allow file tools outside workspace roots. Untrusted workspace plugins and hooks still require approval." },
         { key: "debug", label: "Debug Logging", type: "boolean", defaultVal: false, help: "Write app startup, model catalog, MCP, and ACP transport diagnostics to debug.log in the session data folder." },
         { key: "sessionsLog", label: "Sessions Logging", type: "boolean", defaultVal: false, help: "Write conversation activity (session setup, turns, tools, model calls, streams, and [TOKENS] cache/token lines) to sessions.log in the session data folder." },
+      ],
+    },
+  ];
+
+  const SECURITY_SECTIONS = [
+    {
+      id: "git-backups",
+      title: "Git Backups",
+      description: "Recover lost or damaged Git metadata with /restore-git.",
+      defaultOpen: true,
+      fields: [
+        { key: "gitBackups", label: "Automatic Git Backups", type: "boolean", defaultVal: true, help: "Save Git metadata to the Harness data folder before each turn when it has changed." },
+        { key: "gitBackupMaxMb", label: "Automatic Backup Size Limit (MB)", type: "number", step: 1, placeholder: "${DEFAULT_GIT_BACKUP_MAX_MB}", help: "Maximum size of Git metadata eligible for an automatic backup." },
+        { key: "gitBackupRetention", label: "Recent Backups to Keep", type: "number", step: 1, placeholder: "${DEFAULT_GIT_BACKUP_RETENTION}", help: "Git worktrees share this project limit. Older backups are pruned as backups are saved." },
       ],
     },
   ];

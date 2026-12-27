@@ -23,6 +23,10 @@ export class CliHost implements AgentHost {
   private savedIdleDraft = "";
   private savedIdleCursor = 0;
 
+  get supportsFormElicitation(): boolean {
+    return this.isTty && this.rl !== undefined;
+  }
+
   private runSerializedPrompt<T>(
     task: () => Promise<T>,
     signal: AbortSignal,

@@ -2,6 +2,7 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { homedir } from "node:os";
 import * as NodePath from "node:path";
 import { type AgentSession } from "../agent.js";
+import { matchRestoreGitCommand } from "../agent/gitBackupFlow.js";
 import { STARTUP_CATALOG_GRACE_MS, applyModelMetadata } from "../catalog.js";
 import { parseReasoningEffort, type ReasoningEffort } from "../config.js";
 import { effectiveContextWindow } from "../context.js";
@@ -312,7 +313,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
         const stopReason = await core.prompt(session, content, host, controller.signal);
         await host.flushLiveDeltas();
         promptActive = false;
-        if (stopReason === "end_turn" && !controller.signal.aborted) {
+        if (stopReason === "end_turn" && !controller.signal.aborted && matchRestoreGitCommand(content) === null) {
           await core.publishEndCursor(session, host);
           publishSuggestions(session, context.client);
         }

@@ -205,6 +205,11 @@ const AVAILABLE_COMMANDS: acp.AvailableCommand[] = [
     description: "Redo the last undone conversation turn",
   },
   {
+    name: "restore-git",
+    description: "Recover missing or damaged Git metadata from a backup (list, latest, or backup ID)",
+    input: { hint: "list | latest | backup ID" },
+  },
+  {
     name: "branch",
     description: "Create a branched session copy from this conversation",
   },

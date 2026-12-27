@@ -345,6 +345,8 @@ export async function executeTool(
         throw new ToolInputError("update_todos is handled by the agent loop.");
       case "ask_user":
         throw new ToolInputError("ask_user requires an interactive client host.");
+      case "restore_git":
+        throw new ToolInputError("restore_git requires a session host.");
       case "diff_turn":
       case "restore_turn":
         throw new ToolInputError(`${name} requires an active session.`);
@@ -392,6 +394,7 @@ export function toolKindForName(name: string): ToolKind {
     case "edit_batch":
     case "apply_patch":
     case "restore_turn":
+    case "restore_git":
       return "edit";
     case "shell":
     case "run_snippet":

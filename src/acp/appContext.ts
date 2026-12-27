@@ -32,11 +32,11 @@ export function createAcpAppContext(
     sessions: acp.SessionInfo[];
   }>();
   const catalog = new ModelCatalog(config, (message) => debugLog(config, message));
-  const core = new HarnessCore(config, store, catalog, options);
+  const sessions = new Map<string, AgentSession>();
+  const core = new HarnessCore(config, store, catalog, { ...options, activeSessions: () => sessions.values() });
   const mcpManager = new McpManager((message) => debugLog(config, message));
   void catalog.ensureLoaded();
   void warmCurrentProcessIdentity();
-  const sessions = new Map<string, AgentSession>();
   const loadingSessions = new Map<string, Promise<AgentSession>>();
   const pendingConfigChanges = new Map<string, PendingConfigChanges>();
   const pendingCatalogModels = new Map<string, CatalogModel[]>();

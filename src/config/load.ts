@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, MAX_GIT_BACKUP_MB } from "./types.js";
 import { DEFAULT_MAX_REQUEST_BYTES, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
 import { parseBoolean, pickBoolean, pickCompactBuffer, pickCompactionEffort, pickJsonObject, pickModelCatalog, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
@@ -144,6 +145,9 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     ...(webSearchProviders === undefined ? {} : { webSearchProviders }),
     allowLocalWebRequests: pickBoolean("allowLocalWebRequests", raw, issues) ?? false,
     dataDir,
+    gitBackups: pickBoolean("gitBackups", raw, issues) ?? true,
+    gitBackupMaxMb: pickNumber("gitBackupMaxMb", raw, issues, { integer: true, min: 1, max: MAX_GIT_BACKUP_MB }) ?? DEFAULT_GIT_BACKUP_MAX_MB,
+    gitBackupRetention: pickNumber("gitBackupRetention", raw, issues, { integer: true, min: 1, max: Number.MAX_SAFE_INTEGER }) ?? DEFAULT_GIT_BACKUP_RETENTION,
     instructions: pickStringList("instructions", raw, issues, [], {
       allowJsonString: true,
     }),
@@ -277,6 +281,9 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `yapMode:            ${config.yapMode === true}`,
     `debug:              ${config.debug}`,
     `sessionsLog:        ${config.sessionsLog}`,
+    `gitBackups:         ${config.gitBackups ?? true}`,
+    `gitBackupMaxMb:     ${config.gitBackupMaxMb ?? DEFAULT_GIT_BACKUP_MAX_MB}`,
+    `gitBackupRetention: ${config.gitBackupRetention ?? DEFAULT_GIT_BACKUP_RETENTION}`,
     `config sources:     ${loaded.sources.length > 0 ? loaded.sources.join(", ") : "(none)"}`,
   ];
   if (loaded.issues.length > 0) {

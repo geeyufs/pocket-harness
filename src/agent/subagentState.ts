@@ -78,7 +78,7 @@ export class SubagentStateManager {
 
   syncChildFromParent(session: AgentSession, child: AgentSession): void {
     const childDisabledTools = [
-      ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES]),
+      ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES, "restore_git"]),
     ];
     child.disabledTools = childDisabledTools;
     this.rt.sessions.setSessionFullAccess(child, session.fullAccess === true);

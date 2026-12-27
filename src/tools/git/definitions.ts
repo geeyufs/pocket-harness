@@ -11,6 +11,22 @@ export const GIT_TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "restore_git",
+      description: "Recover an accidentally lost or damaged .git entry from Pocket Harness backups. Use only for recovery and never for normal Git operations such as undoing commits, switching branches, or resetting files. List backups with action 'list'. To restore, select action 'restore' and optionally supply a backup ID. Every restore requires explicit user confirmation, including in Full Access mode.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["list", "restore"] },
+          backup_id: { type: "string", description: "An ID returned by list. Omit to select the latest backup." },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "inspect_git",
       description:
         'Read-only git repository inspection: check branch and working-tree status (action: "status"), view recent commit history (action: "log"), read a file at a specific revision (action: "show"), view diffs between revisions or the working tree (action: "diff"), or list conflicted files / extract conflict hunks (action: "conflicts"). Never modifies repository state.',

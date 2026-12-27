@@ -368,6 +368,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
           ...PROVIDER_SECTIONS,
           ...PROTOCOL_SECTIONS,
           ...SECTIONS,
+          ...SECURITY_SECTIONS,
           {
             id: "model-global-settings",
             title: "Model Settings (Global Settings)",
@@ -387,7 +388,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
         ? PROVIDER_SECTIONS
         : activeTab === "protocol"
           ? PROTOCOL_SECTIONS
-          : SECTIONS;
+          : activeTab === "security" ? SECURITY_SECTIONS : SECTIONS;
 
     for (const section of searchableSections) {
       const matchingFields = section.fields.filter((f) => {

@@ -10,6 +10,7 @@ import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.
 import { detectImageMimeType, readBoundedFileBuffer } from "../tools/read/common.js";
 import { TurnFileRecorder } from "../turnFiles.js";
 import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
+import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction } from "./gitBackupFlow.js";
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
 import { base64DecodedBytes, cleanupTempSessionImages, DROPPED_IMAGE_HISTORY_NOTICE, formatImageHandoffNote, linkOrAllowExternalImageFile, saveTempSessionImage } from "./oversizedImages.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -38,6 +39,16 @@ export async function preparePromptTurn(
   const promptCancelled = () => signal.aborted || session.deleted === true;
   if (promptCancelled()) {
     return { kind: "stop", stopReason: "cancelled" };
+  }
+  const restoreGit = matchRestoreGitCommand(prompt);
+  if (restoreGit !== null) {
+    try {
+      const { output } = await runGitBackupAction(rt, session, host, signal, restoreGit[1]?.trim() ?? "");
+      await host.emit({ type: "message_delta", messageId: newId("msg"), text: output });
+    } catch (error) {
+      if (!promptCancelled()) throw error;
+    }
+    return { kind: "stop", stopReason: promptCancelled() ? "cancelled" : "end_turn" };
   }
   if (!hasAttachments) {
     const configMatch = /^\/config(?:\s+([\s\S]*))?$/u.exec(userRequest(prompt.wrappedRequestText ?? userText).trim());
@@ -239,6 +250,8 @@ export async function preparePromptTurn(
     ) };
   }
 
+  await backupGitBeforeTurn(rt, session, host, signal);
+  if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   await rt.subagentState.loadStoredSubagents(session);
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
 

@@ -272,6 +272,9 @@ export function buildSystemPrompt(
   ];
 
   const sharedToolLines = [
+    ...(!disabledTools.has("restore_git")
+      ? ["- Use restore_git only to recover an accidentally lost or damaged .git entry. Never use it for normal Git operations, including undoing commits, changing branches, or resetting files. The user must confirm any restore."]
+      : []),
     ...(!disabledTools.has("inspect_git")
       ? [
           scriptLanguages.length > 0

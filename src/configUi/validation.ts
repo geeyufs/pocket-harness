@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, REASONING_EFFORTS, WEB_SEARCH_PROVIDER_TYPES, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import type { FieldOverrideInfo } from "./state.js";
+import { MAX_GIT_BACKUP_MB } from "../config/types.js";
 
 export const ALL_CONFIG_KEYS = [
   "baseUrl",
@@ -48,6 +49,9 @@ export const ALL_CONFIG_KEYS = [
   "extraBody",
   "providerRouting",
   "dataDir",
+  "gitBackups",
+  "gitBackupMaxMb",
+  "gitBackupRetention",
   "instructions",
   "skills",
   "liveInstructionUpdates",
@@ -73,6 +77,7 @@ const BOOLEAN_KEYS = new Set<string>([
   "replayReasoningItems",
   "allowLocalWebRequests",
   "liveInstructionUpdates",
+  "gitBackups",
   "fullAccess",
   "efficientMode",
   "operatorMode",
@@ -748,6 +753,9 @@ export function validateAndSanitizePatch(
   checkBoolean("yapMode");
   checkBoolean("debug");
   checkBoolean("sessionsLog");
+  checkBoolean("gitBackups");
+  checkNumber("gitBackupMaxMb", { integer: true, min: 1, max: MAX_GIT_BACKUP_MB });
+  checkNumber("gitBackupRetention", { integer: true, min: 1, max: Number.MAX_SAFE_INTEGER });
 
   return { sanitized, errors };
 }

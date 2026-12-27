@@ -1,5 +1,6 @@
 import type { ToolDescriptor } from "../types.js";
 import type { Workspace } from "../workspace.js";
+import { GIT_BACKUP_ID } from "../gitBackups/id.js";
 import { booleanArg, DEFAULT_SEARCH_CONTEXT_LINES, DEFAULT_SEARCH_MATCHES, integerArg, locationsFor, MAX_FOREGROUND_TIMEOUT_MS, MAX_READ_LINES, MAX_SCRIPT_CONTENT_CHARS, parseAskUserArgs, quotedPreview, requiredString, stringArg, ToolInputError } from "./common.js";
 import { TOOL_DEFINITIONS } from "./definitions.js";
 import { parseReadSlicesArg } from "./read/slices.js";
@@ -168,6 +169,21 @@ export function describeToolCall(
             }
           : { path: dirPath },
         locations: locationsFor(dirPath),
+        requiresPermission: false,
+      };
+    }
+    case "restore_git": {
+      const action = requiredString(args, "action");
+      const id = stringArg(args, "backup_id", { optional: true });
+      if (action !== "list" && action !== "restore") throw new ToolInputError('Argument "action" must be "list" or "restore".');
+      if (id !== undefined && (action === "list" || !GIT_BACKUP_ID.test(id))) {
+        throw new ToolInputError('Provide a valid "backup_id" from the list when restoring.');
+      }
+      return {
+        name,
+        title: action === "list" ? "List Git backups" : "Restore Git backup",
+        kind: action === "list" ? "read" : "edit",
+        rawInput: { action, ...(id === undefined ? {} : { backup_id: id }) },
         requiresPermission: false,
       };
     }

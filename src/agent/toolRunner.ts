@@ -4,6 +4,7 @@ import { sentRequestModel, type LlmToolCall } from "../llm.js";
 import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
+import { runGitBackupAction } from "./gitBackupFlow.js";
 import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
@@ -72,7 +73,8 @@ export class ToolRunnerManager {
     if (session.planMode && !PLAN_TOOLS.has(call.name) && !isReadOnlyDryRun) {
       return await emitBlockedCall(`Error: Plan mode is read only. Tool "${call.name}" is unavailable.`);
     }
-    if ((session.disabledTools ?? []).includes(call.name)) {
+    if ((session.disabledTools ?? []).includes(call.name) ||
+        (call.name === "restore_git" && session.subagentParentSessionId !== undefined)) {
       return await emitBlockedCall(`Error: Tool "${call.name}" is not available in this subagent.`);
     }
 
@@ -615,7 +617,11 @@ export class ToolRunnerManager {
       }
       const usesSavedShellOutput = descriptor.name === "shell" || descriptor.name === "run_snippet" || descriptor.name === "shell_output";
       const requestConfig = this.rt.context.sessionConfig(session);
-      let result = edit?.result ?? await executeTool(descriptor.name, executionArgs, {
+      const gitRecovery = descriptor.name === "restore_git"
+        ? await runGitBackupAction(this.rt, session, host, signal,
+            args.action === "list" ? "list" : typeof args.backup_id === "string" ? args.backup_id : "latest", call.id)
+        : undefined;
+      let result = gitRecovery ?? edit?.result ?? await executeTool(descriptor.name, executionArgs, {
         workspace: session.workspace,
         config: this.rt.context.configForSession(session),
         supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),

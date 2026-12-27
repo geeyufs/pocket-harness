@@ -305,6 +305,7 @@ export function makeAcpHost(
       }
     },
 
+    supportsFormElicitation: options.supportsElicitationForm,
     async elicit(
       request: ElicitationRequest,
       signal: AbortSignal,
@@ -413,6 +414,7 @@ export function makeAcpHost(
           ...(options.supportsMcpAttribution ? { mcpSessionId: child.sessionId } : {}),
           emit: (event) => host.emit({ type: "subagent_event", sessionId: child.sessionId, event }),
           requestPermission: (request, signal) => withActionState(signal, () => childHost.requestPermission(request, signal)),
+          supportsFormElicitation: childHost.supportsFormElicitation,
           elicit: (request, signal, toolCallId) => withActionState(signal, () => childHost.elicit!(request, signal, toolCallId)),
           debug: (message) => childHost.debug?.(message),
         },

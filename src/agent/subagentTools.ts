@@ -31,7 +31,7 @@ export class SubagentToolsManager {
       throwIfAborted(signal);
       if (session.deleted === true) throw abortError();
       const childDisabledTools = [
-        ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES]),
+        ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES, "restore_git"]),
       ];
       const child = await this.rt.sessions.newSession(
         session.cwd,

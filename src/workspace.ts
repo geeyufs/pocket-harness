@@ -9,7 +9,7 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
-function canonicalizeForContainment(input: string): string {
+export function canonicalizeForContainment(input: string): string {
   const resolved = path.resolve(input);
   try {
     return fs.realpathSync.native(resolved);
@@ -75,7 +75,7 @@ function canonicalizeForContainment(input: string): string {
   return path.resolve(current, ...missing);
 }
 
-function pathIsWithinRoot(candidate: string, root: string): boolean {
+export function pathIsWithinRoot(candidate: string, root: string): boolean {
   const relative = path.relative(root, candidate);
   return (
     relative === "" ||

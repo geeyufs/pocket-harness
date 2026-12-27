@@ -45,6 +45,7 @@ ${CONFIG_UI_STYLES}
       <button type="button" class="nav-btn" data-tab="provider">Provider Settings</button>
       <button type="button" class="nav-btn" data-tab="protocol">Protocol Settings</button>
       <button type="button" class="nav-btn" data-tab="harness">Harness Settings</button>
+      <button type="button" class="nav-btn" data-tab="security">Security &amp; Sandbox</button>
       <button type="button" class="nav-btn" data-tab="models">Model Settings</button>
       <div class="scope-path" id="scopePathBox"></div>
     </aside>

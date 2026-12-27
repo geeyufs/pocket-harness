@@ -69,6 +69,7 @@ class HarnessRuntime implements AgentRuntime {
     catalog: CatalogLookup | undefined,
     forceFullAccess: boolean,
     runCompaction: CompactionManager["runCompaction"],
+    readonly activeSessions?: () => Iterable<AgentSession>,
   ) {
     this.core = core;
     this.config = config;
@@ -99,7 +100,7 @@ export class HarnessCore {
     config: HarnessConfig,
     readonly store: SessionStore,
     readonly catalog?: CatalogLookup,
-    options?: { forceFullAccess?: boolean },
+    options?: { forceFullAccess?: boolean; activeSessions?: () => Iterable<AgentSession> },
   ) {
     this.rt = new HarnessRuntime(
       this,
@@ -108,6 +109,7 @@ export class HarnessCore {
       catalog,
       options?.forceFullAccess === true,
       (...args) => this.runCompaction(...args),
+      options?.activeSessions,
     );
   }
 

@@ -4,6 +4,10 @@ export const MAX_TIMER_DELAY_MS = 24 * 24 * 60 * 60 * 1000;
 
 export const DEFAULT_MAX_REQUEST_BYTES = 6 * 1024 * 1024;
 export const MIN_MAX_REQUEST_BYTES = 256 * 1024;
+export const DEFAULT_GIT_BACKUP_MAX_MB = 100;
+export const DEFAULT_GIT_BACKUP_RETENTION = 10;
+export const BYTES_PER_MB = 1_000_000;
+export const MAX_GIT_BACKUP_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 
 export const REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -167,6 +171,9 @@ export interface HarnessConfig {
   webSearchProviders?: WebSearchProviderConfig[];
   allowLocalWebRequests?: boolean;
   dataDir: string;
+  gitBackups?: boolean;
+  gitBackupMaxMb?: number;
+  gitBackupRetention?: number;
   instructions?: string[];
   skills?: string[];
   liveInstructionUpdates?: boolean;

@@ -239,6 +239,9 @@ export function pickModelRefList(
       .filter((entry) => entry.length > 0);
     if (refs.length > 0) return refs;
   }
+  if (key === "titleModel" && typeof raw[key] === "string") {
+    return raw[key].split(",").map((entry) => entry.trim()).filter(Boolean);
+  }
   return parseModelRefList(raw[key], envName(key), issues) ?? [];
 }
 
@@ -354,19 +357,21 @@ export function pickModelCatalog(
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-export function pickCompactionEffort(
+export function pickModelEffort(
+  key: "compactionEffort" | "titleEffort",
   raw: Record<string, unknown>,
   issues: string[],
+  fallback: CompactionEffortSetting,
 ): CompactionEffortSetting {
-  const fromEnv = envValue("POCKET_HARNESS_COMPACTION_EFFORT");
-  const candidate: unknown = fromEnv !== undefined ? fromEnv : raw.compactionEffort;
-  if (candidate === undefined) return "inherit";
+  const env = envName(key);
+  const candidate = envValue(env) ?? raw[key];
+  if (candidate === undefined) return fallback;
   const parsed = parseCompactionEffortSetting(candidate);
   if (parsed !== undefined) return parsed;
   issues.push(
-    "POCKET_HARNESS_COMPACTION_EFFORT must be inherit, off, low, medium, high, xhigh, or max.",
+    `${env} must be inherit, off, low, medium, high, xhigh, or max.`,
   );
-  return "inherit";
+  return fallback;
 }
 
 export function pickBoolean(

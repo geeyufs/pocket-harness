@@ -54,8 +54,8 @@ export class SubagentToolsManager {
         throw abortError();
       }
       this.rt.subagentState.syncChildFromParent(session, child);
-      child.title =
-        description.length > 100 ? `${description.slice(0, 97)}...` : description || "Subagent";
+      child.title = description.length > 100 ? `${description.slice(0, 97)}...` : description;
+      child.titleManuallySet = true;
       if ((session.loadedSkills ?? []).length > 0 && !childDisabledTools.includes("skill")) {
         const childCfg = this.rt.context.configForSession(child);
         const childSkillOpts = {

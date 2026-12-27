@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { isNoConfigEnv, resolveDefaultDataDir, type ApiStyle, type CompactionEffortSetting, type HarnessConfig, type ReasoningEffort, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
+import { DEFAULT_TITLE_EFFORT, isNoConfigEnv, resolveDefaultDataDir, type ApiStyle, type CompactionEffortSetting, type HarnessConfig, type ReasoningEffort, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import { listRunningAgents, type RunningAgentInfo } from "../runningAgents.js";
 import { APP_TITLE, VERSION } from "../version.js";
 import { ALL_CONFIG_KEYS, isPlainObject, normalizeEffectiveValue, readJsonFile, resolveRawKeyValue, validateAndSanitizePatch } from "./validation.js";
@@ -223,6 +223,9 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
       ? (sanitized.modelRoles as Record<string, string[]>)
       : {},
     compactionEffort: (sanitized.compactionEffort as CompactionEffortSetting | undefined) ?? "inherit",
+    automaticSessionTitles: sanitized.automaticSessionTitles !== false,
+    titleModel: Array.isArray(sanitized.titleModel) ? (sanitized.titleModel as string[]) : [],
+    titleEffort: (sanitized.titleEffort as CompactionEffortSetting | undefined) ?? DEFAULT_TITLE_EFFORT,
     contextWindow: typeof sanitized.contextWindow === "number" ? sanitized.contextWindow : undefined,
     autoCompact: typeof sanitized.autoCompact === "boolean" ? sanitized.autoCompact : true,
     precomputeCompaction:

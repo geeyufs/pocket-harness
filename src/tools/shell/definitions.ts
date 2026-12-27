@@ -199,7 +199,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          description: { type: "string", description: "Short task description." },
+          description: { type: "string", description: "Required short title for the child session. Name it after the task you are delegating." },
           prompt: { type: "string", description: "Complete self-contained task prompt." },
           background: {
             type: "boolean",

@@ -18,6 +18,7 @@ import type { ToolPermissionsManager } from "./toolPermissions.js";
 import type { ToolRunnerManager } from "./toolRunner.js";
 import type { PromptToolBatchManager } from "./promptToolBatch.js";
 import type { PromptRunner } from "./promptRunner.js";
+import type { SessionTitleManager } from "./sessionTitles.js";
 
 export interface AgentRuntime {
   readonly core: HarnessCore;
@@ -60,4 +61,5 @@ export interface AgentRuntime {
   readonly toolRunner: ToolRunnerManager;
   readonly promptToolBatch: PromptToolBatchManager;
   readonly promptRunner: PromptRunner;
+  readonly titles: SessionTitleManager;
 }

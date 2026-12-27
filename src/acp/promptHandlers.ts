@@ -14,6 +14,8 @@ import { makeAcpHost } from "./host.js";
 import { availableReasoningEfforts, configOptionsForSession, type PendingConfigChanges, toInternalError } from "./configOptions.js";
 import type { AcpAppContext, ActivePrompt } from "./appContext.js";
 
+const TITLE_UPDATE_GRACE_MS = 30_000;
+
 export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): acp.AgentApp {
   const {
     config, core, sessions, modelsForSession,
@@ -21,7 +23,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
     isPromptActive, mcpActiveSessions, mcpNotices,
     sendMcpNotice, cancelSuggestions, sendSuggestionsCleared, publishSuggestions,
     cursorDeliveryFor, ensureNotSubagentAsync, ensureNoSessionTransition,
-    getSession,
+    getSession, notifyDuringPrompt,
   } = ctx;
 
   return app
@@ -253,6 +255,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           });
         }
         content = promptToContent(prompt, (session.config ?? config).apiStyle);
+        content.generateTitle = "acp";
         // T3 can prepend app context and append runtime instructions as separate blocks.
         if (ctx.clientIsLegacyT3) {
           const request = prompt.find((block) => block.type === "text" && block.text.trimStart().startsWith("<t3_code_instructions>"));
@@ -293,6 +296,10 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             cursorDelivery: cursorDeliveryFor(sessionId),
             onTurnUsage: recordTurnUsage,
           }, session);
+        host.sessionTitleChanged = (title) => notifyDuringPrompt(context.client, session, {
+          sessionUpdate: "session_info_update",
+          title,
+        });
         activePrompt.host = host;
         session.waitForTurnWork = true;
         if (ctx.clientIsLegacyT3) {
@@ -317,10 +324,15 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           await core.publishEndCursor(session, host);
           publishSuggestions(session, context.client);
         }
+        // ACP clients may release the runtime when the prompt response arrives.
+        const titleDeadline = stopReason === "cancelled" ? AbortSignal.abort() :
+          AbortSignal.any([controller.signal, AbortSignal.timeout(TITLE_UPDATE_GRACE_MS)]);
+        await core.waitForSessionTitle(session, titleDeadline);
         const usage = toPromptResponseUsage(turnUsage);
         return { stopReason, ...(usage === undefined ? {} : { usage }) };
       } catch (error) {
         promptActive = false;
+        await core.waitForSessionTitle(session, AbortSignal.abort());
         await activePrompt.host?.flushLiveDeltas().catch(() => {});
         if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
           const usage = toPromptResponseUsage(turnUsage);

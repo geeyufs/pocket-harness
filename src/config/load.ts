@@ -1,8 +1,8 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, MAX_GIT_BACKUP_MB } from "./types.js";
-import { DEFAULT_MAX_REQUEST_BYTES, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
-import { parseBoolean, pickBoolean, pickCompactBuffer, pickCompactionEffort, pickJsonObject, pickModelCatalog, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
+import { DEFAULT_MAX_REQUEST_BYTES, DEFAULT_TITLE_EFFORT, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
+import { parseBoolean, pickBoolean, pickCompactBuffer, pickJsonObject, pickModelCatalog, pickModelEffort, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
 export function shouldUseResponsesChaining(
   config: Pick<HarnessConfig, "apiStyle" | "responsesPreviousResponseId">,
@@ -105,7 +105,10 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     compactionModel: pickModelRefList("compactionModel", raw, issues),
     compactionModels: pickModelRefMap("compactionModels", raw, issues),
     modelRoles: pickModelRefMap("modelRoles", raw, issues),
-    compactionEffort: pickCompactionEffort(raw, issues),
+    compactionEffort: pickModelEffort("compactionEffort", raw, issues, "inherit"),
+    automaticSessionTitles: pickBoolean("automaticSessionTitles", raw, issues) ?? true,
+    titleModel: pickModelRefList("titleModel", raw, issues),
+    titleEffort: pickModelEffort("titleEffort", raw, issues, DEFAULT_TITLE_EFFORT),
     contextWindow: pickNumber("contextWindow", raw, issues, { integer: true, min: 256 }),
     autoCompact: pickBoolean("autoCompact", raw, issues) ?? true,
     precomputeCompaction: pickBoolean("precomputeCompaction", raw, issues) ?? true,
@@ -233,6 +236,9 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
         : "(none)"
     }`,
     `compactionEffort:   ${config.compactionEffort}`,
+    `automaticSessionTitles: ${config.automaticSessionTitles}`,
+    `titleModel:          ${config.titleModel.join(", ") || "(active session model)"}`,
+    `titleEffort:         ${config.titleEffort}`,
     `contextWindow:      ${config.contextWindow ?? "(from model catalog when available)"}`,
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,

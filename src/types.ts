@@ -223,6 +223,7 @@ export interface AgentHost {
   mcpSessionId?: string;
   supportsFormElicitation?: boolean;
   emit(event: AgentEvent): void | Promise<void>;
+  sessionTitleChanged?(title: string): void | Promise<void>;
   requestPermission(request: PermissionRequest, signal: AbortSignal): Promise<PermissionOutcome>;
   elicit?(
     request: ElicitationRequest,
@@ -243,6 +244,10 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 export interface PromptContent {
   wrappedRequestText?: string;
   text: string;
+  /** Opt in to automatic title generation. ACP keeps a placeholder for custom commands. */
+  generateTitle?: boolean | "acp";
+  /** Original user text when the prompt includes synthesized attachment descriptions. */
+  titleText?: string;
   images?: WireImage[];
   parts?: WireContentPart[];
 }

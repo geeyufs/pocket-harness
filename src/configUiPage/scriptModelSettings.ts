@@ -319,6 +319,24 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
     card.appendChild(list);
     frag.appendChild(card);
 
+    const titlesCard = document.createElement("section");
+    titlesCard.className = "card";
+    const titlesHeader = document.createElement("div");
+    titlesHeader.className = "card-header";
+    const titlesHeading = document.createElement("h2");
+    titlesHeading.textContent = SESSION_TITLE_SETTINGS.title;
+    titlesHeader.appendChild(titlesHeading);
+    titlesCard.appendChild(titlesHeader);
+    const titlesList = document.createElement("div");
+    titlesList.className = "field-list";
+    const [automaticTitles, titleModel, titleEffort, modelRoles] = SESSION_TITLE_SETTINGS.fields;
+    const titleModelRow = document.createElement("div");
+    titleModelRow.className = "title-model-row";
+    titleModelRow.append(renderField(titleModel), renderField(titleEffort));
+    titlesList.append(renderField(automaticTitles), titleModelRow, renderField(modelRoles));
+    titlesCard.appendChild(titlesList);
+    frag.appendChild(titlesCard);
+
     // Collapsible Global Model Fallbacks
     const fallbackCard = document.createElement("details");
     fallbackCard.className = "card";
@@ -369,6 +387,7 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
           ...PROTOCOL_SECTIONS,
           ...SECTIONS,
           ...SECURITY_SECTIONS,
+          SESSION_TITLE_SETTINGS,
           {
             id: "model-global-settings",
             title: "Model Settings (Global Settings)",
@@ -393,7 +412,8 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
     for (const section of searchableSections) {
       const matchingFields = section.fields.filter((f) => {
         if (!q) return true;
-        const hay = (f.label + " " + f.help + " " + f.key).toLowerCase();
+        if (section === SESSION_TITLE_SETTINGS && section.title.toLowerCase().includes(q)) return true;
+        const hay = (f.label + " " + (f.help || "") + " " + f.key).toLowerCase();
         return hay.includes(q);
       });
       if (matchingFields.length === 0) continue;

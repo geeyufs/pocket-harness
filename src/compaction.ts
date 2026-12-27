@@ -115,6 +115,12 @@ function toRefArray(value: string | readonly string[] | undefined): string[] {
   return Array.isArray(value) ? value.filter((entry) => typeof entry === "string") : [];
 }
 
+export function resolveModelRefs(refs: readonly string[], roles: Record<string, string[]>): string[] {
+  const models: string[] = [];
+  expandModelRefs(refs, roles, models, new Set());
+  return [...new Set(models)];
+}
+
 function configuredRoleRefs(config: HarnessConfig, activeModel: string): string[] {
   const explicit: string[] = [];
   const perModel =

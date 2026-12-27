@@ -21,6 +21,7 @@ import { renderImageSizeNotices } from "./oversizedImages.js";
 import { type AgentSession, STREAM_CHECKPOINT_INTERVAL_MS } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
+import { titleInput } from "./sessionTitles.js";
 
 export class PromptRunner {
   constructor(private readonly rt: AgentRuntime) {}
@@ -68,6 +69,7 @@ export class PromptRunner {
     const prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
     if (prepared.kind === "stop") return prepared.stopReason;
     const { sessionCfg, turnFiles } = prepared;
+    let firstTitle = prepared.firstTitle;
 
     const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
     const turnSubagents = new Set<string>();
@@ -381,7 +383,7 @@ export class PromptRunner {
           let firstDeltaMs: number | undefined;
           if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
           try {
-            result = await streamChatCompletion(
+            const completion = streamChatCompletion(
               modelCallConfig,
               modelMessages,
               tools,
@@ -410,6 +412,11 @@ export class PromptRunner {
                 }
               },
             );
+            if (firstTitle?.text) {
+              void this.rt.titles.generate(session, host, firstTitle, { signal });
+              firstTitle = undefined;
+            }
+            result = await completion;
             committedLiveState =
               sendTrailingLiveState || attachLiveStateToTail ? liveState : previousLiveState;
             if (chainFallbackWasGeneric) {
@@ -751,6 +758,10 @@ export class PromptRunner {
         }
         if (assistantText.trim().length > 0) {
           session.transcript.push({ id: stepId, role: "assistant", text: assistantText });
+          if (firstTitle !== undefined && !firstTitle.text && !signal.aborted) {
+            void this.rt.titles.generate(session, host, { ...firstTitle, text: titleInput(assistantText, 500) }, { signal });
+            firstTitle = undefined;
+          }
         }
         if ((requestConfig.apiStyle ?? "chat") === "responses") {
           if (

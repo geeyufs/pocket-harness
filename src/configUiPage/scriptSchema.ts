@@ -1,4 +1,4 @@
-import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION } from "../config/types.js";
+import { DEFAULT_GIT_BACKUP_MAX_MB, DEFAULT_GIT_BACKUP_RETENTION, DEFAULT_TITLE_EFFORT } from "../config/types.js";
 
 // Browser script part 1/6: field & section schema definitions, shared mutable UI state, and DOM element references.
 // Concatenated inside the settings page IIFE in src/configUiPage.ts.
@@ -56,6 +56,18 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       help: "Add a narration instruction to the system prompt (after Efficient Mode and Operator Mode when enabled) so the agent posts a brief 1-2 sentence progress update after reasoning and before calling tools. Can also be toggled per session with /yap-mode.",
     },
   ];
+
+  const SESSION_TITLE_SETTINGS = {
+    id: "session-titles",
+    title: "Session Titles & Model Roles",
+    description: "Choose the models used to name sessions and define reusable model roles.",
+    fields: [
+      { key: "automaticSessionTitles", label: "Automatic Session Titles", type: "boolean", defaultVal: true, help: "Generate a title for new terminal and ACP sessions." },
+      { key: "titleModel", label: "Title Model", type: "model-list", placeholder: "model-id or @role", help: "Try models and @roles in order. Leave blank to use the active model." },
+      { key: "titleEffort", label: "Title Effort", type: "select", defaultVal: "${DEFAULT_TITLE_EFFORT}", options: [["off", "Off"], ["inherit", "Inherit from session"], ["low", "Low (default)"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"], ["max", "Max"]] },
+      { key: "modelRoles", label: "Named Model Roles", type: "map-list", keyPlaceholder: "Role name (e.g. title, compaction)", valPlaceholder: "Model(s), comma-separated", addLabel: "Add role", help: "Create reusable @role shortcuts for title and compaction model routing." },
+    ],
+  };
 
   const MODEL_GLOBAL_FALLBACK_FIELDS = [
     { key: "contextWindow", label: "Global Context Window Override (tokens)", type: "number", placeholder: "Use per-model or provider value", help: "Only set this if you want to override the context window for every model." },
@@ -235,7 +247,6 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
         { key: "compactionEffort", label: "Compaction Reasoning Effort", type: "select", defaultVal: "inherit", options: [["inherit", "Inherit from session (default)"], ["off", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"], ["max", "Max"]], help: "Reasoning effort used when summarizing older turns." },
         { key: "compactionModel", label: "Compaction Model Candidates", type: "model-list", placeholder: "model-a, model-b, @compaction", help: "Optional comma-separated models or @roles to use for summarization instead of the active model." },
         { key: "compactionModels", label: "Per-Model Compaction Routing", type: "map-list", keyPlaceholder: "Active model (e.g. gpt-5)", valPlaceholder: "Compaction model(s), comma-separated (e.g. gpt-5-mini, @default)", addLabel: "Add routing rule", help: "Choose which compaction model(s) to use when a specific model is active." },
-        { key: "modelRoles", label: "Named Model Roles", type: "map-list", keyPlaceholder: "Role name (e.g. compaction, default)", valPlaceholder: "Model(s), comma-separated", addLabel: "Add role", help: "Create reusable @role shortcuts (like @compaction) for routing." },
       ],
     },
     {

@@ -418,8 +418,9 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
           seen.add(val);
           choices.push([val, label || val]);
         };
-        if (draft.modelRoles && typeof draft.modelRoles === "object") {
-          for (const role of Object.keys(draft.modelRoles)) {
+        const roles = draft.modelRoles ?? getInheritedFallback("modelRoles");
+        if (roles && typeof roles === "object") {
+          for (const role of Object.keys(roles)) {
             addChoice("@" + role, "@" + role + " (role)");
           }
         }

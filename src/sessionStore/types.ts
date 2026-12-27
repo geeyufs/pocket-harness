@@ -4,6 +4,8 @@ import type { AgentEvent, ClientSystemPrompt, PlanItem, TokenUsage, WireContentP
 export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant" | "event";
+  /** Original title input, or null for a model-backed local command. */
+  titleText?: string | null;
   text: string;
   parts?: WireContentPart[];
   event?: AgentEvent;
@@ -42,6 +44,8 @@ export interface StoredSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  titleManuallySet?: boolean;
+  acpTitleNoticeSent?: boolean;
   archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model?: string;

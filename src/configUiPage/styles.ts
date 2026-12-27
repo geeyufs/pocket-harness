@@ -388,6 +388,14 @@ export const CONFIG_UI_STYLES = `  :root {
   .switch input:focus-visible + .switch-slider {
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
+  .title-model-row {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 12px;
+  }
+  @media (max-width: 640px) {
+    .title-model-row { grid-template-columns: 1fr; }
+  }
   .input-row {
     display: flex;
     gap: 8px;

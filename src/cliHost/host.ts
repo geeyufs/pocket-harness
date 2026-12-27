@@ -9,6 +9,7 @@ export class CliHost implements AgentHost {
   private readonly toolTitles = new Map<string, string>();
   private readonly subagentTitles = new Map<string, string>();
   private turnActive = false;
+  private pendingTitleStatus: string | undefined;
   private turnUsage: TokenUsage | undefined;
   private lastContextUsage: { used: number; size: number } | undefined;
   private readonly isTty: boolean;
@@ -169,6 +170,26 @@ export class CliHost implements AgentHost {
         formatTurnTokenSummary(this.turnUsage, sessionUsage, this.lastContextUsage),
       );
       this.turnUsage = undefined;
+    }
+    const titleStatus = this.pendingTitleStatus;
+    this.pendingTitleStatus = undefined;
+    if (titleStatus !== undefined) void this.showSessionTitleStatus(titleStatus);
+  }
+
+  sessionTitleChanged(title: string): Promise<void> {
+    return this.showSessionTitleStatus(title);
+  }
+
+  async showSessionTitleStatus(status: string): Promise<void> {
+    if (this.turnActive) {
+      this.pendingTitleStatus = status;
+      return;
+    }
+    const line = `[title] ${sanitizeForTerminal(status).replace(/\n/gu, " ")}\n`;
+    if (this.isTty && this.idlePromptController !== undefined) {
+      await this.runSerializedPrompt(async () => { process.stderr.write(line); }, new AbortController().signal, undefined);
+    } else {
+      process.stderr.write(line);
     }
   }
 

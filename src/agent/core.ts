@@ -20,6 +20,7 @@ import { ToolPermissionsManager } from "./toolPermissions.js";
 import { ToolRunnerManager } from "./toolRunner.js";
 import { PromptToolBatchManager } from "./promptToolBatch.js";
 import { PromptRunner } from "./promptRunner.js";
+import { SessionTitleManager, type SessionTitleOutcome } from "./sessionTitles.js";
 
 class HarnessRuntime implements AgentRuntime {
   readonly core: HarnessCore;
@@ -61,6 +62,7 @@ class HarnessRuntime implements AgentRuntime {
   readonly toolRunner: ToolRunnerManager;
   readonly promptToolBatch: PromptToolBatchManager;
   readonly promptRunner: PromptRunner;
+  readonly titles: SessionTitleManager;
 
   constructor(
     core: HarnessCore,
@@ -90,6 +92,7 @@ class HarnessRuntime implements AgentRuntime {
     this.toolRunner = new ToolRunnerManager(this);
     this.promptToolBatch = new PromptToolBatchManager(this);
     this.promptRunner = new PromptRunner(this);
+    this.titles = new SessionTitleManager(this);
   }
 }
 
@@ -138,7 +141,20 @@ export class HarnessCore {
   }
 
   cancelBackgroundWork(session: AgentSession): void {
+    this.rt.titles.cancel(session);
     return this.rt.compaction.cancelBackgroundWork(session);
+  }
+
+  markSessionTitleManual(session: AgentSession, title: string): void {
+    this.rt.titles.markManual(session, title);
+  }
+
+  regenerateSessionTitle(session: AgentSession, host: AgentHost): Promise<SessionTitleOutcome> | undefined {
+    return this.rt.titles.regenerate(session, host);
+  }
+
+  waitForSessionTitle(session: AgentSession, signal: AbortSignal): Promise<void> {
+    return this.rt.titles.waitFor(session, signal);
   }
 
   sampleMcp(session: AgentSession, request: unknown, signal: AbortSignal, onUsage?: (result: LlmResult, meta: { background: boolean; sessionId: string; isSubagent: boolean }) => Promise<void>, callerSessionId?: string): Promise<Record<string, unknown>> {

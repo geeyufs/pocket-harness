@@ -96,7 +96,9 @@ function hasToolResultAfterLastUser(body) {
   return false;
 }
 
-async function startFakeModel(toolRequests = new Map()) {
+const isTitleRequest = (call) => call.messages?.[0]?.content?.includes?.("Write a plain session title");
+
+async function startFakeModel(toolRequests = new Map(), beforeTitleReply) {
   const sockets = new Set();
   const calls = [];
   let markSuggestionStarted;
@@ -231,14 +233,19 @@ async function startFakeModel(toolRequests = new Map()) {
     }
 
     if (body.tools === undefined) {
+      const isTitle = isTitleRequest(body);
+      if (isTitle) {
+        await beforeTitleReply?.(response);
+        if (response.destroyed) return;
+      }
       const lastMessage = Array.isArray(body.messages) ? body.messages.at(-1) : undefined;
       const instructionText =
         typeof lastMessage?.content === "string" ? lastMessage.content : "";
-      const summary = instructionText.includes("preserve tests")
+      const text = isTitle ? '"Review the Project Report."' : instructionText.includes("preserve tests")
         ? "Compacted summary: earlier work and tests preserved."
         : "Compacted summary: earlier work preserved.";
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      response.write(sse({ choices: [{ index: 0, delta: { content: summary } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: { content: text } }] }));
       response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
       finishStream(response);
       return;
@@ -711,6 +718,7 @@ function serverEnvironment(baseUrl, dataDir) {
     POCKET_HARNESS_REASONING_EFFORT: "high",
     POCKET_HARNESS_DATA_DIR: dataDir,
     POCKET_HARNESS_DEBUG: "0",
+    POCKET_HARNESS_AUTOMATIC_SESSION_TITLES: "0",
   };
 }
 
@@ -2755,6 +2763,8 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
       title: "Renamed session",
     });
     assert.deepEqual(renamed, { title: "Renamed session" });
+    const sessionStore = new SessionStore(dataDir);
+    assert.equal((await sessionStore.loadAsync(sessionId)).titleManuallySet, true);
     const listedAgain = await client.request("session/list", { cwd: workspace });
     assert.equal(
       listedAgain.sessions.find((session) => session.sessionId === sessionId).title,
@@ -2827,6 +2837,10 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     assert.deepEqual(beforeLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories, [canonicalExtra]);
     assert.deepEqual(await client.request("session/close", { sessionId }), {});
     assert.deepEqual(await client.request("session/close", { sessionId }), {});
+    const closedRename = await client.request("session/set_title", { sessionId, title: "Renamed while closed" });
+    assert.deepEqual(closedRename, { title: "Renamed while closed" });
+    assert.ok(client.notifications.some(isTitleUpdate(sessionId, "Renamed while closed")));
+    assert.equal((await sessionStore.loadAsync(sessionId)).titleManuallySet, true);
 
     const loadStart = client.notifications.length;
     const loaded = await client.request("session/load", {
@@ -2840,6 +2854,7 @@ test("ACP supports vision, system prompts, extra roots, elicitation, and session
     });
     assert.ok(loaded.configOptions.find((option) => option.id === "reasoning_effort"));
     const afterLoad = await client.request("session/list", { cwd: workspace });
+    assert.equal(afterLoad.sessions.find((entry) => entry.sessionId === sessionId).title, "Renamed while closed");
     assert.deepEqual(afterLoad.sessions.find((entry) => entry.sessionId === sessionId).additionalDirectories ?? [], []);
     const clearedFork = await client.request("session/fork", { sessionId, cwd: workspace, additionalDirectories: [], mcpServers: [] });
     const afterClearing = await client.request("session/list", { cwd: workspace });
@@ -3296,10 +3311,15 @@ test("ACP validates image block size and passes unreadable uploads to the model 
     });
     assert.equal(over64Res.stopReason, "end_turn");
     assert.equal(permRequests.length, 0);
-    assert.equal(model.calls.length, 1);
+    assert.equal(model.calls.length, 2);
     const user = model.calls[0].messages.findLast((message) => message.role === "user");
     assert.ok(user.content.every((part) => part.type === "text"));
     assert.match(messageText(user), /User uploaded an image.*could not decode/);
+    const titleCall = model.calls[1];
+    assert.ok(isTitleRequest(titleCall));
+    assert.equal(titleCall.tools, undefined);
+    assert.deepEqual(titleCall.messages.slice(1), [{ role: "user", content: "ok" }]);
+    assert.ok(client.notifications.some(isTitleUpdate(sessionId, "Review the Project Report")));
   } finally {
     await client.close();
     await model.close();
@@ -3597,12 +3617,12 @@ test("ACP session/new uses warm disk cache during slow /models and pushes backgr
   }
 });
 
-async function issueSession(t, mcpServers = [], extraEnv = {}) {
+async function issueSession(t, mcpServers = [], extraEnv = {}, beforeTitleReply) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-t3-"));
   const workspace = path.join(root, "project");
   fs.mkdirSync(workspace);
   const requests = new Map();
-  const model = await startFakeModel(requests);
+  const model = await startFakeModel(requests, beforeTitleReply);
   const client = new AcpClient({
     ...serverEnvironment(model.baseUrl, path.join(root, "data")),
     POCKET_HARNESS_TRUSTED_EXTENSION_DIRS: workspace,
@@ -3973,6 +3993,113 @@ test("ACP turn checkpoints flag folder entries they cannot restore", async (t) =
   assert.equal(fs.existsSync(linkTarget), true);
 });
 
+test("ACP uses the original custom command as the session placeholder", async (t) => {
+  const { workspace, client, model, prompt, sessionId } = await issueSession(t);
+  const commandsDir = path.join(workspace, ".pocket-harness", "commands");
+  fs.mkdirSync(commandsDir, { recursive: true });
+  fs.writeFileSync(path.join(commandsDir, "fixture-review.md"), "Expand the review request: $ARGUMENTS");
+
+  assert.equal((await prompt("/fixture-review changes")).stopReason, "end_turn");
+  assert.deepEqual(model.calls.map(lastUserText), ["Expand the review request: changes"]);
+  const listed = await client.request("session/list", {});
+  assert.equal(listed.sessions.find((item) => item.sessionId === sessionId).title, "/fixture-review changes");
+});
+
+const isTitleUpdate = (sessionId, title) => (entry) => entry.params?.sessionId === sessionId &&
+  entry.params.update?.sessionUpdate === "session_info_update" && entry.params.update.title === title;
+const isAppTitleNotice = (entry) => entry.params?.update?.sessionUpdate === "notice" &&
+  entry.params.update.title === "Your app sent its own thread title";
+
+test("ACP generates a title in parallel and sends it before completing the prompt response", async (t) => {
+  const titleStarted = Promise.withResolvers();
+  const releaseTitle = Promise.withResolvers();
+  const { workspace, root, client, model, prompt, sessionId } = await issueSession(t, [], {
+    POCKET_HARNESS_AUTOMATIC_SESSION_TITLES: undefined,
+  }, () => {
+    titleStarted.resolve();
+    return releaseTitle.promise;
+  });
+  installBlockingSubagentTool(workspace);
+  const releaseFile = path.join(workspace, "child-release");
+  const request = "Review the report and follow up";
+  const turn = prompt(request, [["wait_for_release", {}]]);
+  const store = new SessionStore(path.join(root, "data"));
+  try {
+    await waitForTestFile(path.join(workspace, "child-started"));
+    await titleStarted.promise;
+    assert.equal((await store.loadAsync(sessionId)).title, request);
+    fs.writeFileSync(releaseFile, "go");
+    await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "agent_message_chunk");
+    assert.equal(await Promise.race([turn.then(() => "early"), new Promise((resolve) => setTimeout(() => resolve("waiting"), 150))]), "waiting");
+    releaseTitle.resolve();
+    assert.equal((await turn).stopReason, "end_turn");
+    assert.ok(client.notifications.some(isTitleUpdate(sessionId, "Review the Project Report")));
+    assert.equal(client.notifications.some(isAppTitleNotice), false);
+    const titleCall = model.calls.find(isTitleRequest);
+    assert.equal(titleCall.tools, undefined);
+    assert.deepEqual(titleCall.messages.map((message) => message.role), ["system", "user"]);
+    assert.equal(titleCall.messages[1].content, request);
+    const session = await store.loadAsync(sessionId);
+    assert.equal(session.title, "Review the Project Report");
+  } finally {
+    fs.writeFileSync(releaseFile, "go");
+    releaseTitle.resolve();
+    await turn.catch(() => {});
+  }
+});
+
+test("ACP rename cancels the running title request and publishes the duplicate-title notice once", async (t) => {
+  const titleStarted = Promise.withResolvers();
+  const titleClosed = Promise.withResolvers();
+  const releaseTitle = Promise.withResolvers();
+  const { workspace, root, client, prompt, sessionId } = await issueSession(t, [], {
+    POCKET_HARNESS_AUTOMATIC_SESSION_TITLES: "1",
+  }, (response) => {
+    response.once("close", titleClosed.resolve);
+    titleStarted.resolve();
+    return releaseTitle.promise;
+  });
+  installBlockingSubagentTool(workspace);
+  const releaseFile = path.join(workspace, "child-release");
+  const turn = prompt("Review the report", [["wait_for_release", {}]]);
+  try {
+    await waitForTestFile(path.join(workspace, "child-started"));
+    await titleStarted.promise;
+    await client.request("session/set_title", { sessionId, title: "Title from ACP" });
+    await titleClosed.promise;
+    assert.ok(client.notifications.some(isTitleUpdate(sessionId, "Title from ACP")));
+    const notice = client.notifications.find(isAppTitleNotice);
+    assert.equal(notice?.params.update.description, "To avoid duplicate title generation, disable “Automatic Session Titles” in Pocket’s Model Settings.");
+    fs.writeFileSync(releaseFile, "go");
+    assert.equal((await turn).stopReason, "end_turn");
+    assert.equal(client.notifications.some(isTitleUpdate(sessionId, "Review the Project Report")), false);
+    assert.equal((await new SessionStore(path.join(root, "data")).loadAsync(sessionId)).title, "Title from ACP");
+
+    await client.request("session/set_title", { sessionId, title: "Renamed again" });
+    await client.request("session/close", { sessionId });
+    await client.request("session/set_title", { sessionId, title: "Renamed while closed" });
+    await client.request("session/load", { sessionId, cwd: workspace, mcpServers: [] });
+    await client.request("session/set_title", { sessionId, title: "Renamed after reopening" });
+    for (const title of ["Renamed again", "Renamed while closed", "Renamed after reopening"]) {
+      assert.ok(client.notifications.some(isTitleUpdate(sessionId, title)));
+    }
+    assert.equal(client.notifications.filter(isAppTitleNotice).length, 1);
+  } finally {
+    fs.writeFileSync(releaseFile, "go");
+    releaseTitle.resolve();
+    await turn.catch(() => {});
+  }
+});
+
+test("ACP still publishes client title updates with Automatic Session Titles disabled", async (t) => {
+  const { client, model, prompt, sessionId } = await issueSession(t);
+  assert.equal((await prompt("Review the report")).stopReason, "end_turn");
+  await client.request("session/set_title", { sessionId, title: "Title from ACP" });
+  assert.ok(client.notifications.some(isTitleUpdate(sessionId, "Title from ACP")));
+  assert.equal(model.calls.some(isTitleRequest), false);
+  assert.equal(client.notifications.some(isAppTitleNotice), false);
+});
+
 test("T3 wrapped requests supply titles and read attached PDFs without exposing neighboring files", async (t) => {
   const { client, root, prompt, model, sessionId } = await issueSession(t);
   const dir = path.join(root, "userdata", "attachments");
@@ -3986,6 +4113,7 @@ test("T3 wrapped requests supply titles and read attached PDFs without exposing 
   await prompt("Read PDF", [["read_file", { path: pdf }]]);
   const listed = await client.request("session/list", {});
   assert.equal(listed.sessions.find((item) => item.sessionId === sessionId).title, "Review the report");
+  assert.equal(model.calls.some((call) => call.messages[0]?.content?.includes("Write a plain session title")), false);
   assert.ok(JSON.stringify(model.calls[0]).includes("t3_code_instructions"));
   assert.ok(model.calls.some((call) => call.messages.some((m) => Array.isArray(m.content) &&
     m.content.some((part) => part.file?.file_data === "data:application/pdf;base64," + fs.readFileSync(pdf).toString("base64")))));

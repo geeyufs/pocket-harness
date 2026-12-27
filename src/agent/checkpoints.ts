@@ -70,7 +70,7 @@ export class CheckpointManager {
     session.providerPromptMessageCount = checkpoint.providerPromptMessageCount;
     session.tokenEstimateRatio = checkpoint.tokenEstimateRatio;
     session.learnedRequestByteLimit = checkpoint.learnedRequestByteLimit;
-    session.title = checkpoint.title;
+    if (session.titleManuallySet !== true) session.title = checkpoint.title;
     session.todos = (checkpoint.todos ?? []).map((todo) => ({ ...todo }));
     session.loadedSkills = (checkpoint.loadedSkills ?? []).map((skill) => ({ ...skill }));
     // Always rebuild discoveredSkills for the active workspace so pre-upgrade cursors

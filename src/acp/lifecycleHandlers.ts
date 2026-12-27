@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import { HarnessError, type AgentSession } from "../agent.js";
 import { STARTUP_CATALOG_GRACE_MS, applyModelMetadata, type CatalogModel } from "../catalog.js";
-import { SessionNotFoundError } from "../sessionStore.js";
+import { SessionNotFoundError, type StoredSession } from "../sessionStore.js";
 import { WorkspaceError } from "../workspace.js";
 import { debugLog, isRecord, optionalStringArray, parseClientSystemPrompt } from "./helpers.js";
 import { availableCommandsForSession, configOptionsForSession, publishAvailableCommands, SESSION_LIST_CURSOR, SESSION_LIST_PAGE_SIZE, SESSION_LIST_SNAPSHOT_LIMIT, SESSION_LIST_SNAPSHOT_TTL_MS, sessionCwdKey, toInternalError } from "./configOptions.js";
@@ -186,35 +186,62 @@ export function registerLifecycleHandlers(app: acp.AgentApp, ctx: AcpAppContext)
         await pendingLoad.catch(() => undefined);
       }
       const active = sessions.get(sessionId);
+      const automaticTitles = (active?.config ?? config).automaticSessionTitles !== false;
+      const claimTitleNotice = (session: Pick<StoredSession, "title" | "titleManuallySet" | "acpTitleNoticeSent">): boolean => {
+        if (!automaticTitles || session.acpTitleNoticeSent || (session.title === normalized && session.titleManuallySet)) return false;
+        session.acpTitleNoticeSent = true;
+        return true;
+      };
+      let showTitleNotice = false;
+      let liveSession = active;
       if (active !== undefined) {
-        active.title = normalized;
+        showTitleNotice = claimTitleNotice(active);
+        core.markSessionTitleManual(active, normalized);
         try {
           await core.persistSessionAsync(active, undefined, { requireExisting: true });
+        } catch (error) {
+          if (showTitleNotice && active.title === normalized) active.acpTitleNoticeSent = undefined;
+          if (error instanceof SessionNotFoundError) {
+            throw acp.RequestError.sessionNotFound(sessionId);
+          }
+          throw toInternalError(error);
+        }
+      } else {
+        if (isPromptActive(sessionId)) {
+          throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
+        }
+        try {
+          const saved = await store.updateAsync(sessionId, (stored) => {
+            showTitleNotice = claimTitleNotice(stored);
+            stored.title = normalized;
+            stored.titleManuallySet = true;
+            stored.updatedAt = new Date().toISOString();
+            return true;
+          });
+          liveSession = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
+          if (liveSession !== undefined) {
+            core.markSessionTitleManual(liveSession, normalized);
+            if (saved.acpTitleNoticeSent) liveSession.acpTitleNoticeSent = true;
+          }
         } catch (error) {
           if (error instanceof SessionNotFoundError) {
             throw acp.RequestError.sessionNotFound(sessionId);
           }
           throw toInternalError(error);
         }
-        await notifyDuringPrompt(context.client, active, { sessionUpdate: "session_info_update", title: normalized });
-        return { title: normalized };
       }
-      if (isPromptActive(sessionId)) {
-        throw new acp.RequestError(-32603, "A prompt is already running for this session.", { sessionId });
+      if (liveSession?.deleted) return { title: normalized };
+      const recipient = liveSession ?? sessionId;
+      if (liveSession === undefined || liveSession.title === normalized) {
+        await notifyDuringPrompt(context.client, recipient, { sessionUpdate: "session_info_update", title: normalized });
       }
-      try {
-        await store.updateAsync(sessionId, (stored) => {
-          stored.title = normalized;
-          stored.updatedAt = new Date().toISOString();
-          return true;
+      if (showTitleNotice) {
+        await notifyDuringPrompt(context.client, recipient, {
+          sessionUpdate: "notice",
+          severity: "info",
+          title: "Your app sent its own thread title",
+          description: "To avoid duplicate title generation, disable “Automatic Session Titles” in Pocket’s Model Settings.",
         });
-        const liveAfter = sessions.get(sessionId) ?? activePrompts.get(sessionId)?.session;
-        if (liveAfter !== undefined) liveAfter.title = normalized;
-      } catch (error) {
-        if (error instanceof SessionNotFoundError) {
-          throw acp.RequestError.sessionNotFound(sessionId);
-        }
-        throw toInternalError(error);
       }
       return { title: normalized };
     })

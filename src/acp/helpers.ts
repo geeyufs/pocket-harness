@@ -153,10 +153,11 @@ export function promptToContent(blocks: acp.ContentBlock[], apiStyle: HarnessCon
     }
   }
   const text = parts.filter((part): part is Extract<WireContentPart, { type: "text" }> => part.type === "text").map((part) => part.text).join("\n\n");
-  if (parts.some((part) => part.type === "audio" || part.type === "file")) return { text, parts };
+  const titleText = blocks.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n\n");
+  if (parts.some((part) => part.type === "audio" || part.type === "file")) return { text, titleText, parts };
   const images = parts.filter((part): part is Extract<WireContentPart, { type: "image" }> => part.type === "image")
     .map(({ data, mimeType }) => ({ data, mimeType }));
-  return { text, images };
+  return { text, titleText, images };
 }
 
 function validateAttachmentData(data: string, mimeType: string): void {

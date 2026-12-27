@@ -621,6 +621,7 @@ export class SessionManager {
       createdAt: now,
       updatedAt: now,
       ...(source.title === undefined ? {} : { title: source.title }),
+      ...(source.titleManuallySet === true ? { titleManuallySet: true } : {}),
       model: source.model,
       reasoningEffort: source.reasoningEffort,
       supportsImages: source.supportsImages,
@@ -747,6 +748,7 @@ export class SessionManager {
     const requested = title?.trim();
     if (requested !== undefined && requested.length > 0) {
       branch.title = requested.length <= 100 ? requested : `${requested.slice(0, 97)}...`;
+      branch.titleManuallySet = true;
     }
     await this.persistSessionAsync(branch);
     try {

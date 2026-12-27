@@ -184,6 +184,8 @@ export interface AgentSession {
   createdAt: string;
   updatedAt: string;
   title?: string;
+  titleManuallySet?: boolean;
+  acpTitleNoticeSent?: boolean;
   archived?: boolean;
   clientSystemPrompt?: ClientSystemPrompt;
   model: string;

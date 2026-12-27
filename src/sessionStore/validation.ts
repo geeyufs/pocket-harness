@@ -256,6 +256,7 @@ function isValidTranscriptEntry(value: unknown): value is TranscriptEntry {
       (entry.role === "event" && entry.event !== null && typeof entry.event === "object" &&
         typeof (entry.event as { type?: unknown }).type === "string")) &&
     typeof entry.text === "string" &&
+    (entry.titleText === undefined || entry.titleText === null || typeof entry.titleText === "string") &&
     (entry.parts === undefined || (Array.isArray(entry.parts) && entry.parts.every((part: unknown) => {
       if (part === null || typeof part !== "object") return false;
       const item = part as Record<string, unknown>;
@@ -372,6 +373,8 @@ export function parseStoredSession(value: unknown): StoredSession {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     ...(typeof record.title === "string" ? { title: record.title } : {}),
+    ...(record.titleManuallySet === true ? { titleManuallySet: true } : {}),
+    ...(record.acpTitleNoticeSent === true ? { acpTitleNoticeSent: true } : {}),
     ...(typeof record.archived === "boolean" ? { archived: record.archived } : {}),
     ...(parseClientSystemPrompt(record.clientSystemPrompt) === undefined
       ? {}
@@ -530,6 +533,8 @@ export function metaFromSession(session: StoredSession): Record<string, unknown>
     updatedAt: session.updatedAt,
   };
   if (session.title !== undefined) meta.title = session.title;
+  if (session.titleManuallySet === true) meta.titleManuallySet = true;
+  if (session.acpTitleNoticeSent === true) meta.acpTitleNoticeSent = true;
   if (session.archived !== undefined) meta.archived = session.archived;
   if (session.clientSystemPrompt !== undefined) meta.clientSystemPrompt = session.clientSystemPrompt;
   if (session.model !== undefined) meta.model = session.model;

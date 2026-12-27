@@ -141,7 +141,7 @@ export function applyThinkingOptions(
     return;
   }
   if (config.apiStyle === "responses") {
-    body.reasoning = effort === "off" ? { effort: "none" } : { effort, summary: "auto" };
+    body.reasoning = effort === "off" ? { effort: "none" } : { effort, ...(config.bareRequest ? {} : { summary: "auto" }) };
   } else if (effort !== "off" || profile.thinking === "chat-effort") {
     body.reasoning_effort = effort === "off" ? "none" : effort;
   }

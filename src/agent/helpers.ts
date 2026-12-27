@@ -298,6 +298,8 @@ export function toStoredSession(session: AgentSession): StoredSession {
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     ...(session.title === undefined ? {} : { title: session.title }),
+    ...(session.titleManuallySet === true ? { titleManuallySet: true } : {}),
+    ...(session.acpTitleNoticeSent === true ? { acpTitleNoticeSent: true } : {}),
     ...(session.archived === undefined ? {} : { archived: session.archived }),
     ...(session.clientSystemPrompt === undefined
       ? {}

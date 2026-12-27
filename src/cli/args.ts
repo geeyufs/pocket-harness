@@ -19,6 +19,7 @@ export interface CliOptions {
   images: string[];
   resume?: string;
   noConfig?: boolean;
+  noTitle?: boolean;
   noOpen?: boolean;
   port?: number;
 }
@@ -45,13 +46,14 @@ Usage:
       Run the ACP stdio server. Point T3 Code's Local ACP command at:
       node <this folder>/dist/cli.js acp
 
-  pocket-harness run [--cwd DIR] [--yes] [--full-access] [--resume ID] [--image FILE]... <prompt...>
+  pocket-harness run [--cwd DIR] [--yes] [--full-access] [--no-title] [--resume ID] [--image FILE]... <prompt...>
       Run one prompt and exit. --yes approves edits and shell commands.
       --full-access also allows file tools outside workspace roots.
       --resume continues a saved session. --image attaches local image files.
+      --no-title keeps the first-message title without a model request.
       Options come before the prompt; use -- if the prompt starts with a dash.
 
-  pocket-harness [--cwd DIR] [--yes] [--full-access] [--resume ID] [--image FILE]...
+  pocket-harness [--cwd DIR] [--yes] [--full-access] [--no-title] [--resume ID] [--image FILE]...
       Start a small interactive terminal session.
 
   pocket-harness sessions [--archived[=exclude|include|only]] [--include-archived]
@@ -65,7 +67,7 @@ Usage:
       Open a local browser settings page to view and edit configuration.
 
 Interactive commands:
-  /help, /clear, /config [--no-open|close], /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit
+  /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit
 
 Config:
   POCKET_HARNESS_BASE_URL, POCKET_HARNESS_API_KEY, POCKET_HARNESS_MODEL
@@ -83,6 +85,7 @@ export function parseArgs(argv: string[]): CliOptions {
   let command: CliOptions["command"] | undefined;
   let resume: string | undefined;
   let noConfig = false;
+  let noTitle = false;
   let noOpen = false;
   let port: number | undefined;
   const promptParts: string[] = [];
@@ -198,6 +201,10 @@ export function parseArgs(argv: string[]): CliOptions {
       noConfig = true;
       continue;
     }
+    if (arg === "--no-title" || arg === "-no-title") {
+      noTitle = true;
+      continue;
+    }
     if (arg === "--no-open") {
       noOpen = true;
       continue;
@@ -251,6 +258,7 @@ export function parseArgs(argv: string[]): CliOptions {
     images,
     ...(resume === undefined ? {} : { resume }),
     ...(noConfig ? { noConfig: true } : {}),
+    ...(noTitle ? { noTitle: true } : {}),
     ...(noOpen ? { noOpen: true } : {}),
     ...(port === undefined ? {} : { port }),
   };

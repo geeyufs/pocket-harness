@@ -14,6 +14,7 @@ import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction } from 
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
 import { base64DecodedBytes, cleanupTempSessionImages, DROPPED_IMAGE_HISTORY_NOTICE, formatImageHandoffNote, linkOrAllowExternalImageFile, saveTempSessionImage } from "./oversizedImages.js";
 import type { AgentRuntime } from "./runtime.js";
+import { titleInput, type SessionTitleInput } from "./sessionTitles.js";
 import { type AgentSession, CancelledWithOutputError, errorMessage, HarnessError, type HookOutcome, MAX_CHECKPOINTS } from "./types.js";
 
 export type PreparedPromptTurn =
@@ -23,6 +24,7 @@ export type PreparedPromptTurn =
       sessionCfg: HarnessConfig;
       turnFiles: TurnFileRecorder;
       promptCancelled: () => boolean;
+      firstTitle?: SessionTitleInput;
     };
 
 export async function preparePromptTurn(
@@ -268,12 +270,14 @@ export async function preparePromptTurn(
   const customCommandMatch = textPartCount > 1
     ? null
     : /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(userText.trim());
+  let localCommand = false;
   if (customCommandMatch !== null) {
     const commandName = customCommandMatch[1]!.toLowerCase();
     const command = discoverCommands(session.workspace.roots).find(
       (entry) => entry.name === commandName,
     );
     if (command !== undefined) {
+      localCommand = true;
       userText = expandCustomCommand(command, customCommandMatch[2] ?? "");
     }
   }
@@ -316,9 +320,6 @@ export async function preparePromptTurn(
   }
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   rt.checkpoints.pushUndoCheckpoint(session);
-  if (session.title === undefined) {
-    session.title = titleFromPrompt(prompt.wrappedRequestText ?? originalUserText);
-  }
   let promptParts = compressedPromptParts?.map((entry) => entry.part);
   let modelPromptParts: WireContentPart[] | undefined;
   if (compressedPromptParts !== undefined) {
@@ -378,6 +379,25 @@ export async function preparePromptTurn(
           ]
         : undefined;
   const userEntry = transcriptEntry("user", userText, effectiveParts);
+  const automaticTitles = Boolean(prompt.generateTitle) && sessionCfg.automaticSessionTitles !== false;
+  const titleRequest = prompt.wrappedRequestText ?? prompt.titleText ?? originalUserText;
+  let firstTitle: SessionTitleInput | undefined;
+  if (localCommand) {
+    userEntry.titleText = null;
+    if ((!automaticTitles || prompt.generateTitle === "acp") && session.subagentParentSessionId === undefined) {
+      session.title ??= titleFromPrompt(titleRequest);
+    }
+  } else if (session.subagentParentSessionId === undefined) {
+    const originalTitleText = userRequest(titleRequest);
+    const text = titleInput(originalTitleText);
+    userEntry.titleText = text;
+    if (session.title === undefined && !session.transcript.some((entry) => entry.role === "user" && entry.titleText !== null)) {
+      session.title = titleFromPrompt(originalTitleText) ?? (hasAttachments || prompt.titleText === "" ? "Attachment" : undefined);
+      if (automaticTitles && !session.titleManuallySet) {
+        firstTitle = { messageId: userEntry.id, text };
+      }
+    }
+  }
   const turnFiles = new TurnFileRecorder(session.workspace, (id, text) => rt.store.saveTurnFiles(session.id, id, text));
   if (textOnly && session.messages.some((message) =>
     Array.isArray(message.content) && message.content.some((part) => part.type === "image"))) {
@@ -418,7 +438,7 @@ export async function preparePromptTurn(
     if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   }
 
-  return { kind: "ready", sessionCfg, turnFiles, promptCancelled };
+  return { kind: "ready", sessionCfg, turnFiles, promptCancelled, firstTitle };
   } finally {
     if (!committedTempFiles && createdTempFiles.length > 0) {
       await cleanupTempSessionImages(createdTempFiles);

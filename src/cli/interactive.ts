@@ -33,6 +33,45 @@ async function loadRuntimeModules() {
 }
 
 type RuntimeModules = Awaited<ReturnType<typeof loadRuntimeModules>>;
+const TITLE_COMMAND = /^\/title(?:\s+([\s\S]*))?$/u;
+const TITLE_SHUTDOWN_GRACE_MS = 30_000;
+
+async function handleTitleCommand(
+  core: HarnessCore,
+  session: AgentSession,
+  host: InstanceType<RuntimeModules["CliHost"]>,
+  arg: string | undefined,
+  noTitle: boolean | undefined,
+  shutdownSignal?: AbortSignal,
+): Promise<void> {
+  const requested = arg?.trim();
+  if (requested && requested.toLowerCase() !== "auto") {
+    const title = requested.slice(0, 512);
+    core.markSessionTitleManual(session, title);
+    await core.persistSessionAsync(session, host, { requireExisting: true });
+    await host.sessionTitleChanged(title);
+    return;
+  }
+  if (noTitle) {
+    process.stderr.write("Title generation is disabled by --no-title.\n");
+    return;
+  }
+  const job = core.regenerateSessionTitle(session, host);
+  if (job === undefined) {
+    process.stderr.write("Send a message before generating a title.\n");
+    return;
+  }
+  const feedback = job.then(async (outcome) => {
+    if (outcome === "timed_out") await host.showSessionTitleStatus("Title generation timed out.");
+    else if (outcome === "failed") await host.showSessionTitleStatus("Could not generate a session title.");
+  });
+  if (shutdownSignal !== undefined) {
+    await core.waitForSessionTitle(session, shutdownSignal);
+    await feedback;
+  } else {
+    void feedback.catch(() => {});
+  }
+}
 
 function createCore(
   loaded: LoadedConfig,
@@ -154,20 +193,31 @@ export async function runOneShot(
     ? runtime.readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true })
     : undefined;
   host.setReadline(rl);
-  host.startTurn();
   const content: PromptContent = {
     text: prompt,
+    generateTitle: !options.noTitle,
     ...(attachments.length === 0
       ? {}
       : { images: attachments.map((attachment) => attachment.image) }),
   };
   try {
+    const titleCommand = TITLE_COMMAND.exec(prompt.trim());
+    if (titleCommand !== null) {
+      await handleTitleCommand(core, session, host, titleCommand[1], options.noTitle, controller.signal);
+      if (controller.signal.aborted) process.exitCode = 130;
+      return;
+    }
+    host.startTurn();
     const stopReason = await core.prompt(session, content, host, controller.signal);
     host.endTurn(session.tokenUsage);
     if (stopReason !== "end_turn") {
       process.stderr.write(`[stopped: ${stopReason}]\n`);
     }
-    if (stopReason === "cancelled") process.exitCode = 130;
+    if (stopReason !== "cancelled") {
+      const titleDeadline = AbortSignal.any([controller.signal, AbortSignal.timeout(TITLE_SHUTDOWN_GRACE_MS)]);
+      await core.waitForSessionTitle(session, titleDeadline);
+    }
+    if (stopReason === "cancelled" || controller.signal.aborted) process.exitCode = 130;
   } catch (error) {
     host.endTurn(session.tokenUsage);
     throw error;
@@ -244,7 +294,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
   process.stderr.write(
     `${APP_TITLE} ${VERSION} | model: ${session.model} | cwd: ${session.cwd}\n` +
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
-      `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /branch [title], /tree, /exit.\n`,
+      `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /branch [title], /tree, /exit.\n`,
   );
 
   try {
@@ -261,7 +311,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       if (trimmed === "/help") {
         const customCommands = runtime.discoverCommands(session.workspace.roots);
         process.stderr.write(
-          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /efficient-mode [on|off|status], /operator-mode [on|off|status], /yap-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit\n" +
+          "Commands: /help, /clear (fresh session), /config [--no-open|close] (open local settings page), /model (show model and session), /usage (show token usage), /title [auto|new title] (generate or rename the session title), /efficient-mode [on|off|status], /operator-mode [on|off|status], /yap-mode [on|off|status], /image FILE (queue an image for the next prompt), /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git [list|latest|BACKUP_ID], /branch [title], /tree, /exit\n" +
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
@@ -280,6 +330,15 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       }
       if (trimmed === "/redo") {
         process.stderr.write(`${await core.redoSession(session)}\n`);
+        continue;
+      }
+      const titleCommand = TITLE_COMMAND.exec(trimmed);
+      if (titleCommand !== null) {
+        try {
+          await handleTitleCommand(core, session, host, titleCommand[1], options.noTitle);
+        } catch (error) {
+          process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+        }
         continue;
       }
       if (trimmed === "/efficient-mode" || trimmed.startsWith("/efficient-mode ")) {
@@ -410,6 +469,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       const restoreGit = /^\/restore-git(?:\s|$)/u.test(trimmed);
       const content: PromptContent = {
         text: trimmed,
+        generateTitle: !options.noTitle,
         ...(restoreGit || pendingImages.length === 0
           ? {}
           : { images: pendingImages.map((entry) => entry.image) }),

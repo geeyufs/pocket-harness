@@ -27,6 +27,9 @@ export const ALL_CONFIG_KEYS = [
   "compactionModel",
   "compactionModels",
   "modelRoles",
+  "automaticSessionTitles",
+  "titleModel",
+  "titleEffort",
   "maxSteps",
   "maxTokens",
   "temperature",
@@ -70,6 +73,7 @@ const JSON_ONLY_KEYS = new Set<string>(["compactionModels", "modelRoles", "model
 const JSON_STRING_LIST_KEYS = new Set<string>(["instructions", "skills", "trustedExtensionDirs"]);
 
 const BOOLEAN_KEYS = new Set<string>([
+  "automaticSessionTitles",
   "autoCompact",
   "precomputeCompaction",
   "includeStreamUsage",
@@ -213,7 +217,7 @@ export function normalizeEffectiveValue(key: string, value: unknown, fromEnvStri
   if (key === "reasoningEffort") {
     return parseReasoningEffort(value) ?? value;
   }
-  if (key === "compactionEffort") {
+  if (key === "compactionEffort" || key === "titleEffort") {
     return parseCompactionEffortSetting(value) ?? value;
   }
   if (key === "webSearchProviders") {
@@ -547,13 +551,13 @@ export function validateAndSanitizePatch(
     }
   }
 
-  // compactionEffort
-  if (input.compactionEffort !== undefined && input.compactionEffort !== null && input.compactionEffort !== "") {
-    const parsed = parseCompactionEffortSetting(input.compactionEffort);
+  for (const [key, label] of [["compactionEffort", "Compaction effort"], ["titleEffort", "Title effort"]] as const) {
+    if (input[key] === undefined || input[key] === null || input[key] === "") continue;
+    const parsed = parseCompactionEffortSetting(input[key]);
     if (parsed === undefined) {
-      errors.push("Compaction effort must be inherit, off, low, medium, high, xhigh, or max.");
+      errors.push(`${label} must be inherit, off, low, medium, high, xhigh, or max.`);
     } else {
-      sanitized.compactionEffort = parsed;
+      sanitized[key] = parsed;
     }
   }
 
@@ -633,6 +637,8 @@ export function validateAndSanitizePatch(
   checkTokenOrPercent("summarySkillMaxTokens", "Post-compaction per-skill limit", { minTokens: 0, minPercent: 0 });
   checkNumber("archivedMessageLimit", { integer: true, min: 1, max: 100_000 });
   checkStringList("compactionModel");
+  checkStringList("titleModel");
+  checkBoolean("automaticSessionTitles");
   checkModelRefMap("compactionModels");
   checkModelRefMap("modelRoles");
 

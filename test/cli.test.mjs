@@ -211,7 +211,7 @@ function runCli(args, environment) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       cwd: ROOT,
-      env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", ...environment },
+      env: { ...process.env, POCKET_HARNESS_NO_CONFIG: "1", POCKET_HARNESS_AUTOMATIC_SESSION_TITLES: "0", ...environment },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

@@ -181,7 +181,7 @@ function buildChatBody(
   if (config.maxTokens !== undefined) {
     body[profile.maxTokensField ?? "max_tokens"] = config.maxTokens;
   }
-  if (profile.cacheControl) body.cache_control = { type: "ephemeral" };
+  if (profile.cacheControl && config.bareRequest !== true) body.cache_control = { type: "ephemeral" };
   if (config.temperature !== undefined) body.temperature = config.temperature;
   if (config.includeStreamUsage !== false) body.stream_options = { include_usage: true };
   applyProviderFields(body, config);

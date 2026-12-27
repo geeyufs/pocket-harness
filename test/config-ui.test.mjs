@@ -22,6 +22,8 @@ import { startConfigUiServer } from "../dist/configUi.js";
 import { CONFIG_UI_SCRIPT_ACTIONS } from "../dist/configUiPage/scriptActions.js";
 import { CONFIG_UI_SCRIPT_ADVANCED_SETUP } from "../dist/configUiPage/scriptAdvancedSetup.js";
 import { CONFIG_UI_SCRIPT_SIMPLE_SETUP } from "../dist/configUiPage/scriptSimpleSetup.js";
+import { CONFIG_UI_SCRIPT_SCHEMA } from "../dist/configUiPage/scriptSchema.js";
+import { CONFIG_UI_SCRIPT_MODEL_SETTINGS } from "../dist/configUiPage/scriptModelSettings.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "dist", "cli.js");
@@ -149,6 +151,12 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
       }),
     });
     assert.equal(badNums.status, 400);
+    for (const values of [{ automaticSessionTitles: "sometimes" }, { titleModel: ["fast", 1] }, { titleEffort: "ultra" }]) {
+      const invalid = await apiFetch(server, "/api/config", {
+        method: "POST", body: JSON.stringify({ scope: "personal", values }),
+      });
+      assert.equal(invalid.status, 400);
+    }
     for (const values of [{ gitBackups: "sometimes" }, { gitBackupMaxMb: 0 }, { gitBackupMaxMb: 1e20 }, { gitBackupRetention: 1.5 }]) {
       const invalid = await apiFetch(server, "/api/config", {
         method: "POST", body: JSON.stringify({ scope: "personal", values }),
@@ -200,6 +208,10 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
           maxSteps: 45,
           requestRetries: "5",
           compactionModel: "fast-a, fast-b",
+          automaticSessionTitles: false,
+          titleModel: "@quick, fast-b",
+          titleEffort: "low",
+          modelRoles: { quick: ["fast-a"] },
           extraHeaders: '{"X-App": "pocket"}',
           debug: true,
           gitBackups: false,
@@ -232,12 +244,57 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
     assert.equal(onDisk.maxSteps, 45);
     assert.equal(onDisk.requestRetries, 5);
     assert.deepEqual(onDisk.compactionModel, ["fast-a", "fast-b"]);
+    assert.equal(onDisk.automaticSessionTitles, false);
+    assert.deepEqual(onDisk.titleModel, ["@quick", "fast-b"]);
+    assert.equal(onDisk.titleEffort, "low");
+    assert.deepEqual(onDisk.modelRoles, { quick: ["fast-a"] });
     assert.deepEqual(onDisk.extraHeaders, { "X-App": "pocket" });
     assert.equal(onDisk.debug, true);
   } finally {
     await server.close();
     dirs.cleanup();
   }
+});
+
+test("Model Settings places searchable title controls below the per-model card", () => {
+  function element() {
+    return {
+      children: [], style: {},
+      set innerHTML(value) { this.html = value; this.children = []; },
+      appendChild(child) { this.children.push(child); },
+      append(...children) { this.children.push(...children); },
+      setAttribute() {},
+      addEventListener() {},
+    };
+  }
+  const document = { getElementById: element, createDocumentFragment: element, createElement: element };
+  const result = runInNewContext(`${CONFIG_UI_SCRIPT_SCHEMA}${CONFIG_UI_SCRIPT_MODEL_SETTINGS}
+    function renderField(field) { return field; }
+    function updateRunningAgentsUi() {}
+    function escapeHtml(value) { return value; }
+    const cards = renderModelSettings().children;
+    const [automatic, row, roles] = cards[2].children[1].children;
+    searchQuery = "title effort";
+    renderSections();
+    const matches = sectionsContainer.children.flatMap((card) => card.children[1].children.map((field) => field.key));
+    JSON.stringify({
+      precedingCard: cards[1].children[0].html,
+      title: cards[2].children[0].children[0].textContent,
+      automatic: [automatic.key, automatic.defaultVal],
+      row: row.children.map((field) => field.key),
+      defaultEffort: row.children[1].defaultVal,
+      roles: roles.key,
+      matches,
+    });`, { document });
+  assert.deepEqual(JSON.parse(result), {
+    precedingCard: "<div><h2>Model Settings</h2><p>Edit limits, reasoning efforts, and capabilities for individual models without changing the whole harness.</p></div>",
+    title: "Session Titles & Model Roles",
+    automatic: ["automaticSessionTitles", true],
+    row: ["titleModel", "titleEffort"],
+    defaultEffort: "low",
+    roles: "modelRoles",
+    matches: ["titleEffort"],
+  });
 });
 
 test("config UI reports environment overrides and ignores .env files", async () => {

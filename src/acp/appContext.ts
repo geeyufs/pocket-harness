@@ -80,11 +80,12 @@ export function createAcpAppContext(
   const activePrompts = new Map<string, ActivePrompt>();
   const notifyDuringPrompt = (
     client: acp.AgentContext,
-    session: AgentSession,
+    session: AgentSession | string,
     update: acp.SessionUpdate | { sessionUpdate: "token_usage"; usage: TokenUsage; model?: string },
-    recipientSessionId = session.id,
+    recipientSessionId = typeof session === "string" ? session : session.id,
   ): Promise<void> => {
     const send = () => client.notify("session/update", { sessionId: recipientSessionId, update } as never);
+    if (typeof session === "string") return send();
     const active = activePrompts.get(session.id);
     return (active?.session === session ? active.host?.sendLiveNotification(send) : undefined) ?? send();
   };

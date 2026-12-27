@@ -10,6 +10,7 @@ export const BYTES_PER_MB = 1_000_000;
 export const MAX_GIT_BACKUP_MB = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MB);
 
 export const REASONING_EFFORTS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
+export const DEFAULT_TITLE_EFFORT = "low";
 
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
@@ -152,6 +153,9 @@ export interface HarnessConfig {
   compactionModels: Record<string, string[]>;
   modelRoles: Record<string, string[]>;
   compactionEffort: CompactionEffortSetting;
+  automaticSessionTitles: boolean;
+  titleModel: string[];
+  titleEffort: CompactionEffortSetting;
   contextWindow: number | undefined;
   autoCompact: boolean;
   precomputeCompaction: boolean;
@@ -191,6 +195,7 @@ export interface HarnessConfig {
   logSessionId?: string;
   previousResponseId?: string;
   sendPromptCacheKey?: boolean;
+  bareRequest?: boolean;
   includeEncryptedReasoning?: boolean;
   sessionIdHeaders: string[];
   extraHeaders: Record<string, string>;

@@ -280,11 +280,12 @@ export function buildSystemPrompt(
       : []),
     ...(!disabledTools.has("inspect_git")
       ? [
-          scriptLanguages.length > 0
-            ? '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell (or run_snippet for multi-line/scripted commands) for git commands that modify repository state.'
-            : '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell for git commands that modify repository state.',
+          '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell for git commands that modify repository state.',
         ]
       : []),
+    scriptLanguages.length > 0
+      ? "- For git checkout, switch, restore, reset, and clean, prefer a standalone shell command with literal arguments (and git -C <path> when targeting another directory) instead of chaining steps, dynamic variables, or run_snippet."
+      : "- For git checkout, switch, restore, reset, and clean, prefer a standalone shell command with literal arguments (and git -C <path> when targeting another directory) instead of chaining steps or dynamic variables.",
     ...(!disabledTools.has("ask_user")
       ? [
           "- Use ask_user when a decision or missing detail from the user is needed before proceeding.",

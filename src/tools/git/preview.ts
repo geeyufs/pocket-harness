@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { abortError, throwIfAborted } from "../../abort.js";
 import { buildChildEnv } from "../../config.js";
+import { detectShell } from "../../shell.js";
 import type { Workspace } from "../../workspace.js";
 import { MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
 import {
@@ -246,20 +247,135 @@ export type ClassifiedShellGitCommand =
   | DirectGitCommand
   | ComplexGitCommand;
 
+export type PreviewShellKind = "powershell" | "posix";
+
+type ShellSeparator = "&&" | "||" | "|" | ";" | "&" | "\n";
+
+type TokenPart =
+  | { kind: "literal"; text: string }
+  | { kind: "var"; name: string; quote: '"' | null; raw: string }
+  | { kind: "dynamic"; raw: string };
+
 interface ShellToken {
   value: string;
   raw: string;
   quoted: boolean;
   dynamic: boolean;
+  hasUnquotedGlob: boolean;
+  parts: TokenPart[];
   operator?: string;
 }
 
 interface ShellSegment {
   tokens: ShellToken[];
+  separatorBefore?: ShellSeparator;
   hasRedirection: boolean;
   hasSubshellOrGroup: boolean;
   hasDynamic: boolean;
   nestedScripts: string[];
+}
+
+const POWERSHELL_SPECIAL_VARS = new Set([
+  "null",
+  "true",
+  "false",
+  "pwd",
+  "home",
+  "args",
+  "input",
+  "this",
+  "foreach",
+  "switch",
+  "matches",
+  "pid",
+  "error",
+  "lastexitcode",
+  "psversiontable",
+  "pscmdlet",
+  "psscriptroot",
+  "pscommandpath",
+  "ofs",
+  "host",
+  "executioncontext",
+  "myinvocation",
+  "stacktrace",
+  "event",
+  "eventargs",
+  "sender",
+  "profile",
+  "shellid",
+  "consolefilename",
+  "psitem",
+  "psboundparameters",
+  "pshome",
+  "psstyle",
+]);
+
+const POSIX_SENSITIVE_VARS = new Set([
+  "_",
+  "PATH",
+  "IFS",
+  "HOME",
+  "PWD",
+  "OLDPWD",
+  "CDPATH",
+  "SHELL",
+  "ENV",
+  "BASH_ENV",
+]);
+
+const READONLY_GIT_SUBCOMMANDS = new Set([
+  "rev-parse",
+  "ls-files",
+  "describe",
+  "merge-base",
+  "for-each-ref",
+]);
+
+const READONLY_GIT_BRANCH_FLAGS = new Set([
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--verbose",
+  "-l",
+  "--list",
+  "--show-current",
+  "--no-color",
+  "--no-abbrev",
+  "--merged",
+  "--no-merged",
+  "--contains",
+  "--no-contains",
+]);
+
+const READONLY_SHELL_COMMANDS = new Set([
+  "pwd",
+  "get-location",
+  "echo",
+  "write-output",
+  "write-host",
+  "true",
+]);
+
+function pushLiteralPart(parts: TokenPart[], text: string): void {
+  if (text.length === 0) return;
+  const last = parts.at(-1);
+  if (last?.kind === "literal") {
+    last.text += text;
+  } else {
+    parts.push({ kind: "literal", text });
+  }
+}
+
+function isIdentStart(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z_]/u.test(ch);
+}
+
+function isIdentChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/u.test(ch);
 }
 
 function isEnvAssignmentToken(token: ShellToken): boolean {
@@ -274,44 +390,24 @@ function isGitExecutableName(word: string): boolean {
 
 function isRedirectionOperator(token: ShellToken): boolean {
   if (token.quoted) return false;
-  return /^(?:\d*>>?|\d*<&|\d*>&|\d*<|&>>?|<>)(?:\d+|-)?$/u.test(token.value);
+  return /^(?:\d*>>?|\d*<<<|\d*<<-?|\d*<&|\d*>&|\d*<|&>>?|<>)(?:\d+|-)?$/u.test(token.value);
 }
 
 function redirectionTakesSeparateTarget(op: string): boolean {
-  return /^(?:\d*>>?|\d*<|&>>?|<>)$/u.test(op);
+  return /^(?:\d*>>?|\d*<<<|\d*<<-?|\d*<|&>>?|<>)$/u.test(op);
 }
 
-function hasUnquotedOrDoubleQuotedExpansion(segment: string, quote: "'" | '"' | null): boolean {
-  if (quote === "'") return false;
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i]!;
-    if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
-      i += 1;
-      continue;
-    }
-    if (ch === "`") {
-      if (quote === null && i + 1 < segment.length && segment.indexOf("`", i + 1) > i + 1) {
-        return true;
-      }
-      i += 1;
-      continue;
-    }
-    if (ch === "$") {
-      const next = segment[i + 1];
-      if (next !== undefined && /[A-Za-z0-9_({?*@#!-]/u.test(next)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function tokenizeShell(command: string): {
+function tokenizeShell(
+  command: string,
+  shellKind: PreviewShellKind,
+): {
   segments: ShellSegment[];
   hasOperators: boolean;
   hasSubshellOrGroup: boolean;
+  hasTrailingBackground: boolean;
 } {
   const segments: ShellSegment[] = [];
+  let pendingSeparator: ShellSeparator | undefined;
   let current: ShellSegment = {
     tokens: [],
     hasRedirection: false,
@@ -321,9 +417,13 @@ function tokenizeShell(command: string): {
   };
   let hasOperators = false;
   let globalSubshellOrGroup = false;
+  let hasTrailingBackground = false;
 
-  const pushSegment = () => {
+  const pushSegment = (nextSeparator?: ShellSeparator) => {
     if (current.tokens.length > 0 || current.nestedScripts.length > 0) {
+      if (pendingSeparator !== undefined) {
+        current.separatorBefore = pendingSeparator;
+      }
       segments.push(current);
       current = {
         tokens: [],
@@ -332,6 +432,12 @@ function tokenizeShell(command: string): {
         hasDynamic: false,
         nestedScripts: [],
       };
+      pendingSeparator = nextSeparator;
+    } else if (nextSeparator !== undefined) {
+      // Preserve a stronger operator (e.g. `&&` followed by newline continuation).
+      if (nextSeparator !== "\n" || pendingSeparator === undefined) {
+        pendingSeparator = nextSeparator;
+      }
     }
   };
 
@@ -348,50 +454,67 @@ function tokenizeShell(command: string): {
       continue;
     }
     if (ch === "\n" || ch === "\r") {
-      if (current.tokens.length > 0 || current.nestedScripts.length > 0) hasOperators = true;
-      pushSegment();
+      if (current.tokens.length > 0 || current.nestedScripts.length > 0) {
+        hasOperators = true;
+        pushSegment("\n");
+      }
       i += 1;
       continue;
     }
     if (ch === ";") {
       hasOperators = true;
-      pushSegment();
+      pushSegment(";");
       i += 1;
       continue;
     }
     if (ch === "|" && command[i + 1] === "|") {
       hasOperators = true;
-      pushSegment();
+      pushSegment("||");
       i += 2;
       continue;
     }
     if (ch === "&" && command[i + 1] === "&") {
       hasOperators = true;
-      pushSegment();
+      pushSegment("&&");
       i += 2;
       continue;
     }
     if (ch === "|") {
       hasOperators = true;
-      pushSegment();
+      pushSegment("|");
       i += 1;
       continue;
     }
     if (ch === "&") {
       if (current.tokens.length === 0 && i + 1 < len && command[i + 1] !== ">" && command[i + 1] !== "&") {
-        current.tokens.push({ value: "&", raw: "&", quoted: false, dynamic: false });
+        current.tokens.push({
+          value: "&",
+          raw: "&",
+          quoted: false,
+          dynamic: false,
+          hasUnquotedGlob: false,
+          parts: [{ kind: "literal", text: "&" }],
+        });
         i += 1;
         continue;
       }
       if (command[i + 1] === ">") {
         const op = command[i + 2] === ">" ? "&>>" : "&>";
-        current.tokens.push({ value: op, raw: op, quoted: false, dynamic: false, operator: op });
+        current.tokens.push({
+          value: op,
+          raw: op,
+          quoted: false,
+          dynamic: false,
+          hasUnquotedGlob: false,
+          parts: [{ kind: "literal", text: op }],
+          operator: op,
+        });
         current.hasRedirection = true;
         i += op.length;
         continue;
       }
       hasOperators = true;
-      pushSegment();
+      pushSegment("&");
       i += 1;
       continue;
     }
@@ -406,13 +529,24 @@ function tokenizeShell(command: string): {
     if (ch === ">" || ch === "<") {
       let end = i + 1;
       if (ch === ">" && command[end] === ">") end += 1;
-      else if (ch === "<" && command[end] === ">") end += 1;
+      else if (ch === "<" && command[end] === "<") {
+        end += 1;
+        if (command[end] === "<" || command[end] === "-") end += 1;
+      } else if (ch === "<" && command[end] === ">") end += 1;
       else if ((ch === ">" || ch === "<") && command[end] === "&") {
         end += 1;
         while (end < len && /[0-9-]/u.test(command[end]!)) end += 1;
       }
       const op = command.slice(i, end);
-      current.tokens.push({ value: op, raw: op, quoted: false, dynamic: false, operator: op });
+      current.tokens.push({
+        value: op,
+        raw: op,
+        quoted: false,
+        dynamic: false,
+        hasUnquotedGlob: false,
+        parts: [{ kind: "literal", text: op }],
+        operator: op,
+      });
       current.hasRedirection = true;
       i = end;
       continue;
@@ -422,45 +556,141 @@ function tokenizeShell(command: string): {
     let value = "";
     let quoted = false;
     let dynamic = false;
+    let hasUnquotedGlob = false;
+    const parts: TokenPart[] = [];
+
+    const readDollarExpansion = (quote: '"' | null): void => {
+      const dollarStart = i;
+      const next = command[i + 1];
+      if (next === "(") {
+        dynamic = true;
+        current.hasDynamic = true;
+        current.hasSubshellOrGroup = true;
+        globalSubshellOrGroup = true;
+        let depth = 1;
+        const subStart = i + 2;
+        i += 2;
+        let innerQuote: "'" | '"' | null = null;
+        while (i < len && depth > 0) {
+          const ic = command[i]!;
+          if (innerQuote !== null) {
+            if (ic === "\\" && innerQuote === '"' && shellKind === "posix" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (ic === "`" && innerQuote === '"' && shellKind === "powershell" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (ic === innerQuote) innerQuote = null;
+          } else if (ic === "'" || ic === '"') {
+            innerQuote = ic;
+          } else if (ic === "(") {
+            depth += 1;
+          } else if (ic === ")") {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+          i += 1;
+        }
+        const sub = command.slice(subStart, i);
+        if (sub.trim().length > 0) current.nestedScripts.push(sub);
+        if (i < len && command[i] === ")") i += 1;
+        const rawExpr = command.slice(dollarStart, i);
+        value += rawExpr;
+        parts.push({ kind: "dynamic", raw: rawExpr });
+        return;
+      }
+      if (next === "{") {
+        let end = i + 2;
+        while (end < len && command[end] !== "}") {
+          end += 1;
+        }
+        const closed = end < len && command[end] === "}";
+        const inner = command.slice(i + 2, end);
+        i = closed ? end + 1 : end;
+        const rawExpr = command.slice(dollarStart, i);
+        value += rawExpr;
+        dynamic = true;
+        current.hasDynamic = true;
+        const hasPsMemberAccess =
+          shellKind === "powershell" &&
+          quote === null &&
+          i < len &&
+          (command[i] === "." || command[i] === "[");
+        if (closed && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(inner) && !hasPsMemberAccess) {
+          parts.push({ kind: "var", name: inner, quote, raw: rawExpr });
+        } else {
+          parts.push({ kind: "dynamic", raw: rawExpr });
+        }
+        return;
+      }
+      if (isIdentStart(next)) {
+        let end = i + 2;
+        while (end < len && isIdentChar(command[end])) end += 1;
+        const name = command.slice(i + 1, end);
+        const after = command[end];
+        const isPsScopedOrMember =
+          shellKind === "powershell" &&
+          (after === ":" ||
+            (after !== undefined && /[\p{L}\p{N}]/u.test(after)) ||
+            (quote === null && (after === "." || after === "[")));
+        i = end;
+        const rawExpr = command.slice(dollarStart, i);
+        value += rawExpr;
+        dynamic = true;
+        current.hasDynamic = true;
+        if (isPsScopedOrMember) {
+          parts.push({ kind: "dynamic", raw: rawExpr });
+        } else {
+          parts.push({ kind: "var", name, quote, raw: rawExpr });
+        }
+        return;
+      }
+      if (shellKind === "posix" && quote === null && (next === "'" || next === '"')) {
+        // POSIX/Bash ANSI-C ($'...') or locale ($"...") quoting stays uncertain.
+        const delim = next;
+        let end = i + 2;
+        while (end < len) {
+          if (command[end] === "\\" && end + 1 < len) {
+            end += 2;
+            continue;
+          }
+          if (command[end] === delim) {
+            end += 1;
+            break;
+          }
+          end += 1;
+        }
+        const rawExpr = command.slice(dollarStart, end);
+        i = end;
+        quoted = true;
+        dynamic = true;
+        current.hasDynamic = true;
+        value += rawExpr;
+        parts.push({ kind: "dynamic", raw: rawExpr });
+        return;
+      }
+      if (next !== undefined && /[0-9?*@#!-]/u.test(next)) {
+        dynamic = true;
+        current.hasDynamic = true;
+        const rawExpr = command.slice(dollarStart, i + 2);
+        value += rawExpr;
+        parts.push({ kind: "dynamic", raw: rawExpr });
+        i += 2;
+        return;
+      }
+      value += "$";
+      pushLiteralPart(parts, "$");
+      i += 1;
+    };
+
     while (i < len) {
       const c = command[i]!;
       if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === ";" || c === "|" || c === "&") {
         break;
       }
       if (c === "(" || c === ")" || c === "{" || c === "}") {
-        if (c === "(" && value.endsWith("$")) {
-          dynamic = true;
-          current.hasDynamic = true;
-          current.hasSubshellOrGroup = true;
-          globalSubshellOrGroup = true;
-          let depth = 1;
-          const innerStart = i + 1;
-          i += 1;
-          let innerQuote: "'" | '"' | null = null;
-          while (i < len && depth > 0) {
-            const ic = command[i]!;
-            if (innerQuote !== null) {
-              if (ic === "\\" && innerQuote === '"' && i + 1 < len) {
-                i += 2;
-                continue;
-              }
-              if (ic === innerQuote) innerQuote = null;
-            } else if (ic === "'" || ic === '"') {
-              innerQuote = ic;
-            } else if (ic === "(") {
-              depth += 1;
-            } else if (ic === ")") {
-              depth -= 1;
-              if (depth === 0) break;
-            }
-            i += 1;
-          }
-          const inner = command.slice(innerStart, i);
-          if (inner.trim().length > 0) current.nestedScripts.push(inner);
-          value += `(${inner})`;
-          if (i < len && command[i] === ")") i += 1;
-          continue;
-        }
         break;
       }
       if ((c === ">" || c === "<") && !/^\d+$/u.test(value)) {
@@ -469,12 +699,17 @@ function tokenizeShell(command: string): {
       if ((c === ">" || c === "<") && /^\d+$/u.test(value)) {
         let end = i + 1;
         if (c === ">" && command[end] === ">") end += 1;
-        else if (c === "<" && command[end] === ">") end += 1;
+        else if (c === "<" && command[end] === "<") {
+          end += 1;
+          if (command[end] === "<" || command[end] === "-") end += 1;
+        } else if (c === "<" && command[end] === ">") end += 1;
         else if (command[end] === "&") {
           end += 1;
           while (end < len && /[0-9-]/u.test(command[end]!)) end += 1;
         }
-        value += command.slice(i, end);
+        const redir = command.slice(i, end);
+        value += redir;
+        pushLiteralPart(parts, redir);
         current.hasRedirection = true;
         i = end;
         break;
@@ -482,113 +717,183 @@ function tokenizeShell(command: string): {
       if (c === "'") {
         quoted = true;
         i += 1;
+        let singleText = "";
         while (i < len) {
           if (command[i] === "'") {
-            if (command[i + 1] === "'") {
-              value += "'";
+            if (shellKind === "powershell" && command[i + 1] === "'") {
+              singleText += "'";
               i += 2;
               continue;
             }
             i += 1;
             break;
           }
-          value += command[i]!;
+          singleText += command[i]!;
           i += 1;
         }
+        value += singleText;
+        pushLiteralPart(parts, singleText);
         continue;
       }
       if (c === '"') {
         quoted = true;
         i += 1;
-        const innerStart = i;
-        let inner = "";
-        while (i < len && command[i] !== '"') {
+        while (i < len) {
           const dc = command[i]!;
-          if (dc === "\\" && i + 1 < len && (command[i + 1] === '"' || command[i + 1] === "\\" || command[i + 1] === "$")) {
-            inner += command[i + 1]!;
+          if (dc === '"') {
+            if (shellKind === "powershell" && command[i + 1] === '"') {
+              // PowerShell doubled double-quote escape inside a string stays uncertain.
+              dynamic = true;
+              current.hasDynamic = true;
+              value += '""';
+              parts.push({ kind: "dynamic", raw: '""' });
+              i += 2;
+              continue;
+            }
+            i += 1;
+            break;
+          }
+          if (shellKind === "powershell" && dc === "`" && i + 1 < len) {
+            const escaped = command[i + 1]!;
+            if (
+              escaped === "$" ||
+              escaped === '"' ||
+              escaped === "`" ||
+              escaped === "n" ||
+              escaped === "r" ||
+              escaped === "t"
+            ) {
+              const mapped =
+                escaped === "n"
+                  ? "\n"
+                  : escaped === "r"
+                    ? "\r"
+                    : escaped === "t"
+                      ? "\t"
+                      : escaped;
+              value += mapped;
+              pushLiteralPart(parts, mapped);
+              i += 2;
+              continue;
+            }
+            // Unsupported PowerShell escape sequences (such as `u{...}, `0, `a, `b, `e, `f, `v)
+            // stay uncertain rather than being resolved inaccurately.
+            dynamic = true;
+            current.hasDynamic = true;
+            const rawEsc = command.slice(i, i + 2);
+            value += rawEsc;
+            parts.push({ kind: "dynamic", raw: rawEsc });
             i += 2;
             continue;
           }
-          if (dc === "$" && command[i + 1] === "(") {
+          if (
+            shellKind === "posix" &&
+            dc === "\\" &&
+            i + 1 < len &&
+            (command[i + 1] === '"' ||
+              command[i + 1] === "\\" ||
+              command[i + 1] === "$" ||
+              command[i + 1] === "`")
+          ) {
+            value += command[i + 1]!;
+            pushLiteralPart(parts, command[i + 1]!);
+            i += 2;
+            continue;
+          }
+          if (shellKind === "posix" && dc === "`") {
+            const close = command.indexOf("`", i + 1);
+            if (close > i + 1) {
+              dynamic = true;
+              current.hasDynamic = true;
+              current.hasSubshellOrGroup = true;
+              globalSubshellOrGroup = true;
+              const inner = command.slice(i + 1, close);
+              if (inner.trim().length > 0) current.nestedScripts.push(inner);
+              const rawSub = `\`${inner}\``;
+              value += rawSub;
+              parts.push({ kind: "dynamic", raw: rawSub });
+              i = close + 1;
+              continue;
+            }
+          }
+          if (dc === "$") {
+            readDollarExpansion('"');
+            continue;
+          }
+          value += dc;
+          pushLiteralPart(parts, dc);
+          i += 1;
+        }
+        continue;
+      }
+      if (c === "`") {
+        if (shellKind === "posix") {
+          const close = command.indexOf("`", i + 1);
+          if (close > i + 1) {
             dynamic = true;
             current.hasDynamic = true;
             current.hasSubshellOrGroup = true;
             globalSubshellOrGroup = true;
-            let depth = 1;
-            const subStart = i + 2;
-            i += 2;
-            while (i < len && depth > 0) {
-              if (command[i] === "(") depth += 1;
-              else if (command[i] === ")") {
-                depth -= 1;
-                if (depth === 0) break;
-              }
-              i += 1;
-            }
-            const sub = command.slice(subStart, i);
-            if (sub.trim().length > 0) current.nestedScripts.push(sub);
-            inner += `$(${sub})`;
-            if (i < len && command[i] === ")") i += 1;
+            const inner = command.slice(i + 1, close);
+            if (inner.trim().length > 0) current.nestedScripts.push(inner);
+            const rawSub = `\`${inner}\``;
+            value += rawSub;
+            parts.push({ kind: "dynamic", raw: rawSub });
+            i = close + 1;
             continue;
           }
-          inner += dc;
-          i += 1;
-        }
-        const rawInner = command.slice(innerStart, i);
-        if (hasUnquotedOrDoubleQuotedExpansion(rawInner, '"')) {
-          dynamic = true;
-          current.hasDynamic = true;
-        }
-        value += inner;
-        if (i < len && command[i] === '"') i += 1;
-        continue;
-      }
-      if (c === "`") {
-        const close = command.indexOf("`", i + 1);
-        if (close > i + 1 && /\s/u.test(command.slice(i + 1, close))) {
-          dynamic = true;
-          current.hasDynamic = true;
-          current.hasSubshellOrGroup = true;
-          globalSubshellOrGroup = true;
-          const inner = command.slice(i + 1, close);
-          if (inner.trim().length > 0) current.nestedScripts.push(inner);
-          value += `\`${inner}\``;
-          i = close + 1;
-          continue;
         }
         if (i + 1 < len) {
           value += command[i + 1]!;
+          pushLiteralPart(parts, command[i + 1]!);
           i += 2;
           continue;
         }
         value += c;
+        pushLiteralPart(parts, c);
         i += 1;
         continue;
       }
-      if (c === "\\") {
+      if (c === "\\" && shellKind === "posix") {
         const next = command[i + 1];
-        if (next !== undefined && /[\s"'`$;|&<>()]/u.test(next)) {
+        if (next !== undefined && next !== "\n" && next !== "\r") {
           value += next;
+          pushLiteralPart(parts, next);
           i += 2;
           continue;
         }
+        dynamic = true;
+        current.hasDynamic = true;
         value += c;
+        parts.push({ kind: "dynamic", raw: c });
         i += 1;
+        continue;
+      }
+      if (shellKind === "powershell" && i === start && c === "@" && isIdentStart(command[i + 1])) {
+        let end = i + 2;
+        while (end < len && isIdentChar(command[end])) end += 1;
+        const rawSplat = command.slice(i, end);
+        dynamic = true;
+        current.hasDynamic = true;
+        value += rawSplat;
+        parts.push({ kind: "dynamic", raw: rawSplat });
+        i = end;
         continue;
       }
       if (c === "$") {
-        const next = command[i + 1];
-        if (next !== undefined && /[A-Za-z0-9_({?*@#!-]/u.test(next)) {
-          dynamic = true;
-          current.hasDynamic = true;
-        }
+        readDollarExpansion(null);
+        continue;
+      }
+      if (c === "*" || c === "?" || c === "[") {
+        hasUnquotedGlob = true;
       }
       value += c;
+      pushLiteralPart(parts, c);
       i += 1;
     }
 
     const raw = command.slice(start, i);
-    const token: ShellToken = { value, raw, quoted, dynamic };
+    const token: ShellToken = { value, raw, quoted, dynamic, hasUnquotedGlob, parts };
     if (isRedirectionOperator(token)) {
       current.hasRedirection = true;
       token.operator = value;
@@ -596,8 +901,16 @@ function tokenizeShell(command: string): {
     current.tokens.push(token);
   }
 
+  if (current.tokens.length === 0 && current.nestedScripts.length === 0 && pendingSeparator === "&") {
+    hasTrailingBackground = true;
+  }
   pushSegment();
-  return { segments, hasOperators, hasSubshellOrGroup: globalSubshellOrGroup };
+  return {
+    segments,
+    hasOperators,
+    hasSubshellOrGroup: globalSubshellOrGroup,
+    hasTrailingBackground,
+  };
 }
 
 function stripRedirectionTokens(tokens: readonly ShellToken[]): ShellToken[] {
@@ -704,7 +1017,10 @@ function isSubcommandAlwaysReadOnly(
   return false;
 }
 
-function parseGitSegment(segment: ShellSegment): {
+function parseGitSegment(
+  segment: ShellSegment,
+  allowReadOnlyBypass = true,
+): {
   kind: "git";
   subcommand: MarkedGitSubcommand;
   args: string[];
@@ -848,8 +1164,11 @@ function parseGitSegment(segment: ShellSegment): {
       continue;
     }
     if (val.startsWith("-C") && val.length > 2) {
-      targetDirs.push(val.slice(2));
-      if (tok.dynamic) hasDynamicTargetDir = true;
+      const dirVal = val.slice(2);
+      targetDirs.push(dirVal);
+      if (tok.dynamic || tok.hasUnquotedGlob || (!tok.quoted && dirVal.startsWith("~"))) {
+        hasDynamicTargetDir = true;
+      }
       i += 1;
       continue;
     }
@@ -876,7 +1195,9 @@ function parseGitSegment(segment: ShellSegment): {
         if (next.dynamic) hasDynamicExpansion = true;
         if (val === "-C") {
           targetDirs.push(next.value);
-          if (next.dynamic) hasDynamicTargetDir = true;
+          if (next.dynamic || next.hasUnquotedGlob || (!next.quoted && next.value.startsWith("~"))) {
+            hasDynamicTargetDir = true;
+          }
         } else if (val === "-c") {
           configOverrides.push(parseConfigOverrideEntry(next.value, next.dynamic));
         } else if (val === "--git-dir") {
@@ -907,6 +1228,7 @@ function parseGitSegment(segment: ShellSegment): {
   });
 
   if (
+    allowReadOnlyBypass &&
     explicitGitDir === undefined &&
     explicitWorkTree === undefined &&
     !hasConfigEnv &&
@@ -933,8 +1255,390 @@ function parseGitSegment(segment: ShellSegment): {
   };
 }
 
-export function classifyShellGitCommand(command: string): ClassifiedShellGitCommand {
-  const { segments, hasOperators, hasSubshellOrGroup } = tokenizeShell(command);
+type VariableAssignmentParse =
+  | { kind: "none" }
+  | { kind: "literal"; key: string; value: string }
+  | { kind: "dynamic"; key?: string };
+
+function variableMapKey(name: string, shellKind: PreviewShellKind): string {
+  return shellKind === "powershell" ? name.toLowerCase() : name;
+}
+
+function isReservedVariableName(name: string, shellKind: PreviewShellKind): boolean {
+  if (isGitTargetingEnvName(name)) return true;
+  if (shellKind === "powershell") {
+    return POWERSHELL_SPECIAL_VARS.has(name.toLowerCase());
+  }
+  return POSIX_SENSITIVE_VARS.has(name);
+}
+
+function isSinglePowerShellQuotedLiteral(raw: string): boolean {
+  if (raw.length < 2) return false;
+  const quote = raw[0];
+  if (quote !== "'" && quote !== '"') return false;
+  let i = 1;
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (quote === "'") {
+      if (ch === "'") {
+        if (i + 1 < raw.length && raw[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        return i === raw.length - 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "`" && i + 1 < raw.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return i === raw.length - 1;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function parseVariableAssignment(
+  segment: ShellSegment,
+  shellKind: PreviewShellKind,
+): VariableAssignmentParse {
+  if (segment.hasRedirection || segment.hasSubshellOrGroup || segment.nestedScripts.length > 0) {
+    return { kind: "none" };
+  }
+  const tokens = segment.tokens;
+  if (tokens.length === 0) return { kind: "none" };
+
+  if (shellKind === "posix") {
+    if (tokens.length !== 1) return { kind: "none" };
+    const tok = tokens[0]!;
+    if (tok.operator !== undefined) return { kind: "none" };
+    const rawEq = tok.raw.indexOf("=");
+    if (rawEq <= 0) return { kind: "none" };
+    const name = tok.raw.slice(0, rawEq);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) return { kind: "none" };
+    const key = variableMapKey(name, shellKind);
+    if (isReservedVariableName(name, shellKind)) return { kind: "dynamic", key };
+    if (tok.dynamic) return { kind: "dynamic", key };
+    const rawRhs = tok.raw.slice(rawEq + 1);
+    // Unquoted leading tilde (`dir=~/src`, `dir=~`) expands during POSIX assignment.
+    if (rawRhs.startsWith("~")) return { kind: "dynamic", key };
+    const valEq = tok.value.indexOf("=");
+    if (valEq < 0) return { kind: "dynamic", key };
+    return { kind: "literal", key, value: tok.value.slice(valEq + 1) };
+  }
+
+  // PowerShell scalar literal assignment: `$name = "literal"`, `$name = 'literal'`, `$name="literal"`, etc.
+  const first = tokens[0]!;
+  if (first.operator !== undefined) return { kind: "none" };
+
+  if (tokens.length === 1) {
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)=(.*)$/su.exec(first.raw);
+    if (match === null) return { kind: "none" };
+    const name = match[1]!;
+    const rawRhs = match[2]!;
+    const key = variableMapKey(name, shellKind);
+    if (isReservedVariableName(name, shellKind)) return { kind: "dynamic", key };
+    if (!isSinglePowerShellQuotedLiteral(rawRhs)) return { kind: "dynamic", key };
+    // Token parts should be: var($name), then literal("=<rhsValue>") with no dynamic parts after `$name`.
+    if (
+      first.parts.length === 2 &&
+      first.parts[0]?.kind === "var" &&
+      first.parts[0].name === name &&
+      first.parts[1]?.kind === "literal" &&
+      first.parts[1].text.startsWith("=")
+    ) {
+      return { kind: "literal", key, value: first.parts[1].text.slice(1) };
+    }
+    return { kind: "dynamic", key };
+  }
+
+  if (tokens.length === 3 && !tokens[1]!.quoted && tokens[1]!.value === "=") {
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)$/u.exec(first.raw);
+    if (match === null) return { kind: "none" };
+    const name = match[1]!;
+    const key = variableMapKey(name, shellKind);
+    const rhs = tokens[2]!;
+    if (isReservedVariableName(name, shellKind)) return { kind: "dynamic", key };
+    if (!rhs.quoted || rhs.dynamic || !isSinglePowerShellQuotedLiteral(rhs.raw)) {
+      return { kind: "dynamic", key };
+    }
+    return { kind: "literal", key, value: rhs.value };
+  }
+
+  if (tokens.length === 2) {
+    // `$name= "literal"`
+    const lhsEqMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)=$/u.exec(first.raw);
+    if (lhsEqMatch !== null) {
+      const name = lhsEqMatch[1]!;
+      const key = variableMapKey(name, shellKind);
+      const rhs = tokens[1]!;
+      if (isReservedVariableName(name, shellKind)) return { kind: "dynamic", key };
+      if (!rhs.quoted || rhs.dynamic || !isSinglePowerShellQuotedLiteral(rhs.raw)) {
+        return { kind: "dynamic", key };
+      }
+      return { kind: "literal", key, value: rhs.value };
+    }
+    // `$name ="literal"`
+    const lhsMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)$/u.exec(first.raw);
+    const rhsTok = tokens[1]!;
+    if (lhsMatch !== null && rhsTok.raw.startsWith("=")) {
+      const name = lhsMatch[1]!;
+      const key = variableMapKey(name, shellKind);
+      if (isReservedVariableName(name, shellKind)) return { kind: "dynamic", key };
+      const rawRhs = rhsTok.raw.slice(1);
+      if (!rhsTok.quoted || rhsTok.dynamic || !isSinglePowerShellQuotedLiteral(rawRhs)) {
+        return { kind: "dynamic", key };
+      }
+      return { kind: "literal", key, value: rhsTok.value.slice(1) };
+    }
+  }
+
+  // Catch multi-token assignments like `$name = expr1 + expr2` so we invalidate `$name`.
+  if (tokens.length >= 2) {
+    const lhsMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)=?$/u.exec(first.raw);
+    if (
+      lhsMatch !== null &&
+      (first.raw.endsWith("=") || (!tokens[1]!.quoted && tokens[1]!.value.startsWith("=")))
+    ) {
+      return { kind: "dynamic", key: variableMapKey(lhsMatch[1]!, shellKind) };
+    }
+  }
+
+  return { kind: "none" };
+}
+
+function resolveTokenWithVars(
+  token: ShellToken,
+  vars: ReadonlyMap<string, string>,
+  shellKind: PreviewShellKind,
+): ShellToken {
+  if (!token.dynamic || vars.size === 0) return token;
+  let resolvedValue = "";
+  const resolvedParts: TokenPart[] = [];
+  for (const part of token.parts) {
+    if (part.kind === "literal") {
+      resolvedValue += part.text;
+      pushLiteralPart(resolvedParts, part.text);
+      continue;
+    }
+    if (part.kind === "dynamic") {
+      return token;
+    }
+    const key = variableMapKey(part.name, shellKind);
+    const val = vars.get(key);
+    if (val === undefined) return token;
+    if (part.quote === null) {
+      if (val.length === 0) return token;
+      if (shellKind === "posix") {
+        // Unquoted POSIX expansion can word-split on whitespace or glob-expand.
+        if (/[\s*?[\]]/u.test(val)) return token;
+      } else {
+        // In PowerShell, a standalone unquoted scalar variable passes as one argument,
+        // but reject whitespace when combined with adjacent unquoted fragments.
+        if (token.parts.length > 1 && /\s/u.test(val)) return token;
+      }
+    }
+    resolvedValue += val;
+    pushLiteralPart(resolvedParts, val);
+  }
+  return {
+    ...token,
+    value: resolvedValue,
+    dynamic: false,
+    parts: resolvedParts,
+  };
+}
+
+function resolveSegmentWithVars(
+  segment: ShellSegment,
+  vars: ReadonlyMap<string, string>,
+  shellKind: PreviewShellKind,
+): ShellSegment {
+  if (!segment.hasDynamic || vars.size === 0) return segment;
+  const tokens = segment.tokens.map((token) => resolveTokenWithVars(token, vars, shellKind));
+  const hasDynamic = tokens.some((token) => token.dynamic);
+  return {
+    ...segment,
+    tokens,
+    hasDynamic,
+  };
+}
+
+function isSafeDirectoryChangeSegment(
+  segment: ShellSegment,
+  shellKind: PreviewShellKind,
+): { ok: true; dir: string } | { ok: false } {
+  if (segment.hasRedirection || segment.hasSubshellOrGroup || segment.nestedScripts.length > 0) {
+    return { ok: false };
+  }
+  const tokens = segment.tokens;
+  if (tokens.length < 2) return { ok: false };
+  const cmd = tokens[0]!;
+  if (cmd.quoted || cmd.dynamic) return { ok: false };
+  const cmdLower = cmd.value.toLowerCase();
+  if (cmdLower !== "cd" && cmdLower !== "set-location" && cmdLower !== "pushd") {
+    return { ok: false };
+  }
+  let idx = 1;
+  let literalPath = false;
+  while (idx < tokens.length && !tokens[idx]!.quoted) {
+    const flag = tokens[idx]!.value;
+    if (shellKind === "posix" && (flag === "-L" || flag === "-P" || flag === "--")) {
+      idx += 1;
+      if (flag === "--") break;
+      continue;
+    }
+    if (shellKind === "powershell" && /^-LiteralPath$/iu.test(flag)) {
+      literalPath = true;
+      idx += 1;
+      continue;
+    }
+    if (shellKind === "powershell" && /^-Path$/iu.test(flag)) {
+      idx += 1;
+      continue;
+    }
+    if (flag.startsWith("-")) return { ok: false };
+    break;
+  }
+  if (idx !== tokens.length - 1) return { ok: false };
+  const target = tokens[idx]!;
+  if (target.dynamic || target.value.length === 0) return { ok: false };
+  const dir = target.value;
+  if (dir.startsWith("-") || dir === "~" || dir.startsWith("~/") || dir.startsWith("~\\")) {
+    return { ok: false };
+  }
+  if (shellKind === "powershell") {
+    // Reject non-filesystem PowerShell providers like HKLM:, Env:, Cert:, Registry::, etc.
+    if (/^[A-Za-z][A-Za-z0-9_.-]+:/u.test(dir)) return { ok: false };
+    // PowerShell Set-Location expands wildcards unless -LiteralPath is used.
+    if (!literalPath && /[*?[\]]/u.test(dir)) return { ok: false };
+  } else {
+    // Reject glob characters (including partially quoted forms like `"sr"*`).
+    if (/[*?[\]]/u.test(dir)) return { ok: false };
+    // An inherited CDPATH can redirect plain relative directory names in POSIX shells.
+    const hasCdPath = (process.env.CDPATH ?? "").length > 0;
+    const isExplicitRelativeOrAbs =
+      dir === "." ||
+      dir === ".." ||
+      dir.startsWith("/") ||
+      dir.startsWith("./") ||
+      dir.startsWith("../");
+    if (hasCdPath && !isExplicitRelativeOrAbs) return { ok: false };
+  }
+  return { ok: true, dir };
+}
+
+function hasUnsafeGitRedirection(segment: ShellSegment): boolean {
+  if (!segment.hasRedirection) return false;
+  for (const token of segment.tokens) {
+    if (token.operator === undefined) continue;
+    // Allow pure file-descriptor duplication like `2>&1` or `>&2`, reject file-writing and here-doc redirections.
+    if (/^\d*[<>]&(?:\d+|-)$/u.test(token.operator)) continue;
+    if (token.operator.includes(">") || token.operator.includes("<<")) return true;
+  }
+  return false;
+}
+
+function isAllowlistedReadOnlySegment(segment: ShellSegment, afterMarkedGit: boolean): boolean {
+  if (segment.hasRedirection || segment.hasSubshellOrGroup || segment.nestedScripts.length > 0) {
+    return false;
+  }
+  const tokens = segment.tokens;
+  if (tokens.length === 0) return false;
+  let idx = 0;
+  if (!tokens[idx]!.quoted && tokens[idx]!.value === "&" && idx + 1 < tokens.length) {
+    idx += 1;
+  }
+  const cmd = tokens[idx];
+  if (cmd === undefined || cmd.quoted || cmd.dynamic) return false;
+  const cmdLower = cmd.value.toLowerCase();
+
+  if (READONLY_SHELL_COMMANDS.has(cmdLower)) {
+    return !tokens.slice(idx + 1).some((tok) => tok.dynamic);
+  }
+
+  if (!isGitExecutableName(cmd.value)) return false;
+
+  let i = idx + 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok.dynamic) return false;
+    const val = tok.value;
+    if (val === "--") {
+      i += 1;
+      break;
+    }
+    if (!val.startsWith("-")) break;
+    if (GIT_GLOBAL_INFO_OPTIONS.has(val)) return true;
+    if (GIT_GLOBAL_FLAG_OPTIONS.has(val)) {
+      i += 1;
+      continue;
+    }
+    if (val === "-C" && i + 1 < tokens.length && !tokens[i + 1]!.dynamic) {
+      i += 2;
+      continue;
+    }
+    if (val.startsWith("-C") && val.length > 2) {
+      i += 1;
+      continue;
+    }
+    // Reject -c, --config-env, --git-dir, --work-tree, or unknown global flags.
+    return false;
+  }
+
+  const subTok = tokens[i];
+  if (subTok === undefined || subTok.dynamic) return false;
+  const sub = subTok.value.toLowerCase();
+  const subArgs = tokens.slice(i + 1);
+  if (subArgs.some((tok) => tok.dynamic)) return false;
+
+  // Reject any flag that can write output to a file.
+  for (const tok of subArgs) {
+    if (tok.value === "--output" || tok.value.startsWith("--output=") || tok.value === "-o") {
+      return false;
+    }
+  }
+
+  if (READONLY_GIT_SUBCOMMANDS.has(sub) || (afterMarkedGit && sub === "status")) {
+    return true;
+  }
+
+  if (sub === "branch") {
+    for (let j = 0; j < subArgs.length; j++) {
+      const arg = subArgs[j]!.value;
+      if (arg === "--contains" || arg === "--no-contains" || arg === "--merged" || arg === "--no-merged") {
+        j += 1;
+        continue;
+      }
+      if (
+        READONLY_GIT_BRANCH_FLAGS.has(arg) ||
+        arg.startsWith("--color=") ||
+        arg.startsWith("--abbrev=") ||
+        arg.startsWith("--format=") ||
+        arg.startsWith("--sort=")
+      ) {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export function classifyShellGitCommand(
+  command: string,
+  shellKind: PreviewShellKind = detectShell().kind,
+): ClassifiedShellGitCommand {
+  const { segments, hasOperators, hasSubshellOrGroup, hasTrailingBackground } = tokenizeShell(
+    command,
+    shellKind,
+  );
   const foundSubcommands = new Set<MarkedGitSubcommand>();
   const reasons = new Set<string>();
   const hintTargetDirs: string[] = [];
@@ -943,18 +1647,122 @@ export function classifyShellGitCommand(command: string): ClassifiedShellGitComm
   const parsedSegments: Array<ReturnType<typeof parseGitSegment>> = [];
   let sawNonCdBeforeGit = false;
   let gitSegmentCount = 0;
+  let hasAnyNestedMarkedGit = false;
 
-  for (const segment of segments) {
-    const parsed = parseGitSegment(segment);
+  const resolvedVars = new Map<string, string>();
+  const markedSubcommandVars = new Map<string, MarkedGitSubcommand>();
+  const cdTargetDirs: string[] = [];
+  let sawSafeCdBeforeGit = false;
+  let sawConditionalAssignBeforeGit = false;
+  let canUnwrapCompound = !hasSubshellOrGroup && !hasTrailingBackground;
+  let directGitCandidate: Extract<ReturnType<typeof parseGitSegment>, { kind: "git" }> | undefined;
+
+  for (const rawSegment of segments) {
+    if (
+      rawSegment.separatorBefore === "|" ||
+      rawSegment.separatorBefore === "||" ||
+      rawSegment.separatorBefore === "&"
+    ) {
+      canUnwrapCompound = false;
+    }
+    if (
+      (sawSafeCdBeforeGit || sawConditionalAssignBeforeGit) &&
+      gitSegmentCount === 0 &&
+      rawSegment.separatorBefore !== "&&"
+    ) {
+      canUnwrapCompound = false;
+    }
+
+    for (const nested of rawSegment.nestedScripts) {
+      const nestedClassified = classifyShellGitCommand(nested, shellKind);
+      if (nestedClassified.kind === "direct") {
+        foundSubcommands.add(nestedClassified.subcommand);
+        hasAnyNestedMarkedGit = true;
+        canUnwrapCompound = false;
+        reasons.add("Marked Git command runs inside a nested shell substitution.");
+      } else if (nestedClassified.kind === "complex") {
+        for (const sub of nestedClassified.subcommands) foundSubcommands.add(sub);
+        hasAnyNestedMarkedGit = true;
+        canUnwrapCompound = false;
+        reasons.add("Marked Git command runs inside a nested shell substitution.");
+      }
+    }
+
+    const assignment = parseVariableAssignment(rawSegment, shellKind);
+    if (assignment.kind === "literal") {
+      if (gitSegmentCount === 0) {
+        const lowerVal = assignment.value.toLowerCase();
+        if (MARKED_GIT_SUBCOMMANDS.has(lowerVal as MarkedGitSubcommand)) {
+          markedSubcommandVars.set(assignment.key, lowerVal as MarkedGitSubcommand);
+        } else if (canUnwrapCompound && rawSegment.separatorBefore !== "&&" && rawSegment.separatorBefore !== "||") {
+          // Unconditional overwrite clears a prior marked-subcommand binding only while the chain is deterministic.
+          markedSubcommandVars.delete(assignment.key);
+        }
+        resolvedVars.set(assignment.key, assignment.value);
+        if (rawSegment.separatorBefore === "&&") {
+          sawConditionalAssignBeforeGit = true;
+        }
+      }
+      if (!canUnwrapCompound || gitSegmentCount > 0) {
+        canUnwrapCompound = false;
+      }
+      parsedSegments.push({ kind: "other" });
+      continue;
+    }
+    if (assignment.kind === "dynamic") {
+      if (assignment.key !== undefined) {
+        resolvedVars.delete(assignment.key);
+      }
+      canUnwrapCompound = false;
+      if (gitSegmentCount === 0 && rawSegment.tokens.length > 0) {
+        sawNonCdBeforeGit = true;
+      }
+      parsedSegments.push({ kind: "other" });
+      continue;
+    }
+
+    const effectiveVars =
+      !canUnwrapCompound && markedSubcommandVars.size > 0
+        ? new Map([...resolvedVars, ...markedSubcommandVars])
+        : resolvedVars;
+    const effectiveSegment =
+      effectiveVars.size > 0
+        ? resolveSegmentWithVars(rawSegment, effectiveVars, shellKind)
+        : rawSegment;
+    const usedResolvedVars = effectiveSegment !== rawSegment && rawSegment.hasDynamic;
+    const allowReadOnlyBypass = canUnwrapCompound || !usedResolvedVars;
+    const parsed = parseGitSegment(effectiveSegment, allowReadOnlyBypass);
     parsedSegments.push(parsed);
+
     if (parsed.kind === "cd") {
       if (gitSegmentCount === 0) {
         if (parsed.dynamic) hasDynamicTargetDir = true;
         else hintTargetDirs.push(parsed.dir);
+
+        if (canUnwrapCompound) {
+          const safeCd = isSafeDirectoryChangeSegment(effectiveSegment, shellKind);
+          if (safeCd.ok) {
+            cdTargetDirs.push(safeCd.dir);
+            sawSafeCdBeforeGit = true;
+          } else {
+            canUnwrapCompound = false;
+          }
+        }
+      } else {
+        canUnwrapCompound = false;
       }
     } else if (parsed.kind === "git") {
       gitSegmentCount += 1;
       foundSubcommands.add(parsed.subcommand);
+      if (hasUnsafeGitRedirection(effectiveSegment)) {
+        canUnwrapCompound = false;
+        reasons.add("Command uses output redirection or here-document syntax whose effects cannot be predicted safely.");
+      }
+      if (gitSegmentCount === 1) {
+        directGitCandidate = parsed;
+      } else {
+        canUnwrapCompound = false;
+      }
       if (parsed.hasDynamicExpansion) {
         reasons.add("Command contains dynamic shell variables or substitutions whose values cannot be resolved ahead of time.");
       }
@@ -970,18 +1778,14 @@ export function classifyShellGitCommand(command: string): ClassifiedShellGitComm
       if (gitSegmentCount === 1 && parsed.targetDirs.length > 0 && !parsed.hasDynamicTargetDir) {
         hintTargetDirs.push(...parsed.targetDirs);
       }
-    } else if (gitSegmentCount === 0 && segment.tokens.length > 0) {
-      sawNonCdBeforeGit = true;
-    }
-
-    for (const nested of segment.nestedScripts) {
-      const nestedClassified = classifyShellGitCommand(nested);
-      if (nestedClassified.kind === "direct") {
-        foundSubcommands.add(nestedClassified.subcommand);
-        reasons.add("Marked Git command runs inside a nested shell substitution.");
-      } else if (nestedClassified.kind === "complex") {
-        for (const sub of nestedClassified.subcommands) foundSubcommands.add(sub);
-        reasons.add("Marked Git command runs inside a nested shell substitution.");
+    } else {
+      const readOnlyAllowed =
+        canUnwrapCompound && isAllowlistedReadOnlySegment(effectiveSegment, gitSegmentCount > 0);
+      if (!readOnlyAllowed) {
+        canUnwrapCompound = false;
+        if (gitSegmentCount === 0 && rawSegment.tokens.length > 0) {
+          sawNonCdBeforeGit = true;
+        }
       }
     }
   }
@@ -991,25 +1795,29 @@ export function classifyShellGitCommand(command: string): ClassifiedShellGitComm
   }
 
   if (
-    segments.length === 1 &&
-    !hasOperators &&
-    !hasSubshellOrGroup &&
-    parsedSegments[0]?.kind === "git"
+    canUnwrapCompound &&
+    !hasAnyNestedMarkedGit &&
+    gitSegmentCount === 1 &&
+    directGitCandidate !== undefined
   ) {
-    const direct = parsedSegments[0];
+    const combinedTargetDirs = [...cdTargetDirs, ...directGitCandidate.targetDirs];
     return {
       kind: "direct",
-      subcommand: direct.subcommand,
-      args: direct.args,
-      targetDirs: direct.targetDirs,
-      hasDynamicTargetDir: direct.hasDynamicTargetDir,
-      configOverrides: direct.configOverrides,
-      hasConfigEnv: direct.hasConfigEnv,
-      hasGitEnvOverride: direct.hasGitEnvOverride,
-      hasOpaqueWrapper: direct.hasOpaqueWrapper,
-      ...(direct.explicitGitDir === undefined ? {} : { explicitGitDir: direct.explicitGitDir }),
-      ...(direct.explicitWorkTree === undefined ? {} : { explicitWorkTree: direct.explicitWorkTree }),
-      hasDynamicExpansion: direct.hasDynamicExpansion,
+      subcommand: directGitCandidate.subcommand,
+      args: directGitCandidate.args,
+      targetDirs: combinedTargetDirs,
+      hasDynamicTargetDir: directGitCandidate.hasDynamicTargetDir,
+      configOverrides: directGitCandidate.configOverrides,
+      hasConfigEnv: directGitCandidate.hasConfigEnv,
+      hasGitEnvOverride: directGitCandidate.hasGitEnvOverride,
+      hasOpaqueWrapper: directGitCandidate.hasOpaqueWrapper,
+      ...(directGitCandidate.explicitGitDir === undefined
+        ? {}
+        : { explicitGitDir: directGitCandidate.explicitGitDir }),
+      ...(directGitCandidate.explicitWorkTree === undefined
+        ? {}
+        : { explicitWorkTree: directGitCandidate.explicitWorkTree }),
+      hasDynamicExpansion: directGitCandidate.hasDynamicExpansion,
     };
   }
 
@@ -4826,6 +5634,7 @@ export interface PendingGitPreview {
   sessionId: string;
   cwd: string;
   command: string;
+  shellKind: PreviewShellKind;
   background: boolean;
   persistent: boolean;
   stateFingerprint: string;
@@ -4855,6 +5664,7 @@ export interface GitPreviewRequest {
   persistent: boolean;
   previewId?: string;
   notice?: string;
+  shellKind?: PreviewShellKind;
   timeoutMs: number;
   signal: AbortSignal;
   store: Map<string, PendingGitPreview>;
@@ -4932,7 +5742,8 @@ export async function evaluateGitCommandPreview(
   request: GitPreviewRequest,
 ): Promise<GitPreviewOutcome> {
   throwIfAborted(request.signal);
-  const classified = classifyShellGitCommand(request.command);
+  const effectiveShellKind = request.shellKind ?? detectShell().kind;
+  const classified = classifyShellGitCommand(request.command, effectiveShellKind);
   if (classified.kind === "none") {
     return { action: "execute" };
   }
@@ -4961,6 +5772,7 @@ export async function evaluateGitCommandPreview(
         existing.sessionId !== request.sessionId ||
         existing.cwd !== request.workspace.cwd ||
         existing.command !== request.command ||
+        existing.shellKind !== effectiveShellKind ||
         existing.background !== request.background ||
         existing.persistent !== request.persistent
       ) {
@@ -5116,6 +5928,7 @@ export async function evaluateGitCommandPreview(
       sessionId: request.sessionId,
       cwd: request.workspace.cwd,
       command: request.command,
+      shellKind: effectiveShellKind,
       background: request.background,
       persistent: request.persistent,
       stateFingerprint: analysis.snapshot.fingerprint,
@@ -5167,6 +5980,7 @@ export async function evaluateGitCommandPreview(
         sessionId: request.sessionId,
         cwd: request.workspace.cwd,
         command: request.command,
+        shellKind: effectiveShellKind,
         background: request.background,
         persistent: request.persistent,
         stateFingerprint: sha256(["skip-repo-probe", dir, String(outsideWorkspace)]),

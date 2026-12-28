@@ -9,7 +9,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "shell",
       description:
-        "Run a non-interactive command in the workspace cwd. Reserve for actual command execution (builds, tests, installs, git writes, etc.) — do not use for reading files, listing directories, finding/sorting files, searching text, or read-only git lookups when built-in tools (read_file, list_dir, glob, search_files, inspect_git) fit. Streams live stdout/stderr, supports per-call cancellation by ID, and returns status (completed, failed, timed_out, or cancelled), exit code, stdout, and stderr. Long commands should pass timeout_ms.",
+        "Run a non-interactive command in the workspace cwd. Reserve for actual command execution (builds, tests, installs, git writes, etc.) — do not use for reading files, listing directories, finding/sorting files, searching text, or read-only git lookups when built-in tools (read_file, list_dir, glob, search_files, inspect_git) fit. For git checkout, switch, restore, reset, and clean, prefer a standalone command with literal arguments (and git -C <path> when targeting another directory) so consequence previews can run directly. Streams live stdout/stderr, supports per-call cancellation by ID, and returns status (completed, failed, timed_out, or cancelled), exit code, stdout, and stderr. Long commands should pass timeout_ms.",
       parameters: {
         type: "object",
         properties: {

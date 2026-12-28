@@ -2423,3 +2423,343 @@ test("regression round 7: recursive hard reset detects untracked/ignored overwri
     removeDir(dataDir);
   }
 });
+
+test("compound preview resolves safe literal variables and allowlisted prefixes while guarding unsafe chains", async () => {
+  const root = tempDir("git-preview-compound");
+  const outside = tempDir("git-preview-compound-outside");
+  try {
+    initRepo(root);
+    git(root, ["checkout", "-b", "feature"]);
+    fs.writeFileSync(path.join(root, "feature.txt"), "feature content\n");
+    git(root, ["add", "feature.txt"]);
+    git(root, ["commit", "-m", "add feature"]);
+    git(root, ["checkout", "main"]);
+
+    const sub = path.join(root, "subrepo");
+    fs.mkdirSync(sub);
+    initRepo(sub);
+    git(sub, ["checkout", "-b", "feature"]);
+    fs.writeFileSync(path.join(sub, "sub-feature.txt"), "sub feature\n");
+    git(sub, ["add", "sub-feature.txt"]);
+    git(sub, ["commit", "-m", "add sub feature"]);
+    git(sub, ["checkout", "main"]);
+
+    initRepo(outside);
+
+    const workspace = new Workspace(root);
+    const signal = new AbortController().signal;
+    const store = new Map();
+
+    // 1. Clean repo: safe prefixes and literal variable bindings execute directly (PowerShell & POSIX)
+    for (const [shellKind, command] of [
+      ["powershell", '$branch = "feature"; git switch $branch'],
+      ["powershell", "$branch = 'feature'\ngit switch $Branch"],
+      ["powershell", '$dir = "subrepo"; $branch = "feature"; cd $dir && git switch $branch'],
+      ["powershell", "git rev-parse HEAD && git switch feature"],
+      ["powershell", "git rev-parse --abbrev-ref HEAD; git restore app.txt"],
+      ["powershell", "git switch feature && git status"],
+      ["powershell", "git branch --show-current && git switch feature"],
+      ["powershell", "cd subrepo && git rev-parse HEAD && git switch feature"],
+      ["powershell", '$b = "nonexistent"; $b = "feature"; git switch $b'],
+      ["posix", 'branch="feature"; git switch "$branch"'],
+      ["posix", "branch=feature && git switch $branch"],
+      ["posix", 'dir=subrepo; branch=feature; cd "$dir" && git switch "$branch"'],
+      ["posix", "pwd && git rev-parse HEAD && git clean -fd"],
+      ["posix", "cd subrepo &&\ngit switch feature"],
+    ]) {
+      const outcome = await evaluateGitCommandPreview({
+        sessionId: "sess_compound",
+        workspace,
+        command,
+        background: false,
+        persistent: false,
+        shellKind,
+        timeoutMs: 10_000,
+        signal,
+        store,
+      });
+      assert.equal(
+        outcome.action,
+        "execute",
+        `Expected safe resolved command (${shellKind}) to execute directly: ${command}\nGot: ${outcome.action === "preview" ? outcome.output : ""}`,
+      );
+    }
+
+    // 2. Dirty nested repo: resolved compound command pauses with exact affected file and refreshes on change
+    fs.writeFileSync(path.join(sub, "scratch.tmp"), "untracked in subrepo\n");
+    const dirtySub = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "cd subrepo && git clean -fd",
+      background: false,
+      persistent: false,
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(dirtySub.action, "preview");
+    assert.match(dirtySub.output, /scratch\.tmp/);
+    const subPreviewId = extractPreviewId(dirtySub.output);
+
+    // Adding another untracked file in subrepo invalidates the pending preview
+    fs.writeFileSync(path.join(sub, "scratch2.tmp"), "second untracked\n");
+    const refreshedSub = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "cd subrepo && git clean -fd",
+      background: false,
+      persistent: false,
+      previewId: subPreviewId,
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(refreshedSub.action, "preview");
+    assert.match(refreshedSub.output, /Repository state changed since the previous preview/i);
+    assert.match(refreshedSub.output, /scratch2\.tmp/);
+
+    // Confirming with the fresh preview_id when subrepo is unchanged proceeds
+    const freshSubPreviewId = extractPreviewId(refreshedSub.output);
+    const confirmedSub = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "cd subrepo && git clean -fd",
+      background: false,
+      persistent: false,
+      previewId: freshSubPreviewId,
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(confirmedSub.action, "execute");
+    fs.rmSync(path.join(sub, "scratch.tmp"));
+    fs.rmSync(path.join(sub, "scratch2.tmp"));
+
+    // 3. Dirty root repo with variable-bound restore names the exact modified file
+    fs.writeFileSync(path.join(root, "app.txt"), "dirty edit\n");
+    const dirtyVarRestore = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: '$target = "app.txt"\ngit restore $target',
+      background: false,
+      persistent: false,
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(dirtyVarRestore.action, "preview");
+    assert.match(dirtyVarRestore.output, /app\.txt/);
+    assert.doesNotMatch(dirtyVarRestore.output, /dynamic shell variables/i);
+    git(root, ["checkout", "--", "app.txt"]);
+
+    // 4. Failed directory change & operator-precedence hazards MUST stay complex and pause
+    for (const [shellKind, command] of [
+      ["powershell", "cd subrepo; git switch feature"],
+      ["posix", "cd subrepo; git switch feature"],
+      ["posix", "cd subrepo\ngit switch feature"],
+      ["powershell", "cd subrepo && git status; git switch feature"],
+      ["posix", "cd subrepo && git status; git switch feature"],
+      ["powershell", "cd HKLM:\\Software && git clean -fd"],
+      ["powershell", "cd sub* && git clean -fd"],
+      ["posix", `cd "${outside}" && git clean -fd`],
+    ]) {
+      const outcome = await evaluateGitCommandPreview({
+        sessionId: "sess_compound",
+        workspace,
+        command,
+        background: false,
+        persistent: false,
+        shellKind,
+        timeoutMs: 10_000,
+        signal,
+        store,
+      });
+      assert.equal(
+        outcome.action,
+        "preview",
+        `Expected unsafe directory-change chain (${shellKind}) to pause: ${command}`,
+      );
+    }
+
+    // 5. Single-quoted literal stays literal (not expanded to the variable's value)
+    const singleQuotedPs = classifyShellGitCommand("$branch = 'feature'; git switch '$branch'", "powershell");
+    assert.equal(singleQuotedPs.kind, "direct");
+    assert.deepEqual(singleQuotedPs.args, ["$branch"]);
+    assert.equal(singleQuotedPs.hasDynamicExpansion, false);
+
+    const singleQuotedPosix = classifyShellGitCommand("branch=feature; git switch '$branch'", "posix");
+    assert.equal(singleQuotedPosix.kind, "direct");
+    assert.deepEqual(singleQuotedPosix.args, ["$branch"]);
+    assert.equal(singleQuotedPosix.hasDynamicExpansion, false);
+
+    // 6. Uncertain expansions, splats, dynamic re-assignments, and reserved variables MUST pause
+    for (const [shellKind, command] of [
+      ["posix", 'f="a b"; git checkout $f'],
+      ["posix", 'f="*.txt"; git checkout $f'],
+      ["posix", 'f=""; git checkout $f'],
+      ["powershell", '$b = "feature"; $b = $(git rev-parse HEAD); git switch $b'],
+      ["powershell", '$true = "feature"; git switch $true'],
+      ["powershell", "git checkout @gitArgs"],
+      ["powershell", '$obj = "x"; git checkout $obj.Branch'],
+      ["powershell", 'git checkout "$env:BRANCH"'],
+      ["posix", 'GIT_DIR=.git; git clean -fd'],
+    ]) {
+      const outcome = await evaluateGitCommandPreview({
+        sessionId: "sess_compound",
+        workspace,
+        command,
+        background: false,
+        persistent: false,
+        shellKind,
+        timeoutMs: 10_000,
+        signal,
+        store,
+      });
+      assert.equal(
+        outcome.action,
+        "preview",
+        `Expected uncertain variable/expansion (${shellKind}) to pause: ${command}`,
+      );
+    }
+
+    // Double-quoted POSIX variable with spaces stays 1 argument (resolves cleanly)
+    const posixQuotedSpace = classifyShellGitCommand('f="a b"; git restore "$f"', "posix");
+    assert.equal(posixQuotedSpace.kind, "direct");
+    assert.deepEqual(posixQuotedSpace.args, ["a b"]);
+    assert.equal(posixQuotedSpace.hasDynamicExpansion, false);
+
+    // 7. Output redirections, mutating prefixes, non-readonly git branch, and multiple marked git ops MUST pause
+    for (const [shellKind, command] of [
+      ["posix", "git status > out.txt && git clean -fd"],
+      ["powershell", "echo hi > new.txt && git clean -fd"],
+      ["powershell", "git status && git clean -fd -- app.txt > other.txt"],
+      ["posix", "git clean -fd -- app.txt > other.txt"],
+      ["posix", "git diff --ext-diff && git clean -fd"],
+      ["posix", "git cat-file --filters HEAD:app.txt && git clean -fd"],
+      ["posix", "git branch new-br && git switch new-br"],
+      ["posix", "git switch feature && git clean -fd"],
+      ["powershell", "git add . && git reset --hard"],
+      ["posix", "git switch feature || git reset --hard"],
+      ["posix", "git switch feature &"],
+      // POSIX cd glob expansion (including partial quotes), cd "-P", unquoted git -C glob,
+      // printf -v dry-run bypass, conditional assignment before semicolon, here-doc, ANSI-C quoting, $_, and git status prefix
+      ["posix", "cd sub* && git restore app.txt"],
+      ["posix", 'cd "sub"* && git restore app.txt'],
+      ["posix", 'cd "-P" && git clean -fd'],
+      ["posix", "git -C sub* clean -fd"],
+      ["posix", 'flag=-n; printf -v flag -f; git clean "$flag"'],
+      ["posix", 'flag=-f; git -C missing rev-parse HEAD && flag=-n; git clean "$flag"'],
+      ["posix", 'target=app.txt; printf -v target other.txt; git restore "$target"'],
+      ["posix", 'target=app.txt; git -C missing rev-parse HEAD && target=other.txt; git restore -- "$target"'],
+      ["posix", "git rev-parse HEAD && git clean -fd <<true\ntrue"],
+      ["posix", "p=$'\\x61pp.txt'; git restore \"$p\""],
+      ["posix", '_=app.txt; echo other.txt; git restore "$_"'],
+      ["posix", "git status && git switch feature"],
+      // PowerShell arrays, doubled double quotes, unicode escape, & non-ASCII variable name
+      ["powershell", '$files = "app.txt","other.txt"; git restore $files'],
+      ["powershell", '$p = "a""b"; git restore $p'],
+      ["powershell", '$a = "app.txt"; git restore $aé'],
+      ["powershell", 'git restore "`u{61}pp.txt"'],
+      // Unsupported step before variable-supplied guarded git subcommand must still be detected and pause
+      ["posix", 'op=clean; ls; git "$op" -fd'],
+      // Skipped conditional assignment cannot hide a previously assigned guarded subcommand
+      ["posix", 'op=restore; git -C missing rev-parse HEAD && op=status; git "$op" -- app.txt'],
+      // Tilde-expanded POSIX assignment and tilde git -C stay dynamic and pause
+      ["posix", 'dir=~/src; git -C "$dir" restore -- app.txt'],
+      ["posix", "git -C ~/src restore -- app.txt"],
+    ]) {
+      const outcome = await evaluateGitCommandPreview({
+        sessionId: "sess_compound",
+        workspace,
+        command,
+        background: false,
+        persistent: false,
+        shellKind,
+        timeoutMs: 10_000,
+        signal,
+        store,
+      });
+      assert.equal(
+        outcome.action,
+        "preview",
+        `Expected unsafe prefix/chain (${shellKind}) to pause: ${command}`,
+      );
+    }
+
+    // 8. POSIX unquoted backslash escape matches shell resolution (`a\pp.txt` -> `app.txt`)
+    fs.writeFileSync(path.join(root, "app.txt"), "dirty edit\n");
+    const posixEscapedRestore = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "git restore a\\pp.txt",
+      background: false,
+      persistent: false,
+      shellKind: "posix",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(posixEscapedRestore.action, "preview");
+    assert.match(posixEscapedRestore.output, /app\.txt/);
+    git(root, ["checkout", "--", "app.txt"]);
+
+    // 9. POSIX `cd` with inherited CDPATH pauses for bare relative directory names
+    const prevCdPath = process.env.CDPATH;
+    try {
+      process.env.CDPATH = outside;
+      const cdPathOutcome = await evaluateGitCommandPreview({
+        sessionId: "sess_compound",
+        workspace,
+        command: "cd subrepo && git switch feature",
+        background: false,
+        persistent: false,
+        shellKind: "posix",
+        timeoutMs: 10_000,
+        signal,
+        store,
+      });
+      assert.equal(cdPathOutcome.action, "preview");
+    } finally {
+      if (prevCdPath === undefined) delete process.env.CDPATH;
+      else process.env.CDPATH = prevCdPath;
+    }
+
+    // 10. Preview IDs cannot be confirmed across different shell kinds
+    fs.writeFileSync(path.join(root, "untracked.tmp"), "temp\n");
+    const posixPreview = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "git clean -fd",
+      background: false,
+      persistent: false,
+      shellKind: "posix",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(posixPreview.action, "preview");
+    const posixPreviewId = extractPreviewId(posixPreview.output);
+    const crossShellRetry = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "git clean -fd",
+      background: false,
+      persistent: false,
+      previewId: posixPreviewId,
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(crossShellRetry.action, "preview");
+    assert.match(crossShellRetry.output, /does not match/i);
+    fs.rmSync(path.join(root, "untracked.tmp"));
+  } finally {
+    removeDir(root);
+    removeDir(outside);
+  }
+});

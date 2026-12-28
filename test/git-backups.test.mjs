@@ -10,6 +10,7 @@ import { startTimedGitBackup } from "../dist/agent/gitBackupFlow.js";
 import { CliHost } from "../dist/cliHost.js";
 import { loadConfig } from "../dist/config.js";
 import { findGitBackupProject } from "../dist/gitBackups/store.js";
+import { waitForGitLocksToClear } from "../dist/gitBackups/snapshot.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function git(cwd, ...args) {
@@ -716,6 +717,74 @@ test("disposable T3 checkpoint caches and refresh indexes (including index.t3-re
   });
   assert.match(await prompt(run, `/restore-git ${firstId}`, host), /Restored .git/);
   assert.equal(git(f.repo, "branch", "--list", "before-restore"), "");
+});
+
+test("automatic backups wait briefly for active Git locks (including T3 checkpoint and submodule locks) to clear", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 5 });
+  const run = await f.makeSession();
+  const t3Lock = path.join(f.gitDir, "t3-checkpoint-index-abc123.lock");
+  const subDir = path.join(f.gitDir, "modules", "sub");
+  const subLock = path.join(subDir, "index.lock");
+  const subHookKeep = path.join(subDir, "hooks", "config.lock");
+  await fs.mkdir(path.join(subDir, "hooks"), { recursive: true });
+  await fs.writeFile(path.join(subDir, "HEAD"), "ref: refs/heads/main\n");
+  await fs.writeFile(subHookKeep, "ordinary submodule hook file");
+
+  // 1. T3 checkpoint lock blocks waitForGitLocksToClear independently.
+  await fs.writeFile(t3Lock, "t3 checkpoint lock");
+  let t3Released = false;
+  const t3Release = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await fs.unlink(t3Lock);
+    t3Released = true;
+  })();
+  await waitForGitLocksToClear([["entry", f.gitDir]], new AbortController().signal, { timeoutMs: 2_000, pollMs: 20 });
+  assert.equal(t3Released, true, "waitForGitLocksToClear should wait for T3 checkpoint lock");
+  await t3Release;
+
+  // 2. Submodule lock blocks waitForGitLocksToClear independently.
+  await fs.writeFile(subLock, "submodule lock");
+  let subReleased = false;
+  const subRelease = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await fs.unlink(subLock);
+    subReleased = true;
+  })();
+  await waitForGitLocksToClear([["entry", f.gitDir]], new AbortController().signal, { timeoutMs: 2_000, pollMs: 20 });
+  assert.equal(subReleased, true, "waitForGitLocksToClear should wait for submodule lock");
+  await subRelease;
+
+  // 3. End-to-end backup waits for a held lock, excludes T3 scratch indexes (including in submodules), and keeps ordinary submodule files.
+  const namedLikeScratchSub = path.join(f.gitDir, "modules", "t3-checkpoint-index-tools");
+  await fs.mkdir(namedLikeScratchSub, { recursive: true });
+  await fs.writeFile(path.join(namedLikeScratchSub, "HEAD"), "ref: refs/heads/main\n");
+  await fs.writeFile(path.join(f.gitDir, "t3-checkpoint-index-xyz"), "transient index");
+  await fs.writeFile(path.join(subDir, "t3-checkpoint-index-sub"), "transient submodule index");
+  await fs.mkdir(path.join(subDir, "objects", "tmp_objdir-t3-checkpoint-1"), { recursive: true });
+  await fs.writeFile(path.join(subDir, "objects", "tmp_objdir-t3-checkpoint-1", "tmp"), "temp");
+  await fs.writeFile(t3Lock, "active during save");
+  let lockCleared = false;
+  const endToEndRelease = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await fs.writeFile(path.join(f.gitDir, "refs", "heads", "published-before-release"), `${git(f.repo, "rev-parse", "HEAD")}\n`);
+    await fs.unlink(t3Lock);
+    lockCleared = true;
+  })();
+  let lockClearedBeforeModel = false;
+  f.atModelRequest(() => { lockClearedBeforeModel = lockCleared; });
+  assert.doesNotMatch(await prompt(run, "Backup with active T3 lock and submodule metadata"), /could not be completed/);
+  assert.equal(lockClearedBeforeModel, true, "Backup should wait for lock before reaching model");
+  await endToEndRelease;
+  const [id] = await backups(run);
+  assert.ok(id);
+  const storage = path.join(f.dataDir, "git-backups");
+  const [checkoutDir] = (await fs.readdir(storage)).filter((name) => name !== "checkouts" && name !== "limits");
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, id, "entry", "t3-checkpoint-index-xyz")), { code: "ENOENT" });
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, id, "entry", "modules", "sub", "t3-checkpoint-index-sub")), { code: "ENOENT" });
+  await assert.rejects(fs.lstat(path.join(storage, checkoutDir, id, "entry", "modules", "sub", "objects", "tmp_objdir-t3-checkpoint-1")), { code: "ENOENT" });
+  assert.equal(await fs.readFile(path.join(storage, checkoutDir, id, "entry", "modules", "t3-checkpoint-index-tools", "HEAD"), "utf8"), "ref: refs/heads/main\n");
+  assert.equal(await fs.readFile(path.join(storage, checkoutDir, id, "entry", "modules", "sub", "hooks", "config.lock"), "utf8"), "ordinary submodule hook file");
+  assert.ok(await fs.readFile(path.join(storage, checkoutDir, id, "entry", "refs", "heads", "published-before-release"), "utf8"));
 });
 
 test("extra timed backups run periodically during a turn when enabled and stop when the turn ends", async (t) => {

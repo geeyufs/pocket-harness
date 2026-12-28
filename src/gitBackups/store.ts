@@ -8,7 +8,7 @@ import { acquireBakeryLock } from "../fileLock.js";
 import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { canonicalizeForContainment, pathIsWithinRoot, type Workspace } from "../workspace.js";
 import { GIT_BACKUP_ID } from "./id.js";
-import { copyGitMetadata, inventory, readSmallGitFile, statIfPresent } from "./snapshot.js";
+import { copyGitMetadata, inventory, readSmallGitFile, statIfPresent, waitForGitLocksToClear } from "./snapshot.js";
 
 const linkedLayoutSchema = z.object({ common: z.string(), admin: z.string() });
 type LinkedLayout = z.infer<typeof linkedLayoutSchema>;
@@ -405,6 +405,10 @@ export class GitBackupProject {
     const existingBackups = await this.listCheckout(this.directory);
     const matchesLayout = (item: GitBackup | undefined): item is GitBackup =>
       item !== undefined && item.linked?.common === linked?.common && item.linked?.admin === linked?.admin;
+
+    if (limitBytes !== undefined) {
+      await waitForGitLocksToClear(sources, signal);
+    }
 
     const measured = await inventory(sources, signal, { locks: "ignore" });
     if (limitBytes !== undefined && measured.bytes > limitBytes) throw new GitBackupTooLarge(measured.bytes);

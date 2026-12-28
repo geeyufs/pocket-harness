@@ -74,9 +74,10 @@ export class SessionStoreMutations {
 
   async saveLockedAsync(
     snapshotSession: StoredSession,
-    options?: { requireExisting?: boolean },
+    options?: { requireExisting?: boolean; writeSummary?: boolean },
   ): Promise<void> {
     const id = snapshotSession.id;
+    const writeSummary = options?.writeSummary !== false;
     let attachmentsStaged = false;
     try {
       const snapshotPath = this.rt.paths.snapshotPath(id);
@@ -105,7 +106,7 @@ export class SessionStoreMutations {
         }
         await this.rt.summaries.addSubagentIndexEntryAsync(snapshotSession.subagentParentSessionId, id);
         await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.rt.snapshotFsync, false);
-        await this.rt.summaries.rememberCommittedSaveAsync(id, snapshotSession, fingerprints, 0, generation, null);
+        await this.rt.summaries.rememberCommittedSaveAsync(id, snapshotSession, fingerprints, 0, generation, null, writeSummary);
         return;
       }
       let entry = this.rt.cache.get(id);
@@ -140,7 +141,8 @@ export class SessionStoreMutations {
       );
       if (diff === undefined) {
         markLastTranscriptEntryPersisted(snapshotSession.transcript);
-        if (entry.summarySignature !== currentSignature) {
+        if (writeSummary && entry.summarySignature !== currentSignature) {
+          entry.summaryDeferred = false;
           if (await this.rt.summaries.writeSummaryAsync(id, snapshotSession, currentSignature)) {
             entry.summarySignature = currentSignature;
           }
@@ -223,7 +225,15 @@ export class SessionStoreMutations {
           // The journal append already committed this save.
         }
       }
-      await this.rt.summaries.rememberCommittedSaveAsync(id, snapshotSession, nextFingerprints, committedRecords, generation, finalJournalStat);
+      await this.rt.summaries.rememberCommittedSaveAsync(
+        id,
+        snapshotSession,
+        nextFingerprints,
+        committedRecords,
+        generation,
+        finalJournalStat,
+        writeSummary,
+      );
     } finally {
       if (attachmentsStaged) {
         try { await this.rt.attachments.pruneAttachmentsAsync(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
@@ -261,7 +271,7 @@ export class SessionStoreMutations {
     }));
   }
 
-  async saveAsync(session: StoredSession, options?: { requireExisting?: boolean }): Promise<void> {
+  async saveAsync(session: StoredSession, options?: { requireExisting?: boolean; writeSummary?: boolean }): Promise<void> {
     if (!SESSION_ID_PATTERN.test(session.id)) {
       throw new Error(`Invalid session id: ${session.id}`);
     }

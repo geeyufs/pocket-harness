@@ -170,15 +170,15 @@ test("partial streamed text survives a blocked response and cancellation", async
   let turn;
   try {
     const session = await core.newSession(root);
-    turn = core.prompt(session, { text: "hello" }, { emit: async () => {} }, controller.signal);
+    let emitted = "";
+    turn = core.prompt(session, { text: "hello" }, {
+      emit: async (event) => { if (event.type === "message_delta") emitted += event.text; },
+    }, controller.signal);
     await received.promise;
-    let saved;
-    for (let i = 0; i < 150; i++) {
-      saved = await store.loadAsync(session.id);
-      if (saved.messages.some((m) => m.role === "assistant" && m.content === "partial answer")) break;
-      await delay(20);
-    }
-    assert.equal(saved.messages.at(-1).content, "partial answer");
+    for (let i = 0; i < 100 && emitted !== "partial answer"; i++) await delay(10);
+    assert.equal(emitted, "partial answer");
+    // No mid-stream disk write occurs while the response is still open.
+    assert.equal((await store.loadAsync(session.id)).messages.at(-1).content, "hello");
     controller.abort();
     assert.equal(await turn, "cancelled");
     assert.equal((await store.loadAsync(session.id)).messages.at(-1).content, "partial answer");
@@ -990,6 +990,76 @@ test("stopping a turn cancels its parallel background subagents and lists jobs w
     const childRuns = [...(session.subagents?.values() ?? [])].map((entry) => entry.runPromise);
     core.cancelBackgroundWork(session);
     await Promise.allSettled(childRuns);
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("streaming thoughts and text do not trigger mid-stream saves until the step finishes or is cancelled", async () => {
+  const root = tempDir("no-midstream-save-ws");
+  const dataDir = tempDir("no-midstream-save-data");
+  let mode = "complete";
+  const midStreamStarted = Promise.withResolvers();
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) { /* consume request */ }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (mode === "complete") {
+      for (let i = 0; i < 4; i++) {
+        response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: `thought-${i} ` }, finish_reason: null }] })}\n\n`);
+        await delay(220);
+      }
+      for (let i = 0; i < 4; i++) {
+        response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: `part-${i} ` }, finish_reason: null }] })}\n\n`);
+        await delay(280);
+      }
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      response.end("data: [DONE]\n\n");
+    } else {
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial before cancel" }, finish_reason: null }] })}\n\n`);
+      midStreamStarted.resolve();
+      await delay(5_000);
+      if (!response.destroyed) response.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const store = new SessionStore(dataDir);
+  let savesDuringStream = 0;
+  let streaming = false;
+  const realSave = store.saveAsync.bind(store);
+  store.saveAsync = (...args) => {
+    if (streaming) savesDuringStream += 1;
+    return realSave(...args);
+  };
+  const core = new HarnessCore(makeConfig(dataDir, `http://127.0.0.1:${server.address().port}/v1`), store);
+  try {
+    const session = await core.newSession(root);
+    const stop = await core.prompt(session, { text: "think then answer" }, {
+      emit(event) {
+        if (event.type === "thought_delta" || event.type === "message_delta") streaming = true;
+      },
+    }, new AbortController().signal);
+    streaming = false;
+    assert.equal(stop, "end_turn");
+    // Only the final end-of-turn save runs after streaming starts (no mid-stream or thought-only saves).
+    assert.equal(savesDuringStream, 1, `expected only 1 save after streaming began, saw ${savesDuringStream}`);
+    const saved = await store.loadAsync(session.id);
+    assert.equal(saved.messages.at(-1).content, "part-0 part-1 part-2 part-3 ");
+
+    // Mid-stream cancellation still persists the partial reply cleanly.
+    mode = "cancel";
+    const controller = new AbortController();
+    const cancelledTurn = core.prompt(session, { text: "cancel mid-stream" }, {
+      emit(event) {
+        if (event.type === "message_delta") controller.abort();
+      },
+    }, controller.signal);
+    await midStreamStarted.promise;
+    assert.equal(await cancelledTurn, "cancelled");
+    const afterCancel = await store.loadAsync(session.id);
+    assert.equal(afterCancel.messages.at(-1).content, "partial before cancel");
+  } finally {
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     removeDir(root);
     removeDir(dataDir);

@@ -772,7 +772,7 @@ export class SessionManager {
   async persistSessionAsync(
     session: AgentSession,
     host?: AgentHost,
-    options?: { requireExisting?: boolean },
+    options?: { requireExisting?: boolean; writeSummary?: boolean },
   ): Promise<void> {
     if (session.deleted === true) return;
     const tokenUsageAtStart = session.tokenUsage;

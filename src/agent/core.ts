@@ -213,7 +213,7 @@ export class HarnessCore {
     return this.rt.sessions.branchSessionAsync(source, title);
   }
 
-  persistSessionAsync(session: AgentSession, host?: AgentHost, options?: { requireExisting?: boolean }): Promise<void> {
+  persistSessionAsync(session: AgentSession, host?: AgentHost, options?: { requireExisting?: boolean; writeSummary?: boolean }): Promise<void> {
     return this.rt.sessions.persistSessionAsync(session, host, options);
   }
 

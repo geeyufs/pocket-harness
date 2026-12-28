@@ -1668,3 +1668,44 @@ test("a growing reply and late tool results do not rewrite a long session", asyn
     removeDir(dataDir);
   }
 });
+
+test("saveAsync with writeSummary: false defers summary file rewrites until a full save catches up", async () => {
+  const dataDir = tempDir("ph-defer-summary-");
+  try {
+    const store = new SessionStore(dataDir);
+    const base = {
+      id: "defer-summary-1",
+      cwd: dataDir,
+      additionalDirectories: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      title: "Initial",
+      messages: [{ role: "user", content: "hi" }],
+      transcript: [{ id: "u1", role: "user", text: "hi" }],
+    };
+    await store.saveAsync(base);
+    const summaryPath = path.join(dataDir, "sessions", `${base.id}.json.meta`);
+    const summaryBefore = fs.readFileSync(summaryPath, "utf8");
+
+    const updated = {
+      ...base,
+      updatedAt: "2026-01-01T00:00:05.000Z",
+      messages: [...base.messages, { role: "assistant", content: "working" }],
+      transcript: [...base.transcript, { id: "a1", role: "assistant", text: "working" }],
+    };
+    await store.saveAsync(updated, { writeSummary: false });
+    assert.equal(fs.readFileSync(summaryPath, "utf8"), summaryBefore, "summary file should not be rewritten during intermediate save");
+
+    // Listing/reading summary in-process uses the hot cache without rewriting the summary file on disk.
+    const listed = await store.getSummaryAsync(base.id);
+    assert.equal(listed.updatedAt, "2026-01-01T00:00:05.000Z");
+    assert.equal(fs.readFileSync(summaryPath, "utf8"), summaryBefore, "in-process summary read should not rewrite deferred summary file");
+
+    // Calling saveAsync with default writeSummary: true (even with identical session state) catches up the summary.
+    await store.saveAsync(updated);
+    const summaryAfter = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+    assert.equal(summaryAfter.updatedAt, "2026-01-01T00:00:05.000Z");
+  } finally {
+    removeDir(dataDir);
+  }
+});

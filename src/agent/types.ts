@@ -50,8 +50,6 @@ export const LIVE_OUTPUT_DELTA_CHARS = 64_000;
 
 export const LIVE_OUTPUT_INTERVAL_MS = 100;
 
-export const STREAM_CHECKPOINT_INTERVAL_MS = 750;
-
 export const MIN_COMPACTION_OUTPUT_TOKENS = 64;
 
 export function sliceTailChars(text: string, maxChars: number): string {

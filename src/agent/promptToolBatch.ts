@@ -457,7 +457,7 @@ export class PromptToolBatchManager {
           readCheckpointTimer = setTimeout(() => {
             readCheckpointTimer = undefined;
             readCheckpointDue = undefined;
-            readCheckpointSave = this.rt.core.persistSessionAsync(session, host).catch((error: unknown) => {
+            readCheckpointSave = this.rt.core.persistSessionAsync(session, host, { writeSummary: false }).catch((error: unknown) => {
               readCheckpointFailure = { error };
               batchController.abort();
             }).finally(() => {
@@ -515,7 +515,7 @@ export class PromptToolBatchManager {
                 continue;
               }
               try {
-                await this.rt.core.persistSessionAsync(session, host);
+                await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
               } catch (error) {
                 batchController.abort();
                 throw error;
@@ -602,7 +602,7 @@ export class PromptToolBatchManager {
         if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
         if (checkpointSkills !== undefined) session.messages.push(checkpointSkills);
         if (checkpointImages !== undefined) session.messages.push(checkpointImages);
-        await this.rt.core.persistSessionAsync(session, host);
+        await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
         if (checkpointImages !== undefined) session.messages.pop();
         if (checkpointSkills !== undefined) session.messages.pop();
         if (checkpointInstructions !== undefined) session.messages.pop();
@@ -633,7 +633,7 @@ export class PromptToolBatchManager {
     }
     const finalImages = imageMessage(returnedImages);
     if (finalImages !== undefined) session.messages.push(finalImages);
-    await this.rt.core.persistSessionAsync(session, host);
+    await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
     return cancelledDuringTools || signal.aborted;
   }
 }

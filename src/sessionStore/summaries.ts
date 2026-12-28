@@ -75,6 +75,15 @@ export class SessionStoreSummaries {
     knownFiles?: { hasSummary?: boolean },
   ): Promise<SessionSummary> {
     const signature = await this.rt.paths.fileSignatureAsync(id);
+    const cached = this.rt.cache.get(id);
+    if (
+      cached !== undefined &&
+      cached.signature === signature &&
+      cached.summaryDeferred === true &&
+      !(await this.snapshotStartsWithNulAsync(id))
+    ) {
+      return structuredClone(cached.meta) as unknown as SessionSummary;
+    }
     if (knownFiles?.hasSummary !== false) {
       try {
         const raw: unknown = JSON.parse(await fs.promises.readFile(this.rt.paths.summaryPath(id), "utf8"));
@@ -102,6 +111,7 @@ export class SessionStoreSummaries {
     journalRecords: number,
     generation: number,
     summarySignature?: string,
+    summaryDeferred?: boolean,
   ): void {
     this.rt.cache.delete(id);
     this.rt.cache.set(id, {
@@ -114,6 +124,7 @@ export class SessionStoreSummaries {
       },
       signature,
       ...(summarySignature === undefined ? {} : { summarySignature }),
+      ...(summaryDeferred === true ? { summaryDeferred: true } : {}),
       journalRecords,
       generation,
     });
@@ -146,11 +157,15 @@ export class SessionStoreSummaries {
     journalRecords: number,
     generation: number,
     knownJournalStat?: fs.Stats | null,
+    writeSummary = true,
   ): Promise<void> {
   markLastTranscriptEntryPersisted(session.transcript);
+    const previousSummarySignature = this.rt.cache.get(id)?.summarySignature;
     try {
       const signature = await this.rt.paths.fileSignatureAsync(id, knownJournalStat);
-      const summaryWritten = await this.writeSummaryAsync(id, session, signature);
+      const summarySignature = writeSummary
+        ? ((await this.writeSummaryAsync(id, session, signature)) ? signature : undefined)
+        : previousSummarySignature;
       this.remember(
         id,
         session,
@@ -158,10 +173,11 @@ export class SessionStoreSummaries {
         fingerprints,
         journalRecords,
         generation,
-        summaryWritten ? signature : undefined,
+        summarySignature,
+        !writeSummary,
       );
     } catch {
-      this.remember(id, session, "unavailable-after-commit", fingerprints, journalRecords, generation);
+      this.remember(id, session, "unavailable-after-commit", fingerprints, journalRecords, generation, previousSummarySignature, !writeSummary);
     }
   }
 

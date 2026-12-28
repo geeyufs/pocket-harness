@@ -196,6 +196,7 @@ export interface SessionCacheEntry {
   lastAttachmentIndex: Record<ArrayField, number>;
   signature: string;
   summarySignature?: string;
+  summaryDeferred?: boolean;
   journalRecords: number;
   generation: number;
 }

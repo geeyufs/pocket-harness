@@ -18,7 +18,7 @@ import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
 import { attachTrailingLiveStateFallback, beginCompactionTransaction, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
 import { renderImageSizeNotices } from "./oversizedImages.js";
-import { type AgentSession, STREAM_CHECKPOINT_INTERVAL_MS } from "./types.js";
+import type { AgentSession } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
 import { titleInput } from "./sessionTitles.js";
@@ -361,24 +361,6 @@ export class PromptRunner {
           ];
           let emittedOutput = false;
           let streamedText = "";
-          let checkpointTimer: NodeJS.Timeout | undefined;
-          let checkpointSave: Promise<void> | undefined;
-          let checkpointDirty = false;
-          const scheduleCheckpoint = () => {
-            checkpointDirty = true;
-            if (checkpointTimer !== undefined || checkpointSave !== undefined) return;
-            checkpointTimer = setTimeout(() => {
-              checkpointTimer = undefined;
-              checkpointDirty = false;
-              checkpointSave = this.rt.core.persistSessionAsync(session, host).catch(() => {
-                // The turn's final save still reports any persistent storage error.
-              }).finally(() => {
-                checkpointSave = undefined;
-                if (checkpointDirty) scheduleCheckpoint();
-              });
-            }, STREAM_CHECKPOINT_INTERVAL_MS);
-            checkpointTimer.unref();
-          };
           const modelStarted = performance.now();
           let firstDeltaMs: number | undefined;
           if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
@@ -403,12 +385,9 @@ export class PromptRunner {
                     if (firstText) session.providerResponseState = undefined;
                     session.messages[reply.messageIndex] = { role: "assistant", content: streamedText };
                     session.transcript[reply.transcriptIndex] = { id: stepId, role: "assistant", text: streamedText };
-                    if (firstText) await this.rt.core.persistSessionAsync(session, host);
-                    else scheduleCheckpoint();
                   }
                 } else {
                   await host.emit({ type: "thought_delta", messageId: thoughtId, text: delta.text });
-                  if (delta.text.length > 0) scheduleCheckpoint();
                 }
               },
             );
@@ -691,10 +670,6 @@ export class PromptRunner {
               target,
             );
             if (!reduced) throw error;
-          } finally {
-            checkpointDirty = false;
-            clearTimeout(checkpointTimer);
-            await checkpointSave;
           }
         }
         if (result === undefined) {
@@ -832,7 +807,7 @@ export class PromptRunner {
           break;
         }
 
-        await this.rt.core.persistSessionAsync(session, host);
+        await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
         const cancelled = await this.rt.promptToolBatch.executePromptToolBatch(
           session,
           host,
@@ -866,6 +841,15 @@ export class PromptRunner {
       try {
         // ACP v1 clients may reclaim the process as soon as the turn becomes idle.
         if (priorJobs !== undefined && stopReason !== "cancelled" && !signal.aborted) {
+          const pendingSubagents = [...turnSubagents].some((id) => session.subagents?.get(id)?.status === "running");
+          const pendingJobs = session.shellJobs.list().some(
+            (job) => !priorJobs.has(job.id) && !job.persistent && job.status === "running",
+          );
+          if (pendingSubagents || pendingJobs) {
+            await this.rt.core.persistSessionAsync(session, host, { writeSummary: false }).catch(() => {
+              // The final save at the end of cleanup reports any persistent storage error.
+            });
+          }
           for (const id of turnSubagents) {
             const entry = session.subagents?.get(id);
             if (entry !== undefined) await this.rt.subagentState.waitForManagedSubagent(entry, 0, signal);

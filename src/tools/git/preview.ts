@@ -5637,6 +5637,7 @@ export interface PendingGitPreview {
   shellKind: PreviewShellKind;
   background: boolean;
   persistent: boolean;
+  yieldMs?: number;
   stateFingerprint: string;
   probeSpec: ProbeSpec;
   createdAt: number;
@@ -5662,6 +5663,7 @@ export interface GitPreviewRequest {
   command: string;
   background: boolean;
   persistent: boolean;
+  yieldMs?: number;
   previewId?: string;
   notice?: string;
   shellKind?: PreviewShellKind;
@@ -5774,7 +5776,8 @@ export async function evaluateGitCommandPreview(
         existing.command !== request.command ||
         existing.shellKind !== effectiveShellKind ||
         existing.background !== request.background ||
-        existing.persistent !== request.persistent
+        existing.persistent !== request.persistent ||
+        existing.yieldMs !== request.yieldMs
       ) {
         staleOrInvalidNotice =
           "The provided preview_id does not match this exact command, working directory, session, or execution mode. Generated a fresh preview.";
@@ -5931,6 +5934,7 @@ export async function evaluateGitCommandPreview(
       shellKind: effectiveShellKind,
       background: request.background,
       persistent: request.persistent,
+      ...(request.yieldMs === undefined ? {} : { yieldMs: request.yieldMs }),
       stateFingerprint: analysis.snapshot.fingerprint,
       probeSpec: analysis.probeSpec,
       createdAt: Date.now(),
@@ -5983,6 +5987,7 @@ export async function evaluateGitCommandPreview(
         shellKind: effectiveShellKind,
         background: request.background,
         persistent: request.persistent,
+        ...(request.yieldMs === undefined ? {} : { yieldMs: request.yieldMs }),
         stateFingerprint: sha256(["skip-repo-probe", dir, String(outsideWorkspace)]),
         probeSpec: fallbackSpec,
         createdAt: Date.now(),

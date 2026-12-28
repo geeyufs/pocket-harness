@@ -26,12 +26,19 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
           },
           persistent: {
             type: "boolean",
-            description: "Only for background servers and watchers that should run indefinitely. Do not wait for them at turn end.",
+            description: "For background servers, watchers, or interactive jobs kept open across turns (with background: true or yield_ms). Do not wait for them at turn end.",
           },
           background: {
             type: "boolean",
             description:
-              "Start the command as a background job and return immediately. Runs without a timeout unless timeout_ms is specified. Use job_wait, job_output, job_kill, or job_list.",
+              "Start the command as a background job and return immediately. Runs without a timeout unless timeout_ms is specified. Use job_wait, job_output, job_input, job_kill, or job_list.",
+          },
+          yield_ms: {
+            type: "integer",
+            minimum: 500,
+            maximum: MAX_FOREGROUND_TIMEOUT_MS,
+            description:
+              "Wait up to this many milliseconds for the command to finish; if it is still running, automatically hand it off to a background job and return its job_id and output so far instead of timing out. Cannot be combined with background: true.",
           },
           preview_id: {
             type: "string",
@@ -105,11 +112,15 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "job_output",
       description:
-        "Read the current status, exit code, and output of a background shell job.",
+        "Read the current status, exit code, and output of a background shell job. Pass since_last_read: true to read only new output since your previous check.",
       parameters: {
         type: "object",
         properties: {
           job_id: { type: "string", description: "Background job id." },
+          since_last_read: {
+            type: "boolean",
+            description: "When true, return only new stdout/stderr produced since the previous job_output, job_wait, or handoff.",
+          },
         },
         required: ["job_id"],
         additionalProperties: false,
@@ -121,7 +132,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "job_wait",
       description:
-        "Wait for a background shell job to finish, up to timeout_ms, then return its status and output.",
+        "Wait for a background shell job to finish (or produce new output / match wait_for_pattern), up to timeout_ms, then return its status and output.",
       parameters: {
         type: "object",
         properties: {
@@ -131,6 +142,49 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
             minimum: 1000,
             maximum: MAX_FOREGROUND_TIMEOUT_MS,
             description: "Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000, max 1800000).",
+          },
+          wait_for_output: {
+            type: "boolean",
+            description: "Return as soon as the job produces any unread output or finishes.",
+          },
+          wait_for_pattern: {
+            type: "string",
+            maxLength: SHELL_OUTPUT_QUERY_MAX_CHARS,
+            description: "Return as soon as stdout or stderr contains this literal text (single line) or the job finishes.",
+          },
+          since_last_read: {
+            type: "boolean",
+            description: "When true, return only new stdout/stderr produced since the previous read or wait.",
+          },
+        },
+        required: ["job_id"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "job_input",
+      description:
+        "Send text input and/or EOF to a running background shell job's stdin. Optionally set wait_ms to wait briefly for the response and return the new output.",
+      parameters: {
+        type: "object",
+        properties: {
+          job_id: { type: "string", description: "Background job id." },
+          input: {
+            type: "string",
+            description: "Exact text to write to the job's stdin (include a trailing newline to press Enter).",
+          },
+          eof: {
+            type: "boolean",
+            description: "Close the job's stdin after writing input (if any).",
+          },
+          wait_ms: {
+            type: "integer",
+            minimum: 0,
+            maximum: 30_000,
+            description: "Optional milliseconds to wait for new output or job exit after sending input (0 to return immediately).",
           },
         },
         required: ["job_id"],

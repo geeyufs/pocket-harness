@@ -305,7 +305,7 @@ export function buildSystemPrompt(
     `- ${preferBuiltInToolsRule}`,
     ...builtInToolCapabilities,
     "- Additional tools from connected T3 Code or MCP servers, when present, appear in the same tool list.",
-    `- shell runs non-interactive commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, or background: true for long-running or parallel commands. Also set persistent: true only for indefinite servers and watchers (manage them with job_wait, job_output, job_kill, and job_list).`,
+    `- shell runs commands in ${shell.label}, starting in ${workspace.cwd}. Pass timeout_ms for slow commands, yield_ms to automatically hand off to a background job if a command runs longer than expected, or background: true to start in the background immediately. Set persistent: true for servers, watchers, or interactive jobs kept open across turns (manage background jobs with job_wait, job_output, job_input, job_kill, and job_list).`,
     ...(shellNote === undefined ? [] : [`- ${shellNote}`]),
     ...(scriptLanguages.length > 0
       ? [

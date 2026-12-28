@@ -2757,6 +2757,21 @@ test("compound preview resolves safe literal variables and allowlisted prefixes 
     });
     assert.equal(crossShellRetry.action, "preview");
     assert.match(crossShellRetry.output, /does not match/i);
+    const yieldMismatchRetry = await evaluateGitCommandPreview({
+      sessionId: "sess_compound",
+      workspace,
+      command: "git clean -fd",
+      background: false,
+      persistent: false,
+      yieldMs: 5000,
+      previewId: extractPreviewId(crossShellRetry.output),
+      shellKind: "powershell",
+      timeoutMs: 10_000,
+      signal,
+      store,
+    });
+    assert.equal(yieldMismatchRetry.action, "preview");
+    assert.match(yieldMismatchRetry.output, /does not match/i);
     fs.rmSync(path.join(root, "untracked.tmp"));
   } finally {
     removeDir(root);

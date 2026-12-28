@@ -455,7 +455,17 @@ export function describeToolCall(
       }
       const background = booleanArg(args, "background");
       const persistent = booleanArg(args, "persistent");
-      if (persistent && !background) throw new ToolInputError("persistent requires background: true.");
+      const yieldMs = integerArg(args, "yield_ms", {
+        optional: true,
+        min: 500,
+        max: MAX_FOREGROUND_TIMEOUT_MS,
+      });
+      if (background === true && yieldMs !== undefined) {
+        throw new ToolInputError("yield_ms cannot be combined with background: true.");
+      }
+      if (persistent && !background && yieldMs === undefined) {
+        throw new ToolInputError("persistent requires background: true or yield_ms.");
+      }
       const previewId = stringArg(args, "preview_id", { optional: true });
       if (previewId !== undefined && previewId.trim().length === 0) {
         throw new ToolInputError("Argument \"preview_id\" cannot be empty.");
@@ -469,6 +479,7 @@ export function describeToolCall(
           ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
           ...(persistent === undefined ? {} : { persistent }),
           ...(background === undefined ? {} : { background }),
+          ...(yieldMs === undefined ? {} : { yield_ms: yieldMs }),
           ...(previewId === undefined ? {} : { preview_id: previewId }),
         },
         requiresPermission: true,
@@ -541,11 +552,15 @@ export function describeToolCall(
     case "job_output": {
       const jobId = requiredString(args, "job_id");
       if (jobId.trim().length === 0) throw new ToolInputError("Argument \"job_id\" cannot be empty.");
+      const sinceLastRead = booleanArg(args, "since_last_read");
       return {
         name,
         title: `Read job ${jobId} output`,
         kind: "read",
-        rawInput: { job_id: jobId },
+        rawInput: {
+          job_id: jobId,
+          ...(sinceLastRead === undefined ? {} : { since_last_read: sinceLastRead }),
+        },
         requiresPermission: false,
       };
     }
@@ -553,12 +568,45 @@ export function describeToolCall(
       const jobId = requiredString(args, "job_id");
       if (jobId.trim().length === 0) throw new ToolInputError("Argument \"job_id\" cannot be empty.");
       const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: MAX_FOREGROUND_TIMEOUT_MS });
+      const waitForOutput = booleanArg(args, "wait_for_output");
+      const waitForPattern = stringArg(args, "wait_for_pattern", { optional: true });
+      const sinceLastRead = booleanArg(args, "since_last_read");
       return {
         name,
         title: `Wait for job ${jobId}`,
         kind: "execute",
-        rawInput: { job_id: jobId, ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }) },
+        rawInput: {
+          job_id: jobId,
+          ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+          ...(waitForOutput === undefined ? {} : { wait_for_output: waitForOutput }),
+          ...(waitForPattern === undefined ? {} : { wait_for_pattern: waitForPattern }),
+          ...(sinceLastRead === undefined ? {} : { since_last_read: sinceLastRead }),
+        },
         requiresPermission: false,
+      };
+    }
+    case "job_input": {
+      const jobId = requiredString(args, "job_id");
+      if (jobId.trim().length === 0) throw new ToolInputError("Argument \"job_id\" cannot be empty.");
+      const input = stringArg(args, "input", { optional: true });
+      const eof = booleanArg(args, "eof");
+      if (input === undefined && eof !== true) {
+        throw new ToolInputError('Provide "input" or set "eof": true.');
+      }
+      const waitMs = integerArg(args, "wait_ms", { optional: true, min: 0, max: 30_000 });
+      return {
+        name,
+        title: input !== undefined
+          ? `Send input to job ${jobId}: ${quotedPreview(input)}`
+          : `Close stdin (EOF) for job ${jobId}`,
+        kind: "execute",
+        rawInput: {
+          job_id: jobId,
+          ...(input === undefined ? {} : { input }),
+          ...(eof === undefined ? {} : { eof }),
+          ...(waitMs === undefined ? {} : { wait_ms: waitMs }),
+        },
+        requiresPermission: true,
       };
     }
     case "job_kill": {

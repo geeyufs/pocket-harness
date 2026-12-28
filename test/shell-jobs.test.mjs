@@ -1246,3 +1246,225 @@ test("shell reports stream diagnostics, accepts 30-minute foreground timeout, an
     removeDir(dataDir);
   }
 });
+
+test("shell yield_ms hands off slow commands, job_wait supports pattern/delta waits, and job_input sends interactive stdin and EOF", async () => {
+  const root = tempDir("yield-input-ws");
+  const dataDir = tempDir("yield-input-data");
+  const jobs = new ShellJobManager();
+  const shell = detectShell();
+  try {
+    const workspace = new Workspace(root);
+    const config = makeConfig(dataDir);
+    const signal = new AbortController().signal;
+    const ctx = { workspace, config, signal, jobs };
+    const nodeInline = (code) =>
+      shell.kind === "powershell"
+        ? `& '${process.execPath.replace(/'/g, "''")}' -e '${code.replace(/'/g, "''")}'`
+        : `'${process.execPath}' -e '${code.replace(/'/g, "'\\''")}'`;
+
+    // 1. Fast command finishes within yield_ms without handing off, is removed from job_list, and saves clipped output
+    const shellOutputDirectory = new SessionStore(dataDir).shellOutputDirectory("yield-fast");
+    const fast = await executeTool(
+      "shell",
+      { command: nodeInline("console.log('FAST_OK')"), yield_ms: 5000 },
+      { ...ctx, commandId: "cmd-yield-fast", shellOutputDirectory },
+    );
+    assert.equal(fast.isError, false);
+    assert.equal(fast.rawOutput.status, "completed");
+    assert.equal(fast.rawOutput.commandId, "cmd-yield-fast");
+    assert.equal(fast.rawOutput.handedOff, undefined);
+    assert.match(fast.output, /FAST_OK/);
+    assert.equal(jobs.list().length, 0, "fast yield_ms command should not accumulate in job_list");
+
+    const fastClipped = await executeTool(
+      "shell",
+      { command: nodeInline("process.stdout.write('YIELD_CLIP_HEAD\\n' + 'x'.repeat(260000))"), yield_ms: 5000 },
+      { ...ctx, commandId: "cmd-yield-clipped", shellOutputDirectory },
+    );
+    assert.equal(fastClipped.isError, false);
+    assert.match(fastClipped.rawOutput.output_id ?? "", /^[a-f0-9]{32}$/u);
+    assert.match(fastClipped.output, /Saved output ID:/);
+    assert.equal(jobs.list().length, 0);
+    const recoveredHead = await executeTool(
+      "shell_output",
+      { output_id: fastClipped.rawOutput.output_id, limit: 1 },
+      { ...ctx, shellOutputDirectory },
+    );
+    assert.equal(recoveredHead.rawOutput.lines[0], "1 | YIELD_CLIP_HEAD");
+
+    // Pre-cancelled commandSignal before yield_ms does not spawn the command
+    const preCancelled = new AbortController();
+    preCancelled.abort();
+    const markerFile = path.join(root, "should-not-exist.txt");
+    const preCancelRes = await executeTool(
+      "shell",
+      {
+        command: nodeInline(`require('node:fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')`),
+        yield_ms: 5000,
+      },
+      { ...ctx, commandId: "cmd-pre-cancelled", commandSignal: preCancelled.signal },
+    );
+    assert.equal(preCancelRes.isError, true);
+    assert.equal(preCancelRes.rawOutput.cancelled, true);
+    assert.equal(fs.existsSync(markerFile), false);
+    assert.equal(jobs.list().length, 0);
+
+    // 2. Invalid parameter combinations are rejected
+    const badCombo = await executeTool(
+      "shell",
+      { command: nodeInline("console.log('x')"), background: true, yield_ms: 1000 },
+      ctx,
+    );
+    assert.equal(badCombo.isError, true);
+    assert.match(badCombo.output, /yield_ms cannot be combined with background/);
+
+    const emptyInput = await executeTool("job_input", { job_id: "job_1" }, ctx);
+    assert.equal(emptyInput.isError, true);
+    assert.match(emptyInput.output, /Provide "input" or set "eof": true/);
+
+    // 3. Interactive process started via yield_ms hands off cleanly, waits for pattern, accepts input, returns delta, and closes on EOF
+    const replScript = path.join(root, "repl.mjs");
+    fs.writeFileSync(
+      replScript,
+      [
+        'import * as readline from "node:readline";',
+        'process.stdout.write("BOOTING\\n");',
+        'setTimeout(() => process.stdout.write("READY_FOR_INPUT\\n"), 900);',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  process.stdout.write("ECHO:" + line.trim().toUpperCase() + "\\n");',
+        '});',
+        'rl.on("close", () => {',
+        '  process.stdout.write("BYE_EOF\\n");',
+        '  process.exit(0);',
+        '});',
+      ].join("\n"),
+      "utf8",
+    );
+    const replCmd =
+      shell.kind === "powershell"
+        ? `& '${process.execPath.replace(/'/g, "''")}' '${replScript.replace(/'/g, "''")}'`
+        : `'${process.execPath}' '${replScript}'`;
+
+    const handedOff = await executeTool(
+      "shell",
+      { command: replCmd, yield_ms: 500 },
+      ctx,
+    );
+    assert.equal(handedOff.isError, false);
+    assert.equal(handedOff.rawOutput.status, "running");
+    assert.equal(handedOff.rawOutput.handedOff, true);
+    assert.equal(handedOff.rawOutput.stdinOpen, true);
+    const jobId = handedOff.rawOutput.job_id;
+    assert.ok(jobId);
+
+    // Wait for READY_FOR_INPUT pattern with since_last_read: true
+    const ready = await executeTool(
+      "job_wait",
+      { job_id: jobId, timeout_ms: 8000, wait_for_pattern: "READY_FOR_INPUT", since_last_read: true },
+      ctx,
+    );
+    assert.equal(ready.isError, false);
+    assert.equal(ready.rawOutput.patternMatched, true);
+    assert.equal(ready.rawOutput.since_last_read, true);
+    assert.match(ready.output, /wait result: matched pattern/);
+    assert.match(ready.rawOutput.stdout, /READY_FOR_INPUT/);
+
+    // Missing pattern timeout reports clear wait result in text
+    const missedPattern = await executeTool(
+      "job_wait",
+      { job_id: jobId, timeout_ms: 1000, wait_for_pattern: "NEVER_APPEARS", since_last_read: true },
+      ctx,
+    );
+    assert.equal(missedPattern.isError, false);
+    assert.equal(missedPattern.rawOutput.patternMatched, false);
+    assert.match(missedPattern.output, /wait result: pattern not matched before timeout/);
+
+    // Immediate delta read with no new output reports empty delta
+    const noNew = await executeTool(
+      "job_output",
+      { job_id: jobId, since_last_read: true },
+      ctx,
+    );
+    assert.equal(noNew.isError, false);
+    assert.equal(noNew.rawOutput.stdout, "");
+    assert.match(noNew.output, /\(no new output\)/);
+
+    // Send interactive line via job_input with wait_ms and receive only the new response
+    const replied = await executeTool(
+      "job_input",
+      { job_id: jobId, input: "hello world\n", wait_ms: 5000 },
+      ctx,
+    );
+    assert.equal(replied.isError, false);
+    assert.equal(replied.rawOutput.since_last_read, true);
+    assert.match(replied.rawOutput.stdout, /ECHO:HELLO WORLD/);
+    assert.doesNotMatch(replied.rawOutput.stdout, /READY_FOR_INPUT/);
+
+    // Close stdin with eof: true and wait for exit
+    const eofRes = await executeTool(
+      "job_input",
+      { job_id: jobId, eof: true, wait_ms: 5000 },
+      ctx,
+    );
+    assert.equal(eofRes.isError, false);
+    const finalWait = await executeTool(
+      "job_wait",
+      { job_id: jobId, timeout_ms: 5000 },
+      ctx,
+    );
+    assert.equal(finalWait.rawOutput.status, "completed");
+    assert.equal(finalWait.rawOutput.exitCode, 0);
+    assert.match(finalWait.rawOutput.stdout, /BYE_EOF/);
+
+    // Sending input to a finished job fails cleanly without consuming unread output
+    const unreadJob = jobs.start(nodeInline("console.log('KEEP_UNREAD_DELTA')"), 5000, root);
+    await jobs.wait(unreadJob.id, 5000, signal);
+    const failedInput = await executeTool(
+      "job_input",
+      { job_id: unreadJob.id, input: "too late\n", wait_ms: 1000 },
+      ctx,
+    );
+    assert.equal(failedInput.isError, true);
+    assert.match(failedInput.output, /is not running/);
+    const stillUnread = await executeTool(
+      "job_output",
+      { job_id: unreadJob.id, since_last_read: true },
+      ctx,
+    );
+    assert.match(stillUnread.rawOutput.stdout, /KEEP_UNREAD_DELTA/);
+
+    // 4. Aborting during yield_ms terminates the job and preserves partial output via AbortedToolResultError
+    const abortCtrl = new AbortController();
+    const abortPromise = executeTool(
+      "shell",
+      {
+        command: nodeInline("process.stdout.write('YIELD_PARTIAL\\n'); setInterval(() => {}, 1000);"),
+        yield_ms: 10_000,
+      },
+      {
+        workspace,
+        config,
+        signal: abortCtrl.signal,
+        jobs,
+        onOutput: (_stream, text) => {
+          if (text.includes("YIELD_PARTIAL")) abortCtrl.abort();
+        },
+      },
+    );
+    let abortErr;
+    try {
+      await abortPromise;
+      assert.fail("expected yield_ms shell call to reject with AbortError");
+    } catch (error) {
+      abortErr = error;
+    }
+    assert.equal(abortErr?.name, "AbortError");
+    assert.match(abortErr?.result?.output ?? "", /YIELD_PARTIAL/);
+    assert.match(abortErr?.result?.output ?? "", /Command cancelled and was terminated/);
+  } finally {
+    jobs.closeAll();
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});

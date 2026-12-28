@@ -10,7 +10,7 @@ import { toolSearchFiles } from "./search/files.js";
 import { toolGlob } from "./search/glob.js";
 import { PartialRollbackError } from "./edit/atomic.js";
 import { type PreparedEdit, prepareFileDeletion, prepareFileTransfer, toolEditBatch, toolEditFile, toolWriteFile } from "./edit/ops.js";
-import { toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput } from "./shell/jobs.js";
+import { toolJobInput, toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput } from "./shell/jobs.js";
 import { toolRunScript, toolShell } from "./shell/script.js";
 import { toolInspectGit } from "./git/inspect.js";
 import { toolWebFetch } from "./web/fetch.js";
@@ -67,6 +67,8 @@ export async function executeTool(
         return toolJobOutput(args, context);
       case "job_wait":
         return await toolJobWait(args, context);
+      case "job_input":
+        return await toolJobInput(args, context);
       case "job_kill":
         return toolJobKill(args, context);
       case "job_list":
@@ -402,6 +404,7 @@ export function toolKindForName(name: string): ToolKind {
     case "shell":
     case "run_snippet":
     case "job_wait":
+    case "job_input":
     case "job_kill":
       return "execute";
     case "shell_output":

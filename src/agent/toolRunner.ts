@@ -298,6 +298,7 @@ export class ToolRunnerManager {
         const command = typeof args.command === "string" ? args.command : "";
         const background = args.background === true;
         const persistent = args.persistent === true;
+        const yieldMs = typeof args.yield_ms === "number" ? args.yield_ms : undefined;
         const previewId = typeof args.preview_id === "string" ? args.preview_id.trim() : undefined;
         const previewOutcome = await evaluateGitCommandPreview({
           sessionId: session.id,
@@ -305,6 +306,7 @@ export class ToolRunnerManager {
           command,
           background,
           persistent,
+          ...(yieldMs === undefined ? {} : { yieldMs }),
           ...(previewId === undefined ? {} : { previewId }),
           timeoutMs: this.rt.context.configForSession(session).shellTimeoutMs,
           signal: permissionSignal,
@@ -465,6 +467,7 @@ export class ToolRunnerManager {
         const command = typeof args.command === "string" ? args.command : "";
         const background = args.background === true;
         const persistent = args.persistent === true;
+        const yieldMs = typeof args.yield_ms === "number" ? args.yield_ms : undefined;
         const timeoutMs = this.rt.context.configForSession(session).shellTimeoutMs;
         let staleAfterApproval = false;
         if (verifiedGitPreview !== undefined) {
@@ -485,6 +488,7 @@ export class ToolRunnerManager {
             command,
             background,
             persistent,
+            ...(yieldMs === undefined ? {} : { yieldMs }),
             ...(verifiedGitPreview === undefined
               ? {}
               : {

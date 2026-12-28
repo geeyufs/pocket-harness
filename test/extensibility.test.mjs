@@ -295,7 +295,7 @@ test("additional workspace roots load parent guidance once and discover only dee
   }
 });
 
-test("search_files and read_file load nested instructions cleanly in a separate message without trusting tool text or duplicating", async () => {
+test("search_files finds nested files and read_file loads their instructions separately from tool output", async () => {
   const root = tempDir("instruction-search");
   const data = tempDir("instruction-search-data");
   writeFile(root, "src/AGENTS.md", "Follow source rules.");
@@ -314,14 +314,17 @@ test("search_files and read_file load nested instructions cleanly in a separate 
     session.messages.push({ role: "tool", tool_call_id: "invalid-metadata", content: "old result", loadedInstructionPaths: 123 });
     const events = [];
     await core.prompt(session, { text: "find it" }, makeHost(events), new AbortController().signal);
-    const searchResult = model.calls[1].messages.find((m) => m.tool_call_id === "search");
-    assert.doesNotMatch(searchResult.content, /Follow source rules\./u);
+    const afterSearch = model.calls[1].messages;
+    const searchResult = afterSearch.find((m) => m.tool_call_id === "search");
+    assert.match(searchResult.content, /needle in the file/u);
+    assert.ok(!afterSearch.some((m) => messageText(m).includes("Follow source rules.")));
     const instructionMessages = session.messages.filter((m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.loadedInstructionPaths));
     assert.equal(instructionMessages.length, 1);
     assert.match(messageText(instructionMessages[0]), /Follow source rules\./u);
     assert.equal(instructionMessages[0].loadedInstructionPaths.length, 1);
-    // Subsequent read_file does not re-inject already-loaded nested instructions.
-    const readResult = model.calls[2].messages.find((m) => m.tool_call_id === "read");
+    const afterRead = model.calls[2].messages;
+    assert.match(messageText(afterRead.at(-1)), /Follow source rules\./u);
+    const readResult = afterRead.find((m) => m.tool_call_id === "read");
     assert.doesNotMatch(readResult.content, /Follow source rules\./u);
     const updates = events.filter((event) => event.type === "tool_call_update" && event.toolCallId === "read" && event.status === "completed");
     assert.equal(updates.length, 1);
@@ -333,7 +336,7 @@ test("search_files and read_file load nested instructions cleanly in a separate 
   }
 });
 
-test("large nested instruction files up to 512 KiB load intact without truncation on read_file and glob", async () => {
+test("large nested instruction files load intact on read_file and list_dir", async () => {
   const root = tempDir("instruction-budget-fairness");
   const data = tempDir("instruction-budget-fairness-data");
   writeFile(root, "a/AGENTS.md", "A".repeat(15000) + " END-PARENT");
@@ -345,7 +348,7 @@ test("large nested instruction files up to 512 KiB load intact without truncatio
     const user = lastUserText(body);
     const lastRealUser = body.messages.findLastIndex((m) => m.role === "user" && !messageText(m).startsWith("Instructions from:"));
     const results = body.messages.slice(lastRealUser + 1).filter((m) => m.role === "tool");
-    if (results.length === 0) return { toolCalls: [{ id: `${user}-first`, name: user === "direct" ? "read_file" : "glob", arguments: JSON.stringify(user === "direct" ? { path: "a/deep/file.txt" } : { pattern: "**/*.txt" }) }] };
+    if (results.length === 0) return { toolCalls: [{ id: `${user}-first`, name: user === "direct" ? "read_file" : "list_dir", arguments: JSON.stringify(user === "direct" ? { path: "a/deep/file.txt" } : { path: "b" }) }] };
     return { content: "done" };
   });
   try {
@@ -359,11 +362,11 @@ test("large nested instruction files up to 512 KiB load intact without truncatio
     assert.match(directInstruction, /short child rule/u);
     assert.doesNotMatch(directInstruction, /instructions truncated/u);
     const before = model.calls.length;
-    const broad = await core.newSession(root);
-    await core.prompt(broad, { text: "broad" }, makeHost([]), new AbortController().signal);
-    const broadInstruction = model.calls[before + 1].messages.at(-1).content;
-    assert.match(broadInstruction, /END-PARENT/u);
-    assert.match(broadInstruction, /END-B/u);
+    const listing = await core.newSession(root);
+    await core.prompt(listing, { text: "list" }, makeHost([]), new AbortController().signal);
+    const listingInstruction = model.calls[before + 1].messages.at(-1).content;
+    assert.match(listingInstruction, /END-B/u);
+    assert.doesNotMatch(listingInstruction, /END-PARENT|instructions truncated/u);
   } finally {
     await model.close();
     removeDir(root);
@@ -371,18 +374,25 @@ test("large nested instruction files up to 512 KiB load intact without truncatio
   }
 });
 
-test("glob delivers nested instructions cleanly in a separate message without modifying glob output", async () => {
+test("glob returns matching files without loading nested instructions from results or the search root", async () => {
   const root = tempDir("instruction-glob-reads");
   const data = tempDir("instruction-glob-reads-data");
   writeFile(root, "src/AGENTS.md", "source instructions");
   for (let i = 0; i < 5; i++) writeFile(root, `src/file${i}.txt`, "text");
-  const model = await startScriptedModel((body) => body.messages.some((m) => m.role === "tool") ? { content: "done" } : { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.txt" }) }] });
+  const model = await startScriptedModel((body) => {
+    const toolCount = body.messages.filter((m) => m.role === "tool").length;
+    if (toolCount === 0) return { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.txt" }) }] };
+    if (toolCount === 1) return { toolCalls: [{ id: "scoped", name: "glob", arguments: JSON.stringify({ path: "src", pattern: "*.nomatch" }) }] };
+    return { content: "done" };
+  });
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = await core.newSession(root);
     await core.prompt(session, { text: "glob" }, makeHost([]), new AbortController().signal);
-    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /source instructions/u);
-    assert.match(model.calls[1].messages.at(-1).content, /source instructions/u);
+    assert.match(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /file0\.txt/u);
+    const afterScopedGlob = model.calls[2].messages;
+    assert.match(afterScopedGlob.find((m) => m.tool_call_id === "scoped").content, /no files|no matches/iu);
+    assert.ok(!afterScopedGlob.some((m) => messageText(m).includes("source instructions")));
   } finally {
     await model.close();
     removeDir(root);
@@ -445,14 +455,14 @@ test("an oversized startup instruction is not repeatedly injected or used to def
   }
 });
 
-test("glob and read_file share nested instruction deduplication and pruning tool outputs preserves separate instruction messages", async () => {
-  const root = tempDir("instruction-glob");
-  const data = tempDir("instruction-glob-data");
+test("list_dir and read_file share nested instruction deduplication", async () => {
+  const root = tempDir("instruction-list-read");
+  const data = tempDir("instruction-list-read-data");
   writeFile(root, "src/AGENTS.md", "Source guidance. " + "x".repeat(1000));
   writeFile(root, "src/a.ts", "export {};");
   const model = await startScriptedModel((body) => {
     const toolCount = body.messages.filter((m) => m.role === "tool").length;
-    if (toolCount === 0) return { toolCalls: [{ id: "glob", name: "glob", arguments: JSON.stringify({ pattern: "**/*.ts" }) }] };
+    if (toolCount === 0) return { toolCalls: [{ id: "list", name: "list_dir", arguments: JSON.stringify({ path: "src" }) }] };
     if (toolCount === 1) return { toolCalls: [{ id: "read", name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) }] };
     return { content: "done" };
   });
@@ -460,7 +470,7 @@ test("glob and read_file share nested instruction deduplication and pruning tool
     const core = new HarnessCore(makeConfig(model.baseUrl, data), new SessionStore(data, { snapshotFsync: false }));
     const session = await core.newSession(root);
     await core.prompt(session, { text: "find files" }, makeHost([]), new AbortController().signal);
-    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "glob").content, /Source guidance/u);
+    assert.doesNotMatch(model.calls[1].messages.find((m) => m.tool_call_id === "list").content, /Source guidance/u);
     assert.match(model.calls[1].messages.at(-1).content, /Source guidance/u);
     const instructionMessages = session.messages.filter((m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.loadedInstructionPaths));
     assert.equal(instructionMessages.length, 1);

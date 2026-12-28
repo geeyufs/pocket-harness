@@ -116,7 +116,7 @@ export interface ToolDescriptor {
 export interface ToolResult {
   output: string;
   isError: boolean;
-  /** Workspace paths surfaced by a search, for instruction discovery. */
+  /** Workspace paths for skill discovery and, on reads and listings, instruction discovery. */
   instructionTargets?: string[];
   rawOutput?: unknown;
   acpContent?: ToolContent[];

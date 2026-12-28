@@ -236,10 +236,11 @@ export class PromptToolBatchManager {
     const enrichOutcome = (call: LlmToolCall, outcome: ToolCallOutcome) => {
       if (enrichedOutcomes.has(outcome)) return;
       enrichedOutcomes.add(outcome);
+      const readsPath = call.name === "read_file" || call.name === "list_dir";
       if (
         !outcome.cancelled &&
         outcome.instructionTargets !== undefined &&
-        ["read_file", "list_dir", "glob", "search_files"].includes(call.name)
+        (readsPath || call.name === "glob" || call.name === "search_files")
       ) {
         try {
           const targets: string[] = [];
@@ -247,7 +248,7 @@ export class PromptToolBatchManager {
           let directPath: string | undefined;
           let isFullReadRequested = false;
           let isFullReadOutput = false;
-          if (call.name === "read_file" || call.name === "list_dir") {
+          if (readsPath) {
             readArgs = parseToolArguments(call.arguments);
             directPath = typeof readArgs.path === "string" ? readArgs.path : undefined;
             targets.push(directPath ?? ".");
@@ -278,9 +279,11 @@ export class PromptToolBatchManager {
             isInstructionFilename(directPath) &&
             isFullReadRequested &&
             !isFullReadOutput;
-          const discovered = collectInstructions(targets, clippedDirectInstructionRead);
-          if (discovered.length > 0) {
-            outcome.discoveredInstructions = discovered;
+          if (readsPath) {
+            const discovered = collectInstructions(targets, clippedDirectInstructionRead);
+            if (discovered.length > 0) {
+              outcome.discoveredInstructions = discovered;
+            }
           }
           const discoveredSkills = collectSkills(targets);
           if (discoveredSkills.length > 0) {

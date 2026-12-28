@@ -1,7 +1,7 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import { sentRequestModel, type LlmToolCall } from "../llm.js";
-import { MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
+import { AbortedToolResultError, MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { runGitBackupAction } from "./gitBackupFlow.js";
@@ -546,6 +546,8 @@ export class ToolRunnerManager {
 
     let pendingOutput: Promise<void> = Promise.resolve();
     let checkpointWarning: string | undefined;
+    let completedResult: Awaited<ReturnType<typeof executeTool>> | undefined;
+    let emittedTerminalUpdate = false;
     // Clients replace a tool call's content on every update, so each one carries the recent output
     // so far. They are grouped because PowerShell writes one line at a time.
     let recentOutput = "";
@@ -671,7 +673,23 @@ export class ToolRunnerManager {
       });
       sendOutput();
       await pendingOutput;
-      throwIfAborted(signal);
+      completedResult = result;
+      if (signal.aborted) {
+        const extras = [beforeHook.output, checkpointWarning ?? "", "[Cancelled before post-tool hooks completed.]"]
+          .filter((entry) => entry.trim().length > 0)
+          .join("\n\n");
+        const preservedOutput = `${result.output}\n\n${extras}`;
+        emittedTerminalUpdate = true;
+        await host.emit({
+          type: "tool_call_update",
+          toolCallId: call.id,
+          status: result.isError ? "failed" : "completed",
+          content: textUpdate(preservedOutput),
+          rawOutput: result.rawOutput ?? { output: preservedOutput },
+          ...(locations === undefined ? {} : { locations }),
+        });
+        throw new CancelledWithOutputError(preservedOutput);
+      }
       const skillOutputLength = descriptor.name === "skill" && !result.isError ? result.output.length : undefined;
       const afterHook = await this.rt.extensions.runHooks(
         session,
@@ -767,15 +785,72 @@ export class ToolRunnerManager {
       if (isForegroundCommand && session.shellJobs.listForegroundIds().includes(call.id)) {
         session.shellJobs.finishForeground(call.id, signal.aborted ? "cancelled" : "failed");
       }
+      if (emittedTerminalUpdate && error instanceof CancelledWithOutputError) {
+        throw error;
+      }
       if (signal.aborted) {
+        if (completedResult !== undefined) {
+          const extras = [beforeHook.output, checkpointWarning ?? "", "[afterTool hook cancelled]"]
+            .filter((entry) => entry.trim().length > 0)
+            .join("\n\n");
+          const preservedOutput = `${completedResult.output}\n\n${extras}`;
+          emittedTerminalUpdate = true;
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: completedResult.isError ? "failed" : "completed",
+            content: textUpdate(preservedOutput),
+            rawOutput: completedResult.rawOutput ?? { output: preservedOutput },
+            ...(locations === undefined ? {} : { locations }),
+          });
+          throw new CancelledWithOutputError(preservedOutput);
+        }
+        if (error instanceof AbortedToolResultError) {
+          const preserved = error.result;
+          const extras = [beforeHook.output, checkpointWarning ?? ""]
+            .filter((entry) => entry.trim().length > 0)
+            .join("\n\n");
+          const finalOutput = extras.length > 0 ? `${preserved.output}\n\n${extras}` : preserved.output;
+          const finalResult =
+            extras.length > 0
+              ? {
+                  ...preserved,
+                  output: finalOutput,
+                  acpContent:
+                    preserved.acpContent === undefined
+                      ? undefined
+                      : [...preserved.acpContent, { type: "content" as const, content: { type: "text" as const, text: extras } }],
+                }
+              : preserved;
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: finalResult.isError ? "failed" : "completed",
+            content: toolResultForAcp(finalResult),
+            rawOutput: finalResult.rawOutput ?? { output: finalOutput },
+            ...(locations === undefined ? {} : { locations }),
+          });
+          throw new CancelledWithOutputError(finalOutput);
+        }
         const detailedAbort =
           error instanceof PartialRollbackError ||
           (isAbortError(error) && error.message.length > 0 && error.message !== "Aborted");
+        const cancelNote = detailedAbort ? `Cancelled. ${error.message}` : "Cancelled.";
+        if (recentOutput.trim().length > 0) {
+          const preservedOutput = `${recentOutput}\n\n${cancelNote}`;
+          await host.emit({
+            type: "tool_call_update",
+            toolCallId: call.id,
+            status: "failed",
+            content: textUpdate(preservedOutput),
+          });
+          throw new CancelledWithOutputError(preservedOutput);
+        }
         await host.emit({
           type: "tool_call_update",
           toolCallId: call.id,
           status: "failed",
-          content: textUpdate(detailedAbort ? `Cancelled. ${error.message}` : "Cancelled."),
+          content: textUpdate(cancelNote),
         });
         throw abortError(detailedAbort ? error.message : "Aborted");
       }

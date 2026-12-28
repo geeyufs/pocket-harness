@@ -75,6 +75,17 @@ export function decodeChunk(decoder: StringDecoder, chunk: Buffer | string): str
   return typeof chunk === "string" ? chunk : decoder.write(chunk);
 }
 
+export class AbortedToolResultError extends Error {
+  override readonly name = "AbortError";
+
+  constructor(
+    readonly result: ToolResult,
+    message = "Aborted",
+  ) {
+    super(message);
+  }
+}
+
 export class ToolInputError extends Error {
   override readonly name = "ToolInputError";
 }

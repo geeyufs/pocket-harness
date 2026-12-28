@@ -651,3 +651,269 @@ test("cancelling a foreground command while permission is pending emits a single
   assert.equal(failedUpdates[0].rawOutput?.status, "cancelled");
   assert.equal(failedUpdates[0].rawOutput?.cancelled, true);
 });
+
+test("stopping a turn preserves partial shell output and saved output log in UI updates and conversation history", async (t) => {
+  const root = tempDir("turn-stop-output");
+  const dataDir = tempDir("turn-stop-output-data");
+  let requestCount = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      requestCount += 1;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (requestCount === 1) {
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "call_turn_stop",
+                type: "function",
+                function: {
+                  name: "shell",
+                  arguments: JSON.stringify({
+                    command: nodeCmd(
+                      "process.stdout.write('STEP_1_DONE\\n' + 'z'.repeat(18000) + '\\nMIDDLE_MARKER_XYZ\\n' + 'z'.repeat(18000) + '\\nSTEP_2_STARTED\\n'); process.stderr.write('WARN_LINE\\n'); setInterval(() => {}, 1000);",
+                    ),
+                    timeout_ms: 30_000,
+                  }),
+                },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+        })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({
+          choices: [{ delta: { content: "Should not run after stop." }, finish_reason: "stop" }],
+        })}\n\n`);
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+    removeDir(dataDir);
+  });
+
+  const store = new SessionStore(dataDir);
+  const core = new HarnessCore(makeConfig(dataDir, { baseUrl }), store);
+  const session = await core.newSession(root);
+  const controller = new AbortController();
+  const events = [];
+  const host = {
+    emit(event) {
+      events.push(event);
+      if (
+        event.type === "tool_call_update" &&
+        event.toolCallId === "call_turn_stop" &&
+        event.status === "in_progress" &&
+        JSON.stringify(event.content ?? "").includes("STEP_2_STARTED")
+      ) {
+        controller.abort();
+      }
+    },
+    async requestPermission() {
+      return "allow";
+    },
+  };
+
+  const stopReason = await core.prompt(session, { text: "run long command" }, host, controller.signal);
+  assert.equal(stopReason, "cancelled");
+
+  // Exactly one terminal update is emitted, and it preserves partial stdout/stderr and saved output ID
+  const terminalUpdates = events.filter(
+    (e) =>
+      e.type === "tool_call_update" &&
+      e.toolCallId === "call_turn_stop" &&
+      (e.status === "failed" || e.status === "completed"),
+  );
+  assert.equal(terminalUpdates.length, 1, "expected exactly one terminal tool_call_update");
+  const terminal = terminalUpdates.at(-1);
+  const terminalText = terminal.content?.[0]?.content?.text ?? "";
+  assert.match(terminalText, /status: cancelled/);
+  assert.match(terminalText, /STEP_1_DONE/);
+  assert.match(terminalText, /STEP_2_STARTED/);
+  assert.match(terminalText, /WARN_LINE/);
+  assert.match(terminalText, /Saved output ID:/);
+  const outputId = terminal.rawOutput?.output_id;
+  assert.match(outputId, /^[a-f0-9]{32}$/u);
+
+  // Conversation history preserves the same partial output and saved output ID for the next turn
+  const toolMsg = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_turn_stop");
+  assert.ok(toolMsg, "expected tool message saved in session history");
+  assert.equal(typeof toolMsg.content, "string");
+  assert.match(toolMsg.content, /status: cancelled/);
+  assert.match(toolMsg.content, /STEP_1_DONE/);
+  assert.match(toolMsg.content, /STEP_2_STARTED/);
+  assert.match(toolMsg.content, /WARN_LINE/);
+  assert.match(toolMsg.content, new RegExp(`Saved output ID: ${outputId}`));
+
+  // The saved output log is complete and readable via shell_output (including clipped middle and stderr)
+  const outputCtx = {
+    workspace: new Workspace(root),
+    config: makeConfig(dataDir),
+    signal: new AbortController().signal,
+    shellOutputDirectory: store.shellOutputDirectory(session.id),
+  };
+  const recoveredStart = await executeTool("shell_output", { output_id: outputId, limit: 3 }, outputCtx);
+  assert.equal(recoveredStart.isError, false);
+  assert.equal(recoveredStart.rawOutput.lines[0], "1 | STEP_1_DONE");
+
+  const recoveredMiddle = await executeTool(
+    "shell_output",
+    { output_id: outputId, query: "MIDDLE_MARKER_XYZ" },
+    outputCtx,
+  );
+  assert.equal(recoveredMiddle.isError, false);
+  assert.ok(
+    recoveredMiddle.rawOutput.lines.some((line) => line.includes("MIDDLE_MARKER_XYZ")),
+    "expected clipped middle marker to be searchable in saved stdout log",
+  );
+
+  const recoveredStderr = await executeTool(
+    "shell_output",
+    { output_id: outputId, stream: "stderr", limit: 3 },
+    outputCtx,
+  );
+  assert.equal(recoveredStderr.isError, false);
+  assert.equal(recoveredStderr.rawOutput.lines[0], "1 | WARN_LINE");
+});
+
+test("combined stdout + stderr exceeding ACP text cap still saves a searchable shell output log", async (t) => {
+  const root = tempDir("combined-cap");
+  const dataDir = tempDir("combined-cap-data");
+  t.after(() => {
+    removeDir(root);
+    removeDir(dataDir);
+  });
+  const store = new SessionStore(dataDir);
+  const shellOutputDirectory = store.shellOutputDirectory("combined");
+  const result = await executeTool(
+    "shell",
+    {
+      command: nodeCmd(
+        "process.stdout.write('OUT_HEAD\\n' + 'a'.repeat(13000) + '\\n'); process.stderr.write('ERR_HEAD\\n' + 'b'.repeat(13000) + '\\n');",
+      ),
+    },
+    {
+      workspace: new Workspace(root),
+      config: makeConfig(dataDir),
+      signal: new AbortController().signal,
+      shellOutputDirectory,
+    },
+  );
+  assert.equal(result.isError, false);
+  assert.match(result.rawOutput?.output_id ?? "", /^[a-f0-9]{32}$/u);
+});
+
+test("stopping while post-execution progress flushes emits a single terminal update with full result and output_id", async (t) => {
+  const root = tempDir("post-exec-stop");
+  const dataDir = tempDir("post-exec-stop-data");
+  let requestCount = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      requestCount += 1;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (requestCount === 1) {
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "call_post_exec_stop",
+                type: "function",
+                function: {
+                  name: "shell",
+                  arguments: JSON.stringify({
+                    command: nodeCmd(
+                      "process.stdout.write('FAST_DONE_HEAD\\n' + 'q'.repeat(25000) + '\\nFAST_DONE_TAIL\\n');",
+                    ),
+                    timeout_ms: 15_000,
+                  }),
+                },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+        })}\n\n`);
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+    removeDir(dataDir);
+  });
+
+  const store = new SessionStore(dataDir);
+  const core = new HarnessCore(makeConfig(dataDir, { baseUrl }), store);
+  const session = await core.newSession(root);
+  const controller = new AbortController();
+  const events = [];
+  let abortedDuringFlush = false;
+  const host = {
+    async emit(event) {
+      events.push(event);
+      if (
+        !abortedDuringFlush &&
+        event.type === "tool_call_update" &&
+        event.toolCallId === "call_post_exec_stop" &&
+        event.status === "in_progress" &&
+        event.rawOutput?.delta !== undefined
+      ) {
+        // Delay the live progress flush briefly so the fast child finishes first, then abort.
+        await delay(400);
+        abortedDuringFlush = true;
+        controller.abort();
+      }
+    },
+    async requestPermission() {
+      return "allow";
+    },
+  };
+
+  const stopReason = await core.prompt(session, { text: "run fast clipped command" }, host, controller.signal);
+  assert.equal(stopReason, "cancelled");
+
+  const terminalUpdates = events.filter(
+    (e) =>
+      e.type === "tool_call_update" &&
+      e.toolCallId === "call_post_exec_stop" &&
+      (e.status === "failed" || e.status === "completed"),
+  );
+  assert.equal(terminalUpdates.length, 1, "expected exactly one terminal update without a second overwrite");
+  const terminal = terminalUpdates[0];
+  assert.equal(terminal.status, "completed");
+  assert.match(terminal.rawOutput?.output_id ?? "", /^[a-f0-9]{32}$/u);
+  const terminalText = terminal.content?.[0]?.content?.text ?? "";
+  assert.match(terminalText, /FAST_DONE_HEAD/);
+  assert.match(terminalText, /FAST_DONE_TAIL/);
+  assert.match(terminalText, /Saved output ID:/);
+
+  const toolMsg = session.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_post_exec_stop");
+  assert.ok(toolMsg);
+  assert.match(toolMsg.content, /FAST_DONE_HEAD/);
+  assert.match(toolMsg.content, new RegExp(`Saved output ID: ${terminal.rawOutput.output_id}`));
+});

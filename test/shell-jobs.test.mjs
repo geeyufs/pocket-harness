@@ -537,7 +537,7 @@ test("saved shell output caps each stream separately and reports omitted bytes a
   }
 });
 
-test("foreground capture discards cancelled output and publishes captured output on timeout", async () => {
+test("foreground capture publishes captured output on cancellation and timeout", async () => {
   const workspace = tempDir("saved-shell-stop-ws");
   const dataDir = tempDir("saved-shell-stop-data");
   try {
@@ -549,15 +549,30 @@ test("foreground capture discards cancelled output and publishes captured output
     const context = { workspace: new Workspace(workspace), config: makeConfig(dataDir) };
     const controller = new AbortController();
     const cancelledDirectory = store.shellOutputDirectory("cancelled");
-    await assert.rejects(executeTool("run_snippet", { ...args, timeout_ms: 10_000 }, {
-      ...context,
-      signal: controller.signal,
-      shellOutputDirectory: cancelledDirectory,
-      onOutput: () => {
-        if (fs.existsSync(cancelledDirectory)) controller.abort();
-      },
-    }), { name: "AbortError" });
-    assert.deepEqual(fs.readdirSync(cancelledDirectory), []);
+    let caughtError;
+    try {
+      await executeTool("run_snippet", { ...args, timeout_ms: 10_000 }, {
+        ...context,
+        signal: controller.signal,
+        shellOutputDirectory: cancelledDirectory,
+        onOutput: () => {
+          if (fs.existsSync(cancelledDirectory)) controller.abort();
+        },
+      });
+      assert.fail("expected run_snippet to reject with AbortError on cancellation");
+    } catch (error) {
+      caughtError = error;
+    }
+    assert.equal(caughtError?.name, "AbortError");
+    assert.equal(caughtError?.result?.rawOutput?.cancelled, true);
+    assert.match(caughtError?.result?.rawOutput?.output_id, /^[a-f0-9]{32}$/u);
+    assert.match(caughtError?.result?.output, /Saved output ID:/u);
+    const recoveredCancel = await executeTool(
+      "shell_output",
+      { output_id: caughtError.result.rawOutput.output_id, limit: 1 },
+      { ...context, signal: new AbortController().signal, shellOutputDirectory: cancelledDirectory },
+    );
+    assert.deepEqual(recoveredCancel.rawOutput.lines, ["1 | before stop"]);
 
     const timedOutContext = {
       ...context,

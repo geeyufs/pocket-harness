@@ -1,5 +1,5 @@
 export { detectShell, detectScriptRuntime, listAvailableScriptLanguages } from "./shell.js";
-export { MAX_MODEL_OUTPUT_CHARS, MAX_ACP_TEXT_CHARS, MAX_SEARCH_VISITED_FILES, DEFAULT_SEARCH_TIME_BUDGET_MS, ToolInputError, parseAskUserArgs, truncateMiddle } from "./tools/common.js";
+export { MAX_MODEL_OUTPUT_CHARS, MAX_ACP_TEXT_CHARS, MAX_SEARCH_VISITED_FILES, DEFAULT_SEARCH_TIME_BUDGET_MS, AbortedToolResultError, ToolInputError, parseAskUserArgs, truncateMiddle } from "./tools/common.js";
 export type { AskUserArgs } from "./tools/common.js";
 export { TOOL_DEFINITIONS } from "./tools/definitions.js";
 export { describeToolCall } from "./tools/describe.js";

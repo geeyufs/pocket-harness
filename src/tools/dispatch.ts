@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { abortError, throwIfAborted } from "../abort.js";
 import { canonicalSkillPathKey, downloadRemoteSkill, isCachedRemoteSkillPath, isSkillCatalogUrl, isTopLevelSkillPath, loadSkill, loadSkillsByPaths, parseSkillFile, remoteSkillCacheDir, skillPathKey } from "../extensibility.js";
 import type { ToolContext, ToolContent, ToolKind, ToolResult } from "../types.js";
-import { boundRawOutputText, errorMessage, parseArguments, readError, requiredString, stringArg, textContent, ToolInputError } from "./common.js";
+import { AbortedToolResultError, boundRawOutputText, errorMessage, parseArguments, readError, requiredString, stringArg, textContent, ToolInputError } from "./common.js";
 import { toolApplyPatch } from "./edit/patch.js";
 import { toolReadFile } from "./read/file.js";
 import { toolListDir } from "./read/listDir.js";
@@ -355,6 +355,9 @@ export async function executeTool(
     }
   } catch (error) {
     if (context.signal.aborted) {
+      if (error instanceof AbortedToolResultError) {
+        throw error;
+      }
       if (error instanceof PartialRollbackError) {
         throw abortError(error.message);
       }

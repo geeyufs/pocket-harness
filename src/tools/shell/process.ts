@@ -9,7 +9,7 @@ import { registerProjectWork } from "../../recycleBin/activity.js";
 import { SCRIPT_LANGUAGES, detectShell, windowsSystem32Path, type ScriptLanguage } from "../../shell.js";
 import { SHELL_OUTPUT_LIMIT_MIB, SHELL_PREVIEW_STREAM_CHARS, ShellOutputCapture } from "../../shellOutput.js";
 import type { ToolContext, ToolResult } from "../../types.js";
-import { decodeChunk, MAX_MODEL_OUTPUT_CHARS, requiredString, ToolInputError, truncateMiddle } from "../common.js";
+import { decodeChunk, MAX_ACP_TEXT_CHARS, MAX_MODEL_OUTPUT_CHARS, requiredString, ToolInputError, truncateMiddle } from "../common.js";
 import type { ForegroundCancelResult, ForegroundCommandStatus } from "./jobs.js";
 
 // Uses PowerShell's Continue mode and inspects the error stream so warnings,
@@ -312,6 +312,7 @@ export async function runChildProcess(
     let abortFallback: NodeJS.Timeout | undefined;
     let timeoutFallback: NodeJS.Timeout | undefined;
     let captureFallback: NodeJS.Timeout | undefined;
+    let captureDeadlineShortened = false;
     let giveUpCapture: (() => void) | undefined;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
@@ -351,7 +352,10 @@ export async function runChildProcess(
       const stderrText = stderrTruncated ? cleanStderr.slice(-SHELL_PREVIEW_STREAM_CHARS) : truncateMiddle(cleanStderr, SHELL_PREVIEW_STREAM_CHARS);
       const stdoutDisplayTruncated = stdoutTruncated || cleanStdout.length > SHELL_PREVIEW_STREAM_CHARS;
       const stderrDisplayTruncated = stderrTruncated || cleanStderr.length > SHELL_PREVIEW_STREAM_CHARS;
-      const clipped = stdoutDisplayTruncated || stderrDisplayTruncated;
+      const clipped =
+        stdoutDisplayTruncated ||
+        stderrDisplayTruncated ||
+        cleanStdout.length + cleanStderr.length > MAX_ACP_TEXT_CHARS - 1_000;
       const lines: string[] = [];
       if (timedOut) {
         lines.push(
@@ -383,7 +387,7 @@ export async function runChildProcess(
         : "";
       const note = saved !== undefined
         ? `\nSaved output ID: ${saved.id}. Use shell_output with this output_id to search or read stdout or stderr.${savedTruncation}`
-        : capture !== undefined && clipped && !aborted ? "\nThe clipped shell output could not be saved." : "";
+        : capture !== undefined && clipped ? "\nThe clipped shell output could not be saved." : "";
       const output = `${truncateMiddle(lines.join("\n"), MAX_MODEL_OUTPUT_CHARS - note.length)}${note}`;
       const isError = status !== "completed";
       return {
@@ -438,10 +442,20 @@ export async function runChildProcess(
     }, timeoutMs);
 
     const onAbort = () => {
-      if (completing || settled) return;
+      if (settled) return;
+      if (completing) {
+        if (!captureDeadlineShortened && giveUpCapture !== undefined) {
+          captureDeadlineShortened = true;
+          if (captureFallback !== undefined) clearTimeout(captureFallback);
+          captureFallback = setTimeout(giveUpCapture, 500);
+          captureFallback.unref?.();
+        }
+        return;
+      }
+      // Preserve any output already buffered in the pipes before stopping reads.
+      drainBufferedPipes();
       aborted = true;
       clearTimeout(timer);
-      void capture?.discard();
       if (child.exitCode === null && child.signalCode === null) {
         terminateProcessTree(child.pid);
       } else if (process.platform !== "win32") {
@@ -520,7 +534,7 @@ export async function runChildProcess(
 
     const appendClean = (stream: "stdout" | "stderr", clean: string): Promise<void> | undefined => {
       if (settled || clean.length === 0) return;
-      const write = !aborted ? capture?.append(stream, clean) : undefined;
+      const write = capture?.append(stream, clean);
       if (stream === "stdout") {
         if (!isCancelled() && !timedOut) context.onOutput?.("stdout", clean);
         stdout += clean;
@@ -569,7 +583,8 @@ export async function runChildProcess(
         child.stdout?.destroy();
         child.stderr?.destroy();
       }
-      const preserveCaptureOnUnconfirmedCancel = terminationUnconfirmed && commandCancelled && !aborted && capture !== undefined;
+      const preserveCaptureOnUnconfirmedCancel =
+        terminationUnconfirmed && (commandCancelled || aborted) && capture !== undefined;
       if ((terminationUnconfirmed && !preserveCaptureOnUnconfirmedCancel) || capture === undefined) {
         if (terminationUnconfirmed) void capture?.discard();
         const built = buildResult(code, closeSignal, terminationUnconfirmed);
@@ -582,11 +597,18 @@ export async function runChildProcess(
         const built = buildResult(code, closeSignal, terminationUnconfirmed);
         finish(built.result, built.status);
       };
-      captureFallback = setTimeout(giveUpCapture, preserveCaptureOnUnconfirmedCancel ? 500 : shutdownGraceMs);
+      captureFallback = setTimeout(
+        giveUpCapture,
+        preserveCaptureOnUnconfirmedCancel || aborted || context.signal.aborted ? 500 : shutdownGraceMs,
+      );
+      captureFallback.unref?.();
+      const cleanStdoutLen = stripAnsi(stdout).length;
+      const cleanStderrLen = stripAnsi(stderr).length;
       const clipped = stdoutTruncated || stderrTruncated ||
-        stripAnsi(stdout).length > SHELL_PREVIEW_STREAM_CHARS ||
-        stripAnsi(stderr).length > SHELL_PREVIEW_STREAM_CHARS;
-      const saved = await capture.finish(clipped, AbortSignal.any([context.signal, captureDeadline.signal]));
+        cleanStdoutLen > SHELL_PREVIEW_STREAM_CHARS ||
+        cleanStderrLen > SHELL_PREVIEW_STREAM_CHARS ||
+        cleanStdoutLen + cleanStderrLen > MAX_ACP_TEXT_CHARS - 1_000;
+      const saved = await capture.finish(clipped, captureDeadline.signal);
       if (!settled) {
         const built = buildResult(code, closeSignal, terminationUnconfirmed, saved);
         finish(built.result, built.status);
@@ -601,8 +623,9 @@ export async function runChildProcess(
       const drain = (): void => {
         if (writing || settled || completing) return;
         for (let chunk: Buffer | string | null; (chunk = pipe.read()) !== null;) {
-          // A detached child can keep writing after cancellation or timeout.
-          if (isCancelled() || timedOut) continue;
+          // A detached child can keep writing after timeout; on cancel, keep draining
+          // buffered pipe bytes until process exit or abortFallback closes the pipes.
+          if (timedOut) continue;
           const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.byteLength;
           if (stream === "stdout") stdoutBytes += bytes;
           else stderrBytes += bytes;

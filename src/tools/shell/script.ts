@@ -6,7 +6,7 @@ import { registerProjectWork } from "../../recycleBin/activity.js";
 import { detectScriptRuntime, isWindowsFullyQualifiedPath, listAvailableScriptLanguages, type ScriptLanguage } from "../../shell.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import type { Workspace } from "../../workspace.js";
-import { booleanArg, integerArg, MAX_FOREGROUND_TIMEOUT_MS, MAX_SCRIPT_CONTENT_CHARS, requiredString, stringArg, textContent, ToolInputError } from "../common.js";
+import { AbortedToolResultError, booleanArg, integerArg, MAX_FOREGROUND_TIMEOUT_MS, MAX_SCRIPT_CONTENT_CHARS, requiredString, stringArg, textContent, ToolInputError } from "../common.js";
 import { parseScriptLanguageArg, runChildProcess, runShellCommand, prependEnvPathList } from "./process.js";
 import { MAX_BACKGROUND_JOB_TIMEOUT_MS } from "./jobs.js";
 
@@ -253,7 +253,6 @@ export async function toolRunScript(args: Record<string, unknown>, context: Tool
       runtime.label,
       extraEnv,
     );
-    throwIfAborted(context.signal);
     const rawOutput =
       result.rawOutput !== null && typeof result.rawOutput === "object" && !Array.isArray(result.rawOutput)
         ? {
@@ -263,11 +262,15 @@ export async function toolRunScript(args: Record<string, unknown>, context: Tool
             path: filePath,
           }
         : { language: runtime.language, runtime: runtime.label, path: filePath };
-    return {
+    const finalResult: ToolResult = {
       ...result,
       rawOutput,
       ...(result.acpContent === undefined ? { acpContent: textContent(result.output) } : {}),
     };
+    if (context.signal.aborted) {
+      throw new AbortedToolResultError(finalResult);
+    }
+    return finalResult;
   }
 
   const snippet = content!;
@@ -297,16 +300,19 @@ export async function toolRunScript(args: Record<string, unknown>, context: Tool
       runtime.label,
       buildScriptExtraEnv(language, context.workspace.cwd),
     );
-    throwIfAborted(context.signal);
     const rawOutput =
       result.rawOutput !== null && typeof result.rawOutput === "object" && !Array.isArray(result.rawOutput)
         ? { ...(result.rawOutput as Record<string, unknown>), language: runtime.language, runtime: runtime.label }
         : { language: runtime.language, runtime: runtime.label };
-    return {
+    const finalResult: ToolResult = {
       ...result,
       rawOutput,
       ...(result.acpContent === undefined ? { acpContent: textContent(result.output) } : {}),
     };
+    if (context.signal.aborted) {
+      throw new AbortedToolResultError(finalResult);
+    }
+    return finalResult;
   } finally {
     try {
       await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -359,9 +365,12 @@ export async function toolShell(args: Record<string, unknown>, context: ToolCont
     };
   }
   const { result } = await runShellCommand(command, timeoutMs, context);
-  throwIfAborted(context.signal);
-  return {
+  const finalResult: ToolResult = {
     ...result,
     ...(result.acpContent === undefined ? { acpContent: textContent(result.output) } : {}),
   };
+  if (context.signal.aborted) {
+    throw new AbortedToolResultError(finalResult);
+  }
+  return finalResult;
 }

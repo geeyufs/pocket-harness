@@ -169,23 +169,47 @@ export function effectiveContextWindow(
   return configContextWindow ?? sessionContextWindow ?? DEFAULT_CONTEXT_WINDOW;
 }
 
+export function effectiveInputBudget(
+  inputLimit: number,
+  requiredOutputTokens: number,
+  totalContextWindow?: number,
+): number {
+  const inputCap = Math.max(1, Math.floor(inputLimit));
+  const outputRoom = Math.max(0, Math.floor(requiredOutputTokens));
+  const totalContext =
+    totalContextWindow !== undefined &&
+    Number.isFinite(totalContextWindow) &&
+    totalContextWindow > inputCap
+      ? Math.floor(totalContextWindow)
+      : inputCap;
+  return Math.max(1, Math.min(inputCap, totalContext - outputRoom));
+}
+
 export function resolveCompactionReserve(
   contextWindow: number,
   compactBuffer: CompactBuffer | undefined,
   maxOutputTokens: number | undefined,
+  totalContextWindow?: number,
 ): number {
   const outputRoom = Math.max(0, maxOutputTokens ?? 0);
+  const dedicatedOutputRoom =
+    totalContextWindow !== undefined &&
+    Number.isFinite(totalContextWindow) &&
+    totalContextWindow > contextWindow
+      ? Math.floor(totalContextWindow) - contextWindow
+      : 0;
+  const uncoveredOutputRoom = Math.max(0, outputRoom - dedicatedOutputRoom);
   let reserve: number;
   if (typeof compactBuffer === "number") {
-    reserve = Math.max(compactBuffer, outputRoom);
+    reserve = Math.max(compactBuffer, uncoveredOutputRoom);
   } else if (typeof compactBuffer === "string") {
     const percent = Number(compactBuffer.replace(/%$/u, ""));
-    reserve = Math.max(Math.floor((contextWindow * percent) / 100), outputRoom);
+    reserve = Math.max(Math.floor((contextWindow * percent) / 100), uncoveredOutputRoom);
   } else {
     reserve = Math.max(
       Math.floor(contextWindow * DEFAULT_RESERVE_SHARE),
       DEFAULT_RESERVE_MIN_TOKENS,
-      outputRoom,
+      uncoveredOutputRoom,
     );
   }
   return Math.min(Math.max(1, reserve), Math.max(1, contextWindow - 1));

@@ -3,7 +3,7 @@ import { DEFAULT_MAX_REQUEST_BYTES, MIN_MAX_REQUEST_BYTES, shouldUseResponsesCha
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
 import { loadSkillsByPaths, mergeDiscoveredSkills, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { extractLoadedNestedInstructions } from "./sessions.js";
-import { addTokenUsage, omitUnsupportedImages } from "../llm.js";
+import { addTokenUsage, effectiveRequestMaxOutputTokens, omitUnsupportedImages } from "../llm.js";
 import { writeSessionsLog } from "../debugLog.js";
 import { TOOL_DEFINITIONS } from "../tools.js";
 import type { AgentHost, McpToolBinding, TokenUsage, ToolDefinition, WireMessage } from "../types.js";
@@ -120,6 +120,23 @@ export class ContextUsageManager {
     return effectiveContextWindow(this.configForSession(session).contextWindow, session.contextWindow);
   }
 
+  effectiveTotalWindow(session: AgentSession): number {
+    const configWindow = this.configForSession(session).contextWindow;
+    if (configWindow !== undefined) return configWindow;
+    const inputWindow = this.effectiveWindow(session);
+    return session.totalContextWindow !== undefined && session.totalContextWindow > inputWindow
+      ? session.totalContextWindow
+      : inputWindow;
+  }
+
+  usageWindow(session: AgentSession): { size: number; inputLimit?: number } {
+    const inputSize = Math.max(1, Math.round(this.effectiveWindow(session)));
+    const totalSize = Math.max(inputSize, Math.round(this.effectiveTotalWindow(session)));
+    return totalSize > inputSize
+      ? { size: totalSize, inputLimit: inputSize }
+      : { size: totalSize };
+  }
+
   async emitUsage(
     host: AgentHost,
     session: AgentSession,
@@ -127,7 +144,7 @@ export class ContextUsageManager {
     cacheUsage?: AgentSession["lastCacheUsage"],
   ): Promise<void> {
     const used = Math.max(0, Math.round(usedTokens));
-    const size = Math.max(1, Math.round(this.effectiveWindow(session)));
+    const { size, inputLimit } = this.usageWindow(session);
     session.contextUsedTokens = used;
     if (cacheUsage !== undefined) {
       session.lastCacheUsage = cacheUsage;
@@ -136,12 +153,14 @@ export class ContextUsageManager {
       type: "usage_update",
       used,
       size,
+      ...(inputLimit === undefined ? {} : { inputLimit }),
       ...(cacheUsage === undefined ? {} : cacheUsage),
     });
   }
 
   compactionSettings(session: AgentSession): {
     windowSize: number;
+    totalWindowSize: number;
     reserve: number;
     threshold: number;
     keepRecentTokens: number;
@@ -149,10 +168,12 @@ export class ContextUsageManager {
   } {
     const sessionCfg = this.configForSession(session);
     const windowSize = this.effectiveWindow(session);
+    const totalWindowSize = this.effectiveTotalWindow(session);
     const reserve = resolveCompactionReserve(
       windowSize,
       sessionCfg.compactBuffer,
-      sessionCfg.maxTokens,
+      effectiveRequestMaxOutputTokens(sessionCfg),
+      totalWindowSize,
     );
     const keepRecentTokens = resolveKeepRecentTokens(
       windowSize,
@@ -165,6 +186,7 @@ export class ContextUsageManager {
     );
     return {
       windowSize,
+      totalWindowSize,
       reserve,
       threshold: compactionThreshold(windowSize, reserve),
       keepRecentTokens,

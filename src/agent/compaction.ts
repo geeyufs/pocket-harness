@@ -1,10 +1,10 @@
 import { abortError, throwIfAborted } from "../abort.js";
-import { STARTUP_CATALOG_GRACE_MS, type CatalogModel } from "../catalog.js";
+import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsForModel } from "../compaction.js";
 import type { HarnessConfig, ReasoningEffort } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
 import { compressImageBase64Async } from "../imageCompress.js";
-import { LlmError, type LlmUsage, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion } from "../llm.js";
+import { LlmError, type LlmUsage, effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion, stripExtraBodyOutputLimits } from "../llm.js";
 import {
   classifyReadFileInstructionCall,
   redactInstructionReadOutput,
@@ -23,6 +23,7 @@ export class CompactionManager {
 
   resolveOutputLimit(input: {
     windowSize: number;
+    totalWindowSize?: number;
     maxAcceptedSummaryTokens: number;
     requestMaxTokens?: number;
     candidateMaxOutput?: number;
@@ -34,9 +35,10 @@ export class CompactionManager {
       input.learnedOutputCap ?? Number.POSITIVE_INFINITY,
     );
     if (!Number.isFinite(explicitOutputCeiling)) return undefined;
+    const outputContext = Math.max(input.windowSize, input.totalWindowSize ?? input.windowSize);
     const headroomCap = Math.max(
       input.maxAcceptedSummaryTokens,
-      Math.min(65_536, Math.floor(input.windowSize / 4)),
+      Math.min(65_536, Math.floor(outputContext / 4)),
     );
     return Math.max(
       1,
@@ -44,7 +46,7 @@ export class CompactionManager {
         Math.min(
           explicitOutputCeiling,
           headroomCap,
-          Math.max(64, input.windowSize - 256),
+          Math.max(64, outputContext - 256),
         ),
       ),
     );
@@ -213,23 +215,32 @@ export class CompactionManager {
         const effort = setting === "inherit" && sessionEffort === undefined
           ? undefined
           : resolveCompactionEffort({ setting, sessionThinkingLevel: sessionEffort, supportedEfforts });
+        const effectiveCandidateModel = catalogModel ?? sessionCfg.modelCatalog?.[candidate];
+        const candidateInputLimit = modelInputLimit(effectiveCandidateModel);
         const candidateWindowSize =
-          catalogModel?.contextLength !== undefined && catalogModel.contextLength > 0
-            ? catalogModel.contextLength
-            : policy.windowSize;
+          candidate === session.model && sessionCfg.contextWindow !== undefined
+            ? sessionCfg.contextWindow
+            : (candidateInputLimit ?? policy.windowSize);
+        const candidateTotalWindowSize =
+          candidate === session.model && sessionCfg.contextWindow !== undefined
+            ? sessionCfg.contextWindow
+            : (modelTotalContextWindow(effectiveCandidateModel) ??
+                (candidate === session.model ? policy.totalWindowSize : candidateWindowSize));
         const candidateMaxOutput =
-          catalogModel?.maxOutputTokens ??
+          effectiveCandidateModel?.maxOutputTokens ??
           (candidate === session.model ? session.maxOutputTokens : undefined);
         const learnedOutputCap =
           session.compactionOutputCap?.model === candidate
             ? session.compactionOutputCap.tokens
             : undefined;
+        const sanitizedExtraBody = stripExtraBodyOutputLimits(requestConfig.extraBody);
         // Omit max_tokens unless the model, user config, or a learned provider cap specifies one;
         // enforce the summary target (+15% tolerance) strictly on the written summary text we receive.
         let outputLimit = this.resolveOutputLimit({
           windowSize: candidateWindowSize,
+          totalWindowSize: candidateTotalWindowSize,
           maxAcceptedSummaryTokens,
-          requestMaxTokens: requestConfig.maxTokens,
+          requestMaxTokens: effectiveRequestMaxOutputTokens(requestConfig),
           candidateMaxOutput,
           learnedOutputCap,
         });
@@ -282,6 +293,36 @@ export class CompactionManager {
           const cacheReusePrompt = buildCacheReuseCompactionPrompt({
             instructions,
           });
+          const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+          const cacheReuseInputBudget = effectiveInputBudget(
+            candidateWindowSize,
+            outputLimit ?? maxAcceptedSummaryTokens,
+            candidateTotalWindowSize,
+          );
+          const cacheReusePromptTokens = estimateMessageTokens(
+            { role: "user", content: cacheReusePrompt },
+            tokenScale,
+          );
+          const estimatedCacheReuseTokens =
+            session.providerPromptTokens !== undefined &&
+            session.providerPromptMessageCount !== undefined &&
+            cacheReusePrefix.length >= session.providerPromptMessageCount
+              ? session.providerPromptTokens +
+                cacheReusePrefix
+                  .slice(session.providerPromptMessageCount)
+                  .reduce((sum, message) => sum + estimateMessageTokens(message, tokenScale), 0) +
+                cacheReusePromptTokens
+              : estimateRequestTokens(
+                  openingSystem,
+                  undefined,
+                  [...cacheReusePrefix, { role: "user", content: cacheReusePrompt }],
+                  options.tools!,
+                ) * tokenScale;
+          if (estimatedCacheReuseTokens > cacheReuseInputBudget) {
+            host.debug?.(
+              `Skipping cache-reusing compaction (~${Math.round(estimatedCacheReuseTokens)} tokens exceeds ${cacheReuseInputBudget}-token input budget); using standalone summarizer.`,
+            );
+          } else {
           const cacheReuseMessages: WireMessage[] = [
             { role: "system", content: openingSystem },
             ...cacheReusePrefix,
@@ -301,6 +342,7 @@ export class CompactionManager {
             requestConfig.sessionId.trim().length > 0;
           const cacheReuseConfig: HarnessConfig = {
             ...requestConfig,
+            ...(sanitizedExtraBody === undefined ? {} : { extraBody: sanitizedExtraBody }),
             sessionId: requestConfig.sessionId ?? session.id,
             model: candidate,
             reasoningEffort: effort,
@@ -426,6 +468,7 @@ export class CompactionManager {
           } finally {
             signal.removeEventListener("abort", onParentAbort);
           }
+          }
         }
         for (const [passIndex, attachment] of (usedCacheReuse ? [] : passes).entries()) {
           let attempt = 0;
@@ -440,6 +483,7 @@ export class CompactionManager {
               outputLimit ?? maxAcceptedSummaryTokens,
               transcriptTokenLimit,
               groundingFacts,
+              candidateTotalWindowSize,
             );
             host.debug?.(
               `Compacting ${messagesToCompact.length} message(s) with model "${candidate}", effort "${effort}", transcript level "${transcript.level}", and summary target ${summaryTargetTokens} tokens (max ${maxAcceptedSummaryTokens}).`,
@@ -461,6 +505,7 @@ export class CompactionManager {
               }
               const compactionConfig: HarnessConfig = {
                 ...requestConfig,
+                ...(sanitizedExtraBody === undefined ? {} : { extraBody: sanitizedExtraBody }),
                 sessionId: requestConfig.sessionId ?? session.id,
                 model: candidate,
                 reasoningEffort: effort,

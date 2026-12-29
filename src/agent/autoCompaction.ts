@@ -1,9 +1,9 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
-import { STARTUP_CATALOG_GRACE_MS, type CatalogModel } from "../catalog.js";
+import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates } from "../compaction.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, collectGroundingFacts, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
-import { sentRequestModel } from "../llm.js";
+import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, collectGroundingFacts, effectiveInputBudget, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { effectiveRequestMaxOutputTokens, sentRequestModel } from "../llm.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
 import { beginCompactionTransaction, errorMessage, newId } from "./helpers.js";
@@ -269,18 +269,26 @@ export class AutoCompactionManager {
     });
     const budgetForCandidate = (candidateId: string): number => {
       const catalogModel = catalogModels.find((model) => model.id === candidateId);
+      const effectiveCandidateModel = catalogModel ?? sessionCfg.modelCatalog?.[candidateId];
+      const candidateInputLimit = modelInputLimit(effectiveCandidateModel);
       const effectiveWindowSize =
-        catalogModel?.contextLength !== undefined && catalogModel.contextLength > 0
-          ? Math.min(policy.windowSize, catalogModel.contextLength)
-          : policy.windowSize;
+        candidateId === session.model && sessionCfg.contextWindow !== undefined
+          ? sessionCfg.contextWindow
+          : (candidateInputLimit ?? policy.windowSize);
+      const effectiveTotalWindowSize =
+        candidateId === session.model && sessionCfg.contextWindow !== undefined
+          ? sessionCfg.contextWindow
+          : (modelTotalContextWindow(effectiveCandidateModel) ??
+              (candidateId === session.model ? policy.totalWindowSize : effectiveWindowSize));
       const effectiveMaxOutput =
-        catalogModel?.maxOutputTokens ??
+        effectiveCandidateModel?.maxOutputTokens ??
         (candidateId === session.model ? session.maxOutputTokens : undefined);
       const outputReserve =
         this.rt.compaction.resolveOutputLimit({
           windowSize: effectiveWindowSize,
+          totalWindowSize: effectiveTotalWindowSize,
           maxAcceptedSummaryTokens,
-          requestMaxTokens: requestConfig.maxTokens,
+          requestMaxTokens: effectiveRequestMaxOutputTokens(requestConfig),
           candidateMaxOutput: effectiveMaxOutput,
           learnedOutputCap:
             session.compactionOutputCap?.model === candidateId
@@ -293,9 +301,14 @@ export class AutoCompactionManager {
         Math.min(2_000, estimateTokens(wireContentText(messages[requestIndex]!.content))) +
         (previousIndex >= 0 ? estimateTokens(wireContentText(messages[previousIndex]!.content)) : 0) +
         256;
+      const availableInputTokens = effectiveInputBudget(
+        effectiveWindowSize,
+        outputReserve,
+        effectiveTotalWindowSize,
+      );
       const safeTranscriptBudget = Math.max(
         MIN_ACTIVE_COMPACTION_BATCH_TOKENS,
-        effectiveWindowSize - outputReserve - baseOverhead,
+        availableInputTokens - baseOverhead,
       );
       return Math.min(safeTranscriptBudget, policy.threshold);
     };

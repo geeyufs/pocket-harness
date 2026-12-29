@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { compactTranscriptForStorage } from "../acp/helpers.js";
+import { modelInputLimit, modelTotalContextWindow } from "../catalog.js";
 import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
@@ -157,6 +158,10 @@ export class SessionManager {
     let instructionPaths: string[] = [];
     let ambientInstructions: InstructionFile[] = [];
     let discoveredSkills: SkillInfo[] = [];
+    const savedModelMeta = effectiveConfig.modelCatalog?.[effectiveConfig.model];
+    const initialContextWindow = effectiveConfig.contextWindow ?? modelInputLimit(savedModelMeta);
+    const initialTotalContextWindow =
+      effectiveConfig.contextWindow ?? modelTotalContextWindow(savedModelMeta);
     const session: AgentSession = {
       id: newId("ph"),
       cwd: workspace.cwd,
@@ -210,9 +215,10 @@ export class SessionManager {
       operatorModeInjected: effectiveOperatorMode,
       ...(yapModeOverride === undefined ? {} : { yapMode: yapModeOverride }),
       yapModeInjected: effectiveYapMode,
-      ...(effectiveConfig.contextWindow === undefined
+      ...(initialContextWindow === undefined ? {} : { contextWindow: initialContextWindow }),
+      ...(initialTotalContextWindow === undefined
         ? {}
-        : { contextWindow: effectiveConfig.contextWindow }),
+        : { totalContextWindow: initialTotalContextWindow }),
       messages: [],
       archivedMessages: [],
       transcript: [],
@@ -352,6 +358,11 @@ export class SessionManager {
     const strippedResumeMessages = strippedInstructionUpdates || filteredHydrated.changed;
     const compactedTranscript = compactTranscriptForStorage(stored.transcript);
     const pendingTranscriptSnapshotCompaction = compactedTranscript !== stored.transcript;
+    const loadedModel = stored.model ?? effectiveConfig.model;
+    const savedModelMeta = effectiveConfig.modelCatalog?.[loadedModel];
+    const initialContextWindow = effectiveConfig.contextWindow ?? modelInputLimit(savedModelMeta);
+    const initialTotalContextWindow =
+      effectiveConfig.contextWindow ?? modelTotalContextWindow(savedModelMeta);
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
@@ -371,7 +382,7 @@ export class SessionManager {
       ...(effectiveSystemPrompt === undefined
         ? { clientSystemPrompt: undefined }
         : { clientSystemPrompt: effectiveSystemPrompt }),
-      model: stored.model ?? effectiveConfig.model,
+      model: loadedModel,
       // An old "off" omitted the setting on the wire. Only newly saved "disabled" is explicit.
       reasoningEffort: stored.reasoningEffort === "default" || stored.reasoningEffort === "off"
         ? "default"
@@ -392,9 +403,10 @@ export class SessionManager {
       operatorModeInjected: effectiveOperatorMode,
       ...(yapModeOverride === undefined ? { yapMode: undefined } : { yapMode: yapModeOverride }),
       yapModeInjected: effectiveYapMode,
-      ...(effectiveConfig.contextWindow === undefined
+      ...(initialContextWindow === undefined ? {} : { contextWindow: initialContextWindow }),
+      ...(initialTotalContextWindow === undefined
         ? {}
-        : { contextWindow: effectiveConfig.contextWindow }),
+        : { totalContextWindow: initialTotalContextWindow }),
       ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
       ...(strippedResumeMessages
         ? { providerPromptTokens: undefined, providerPromptMessageCount: undefined }
@@ -651,6 +663,9 @@ export class SessionManager {
       ...(yapModeOverride === undefined ? {} : { yapMode: yapModeOverride }),
       yapModeInjected: effectiveYapMode,
       ...(source.contextWindow === undefined ? {} : { contextWindow: source.contextWindow }),
+      ...(source.totalContextWindow === undefined
+        ? {}
+        : { totalContextWindow: source.totalContextWindow }),
       ...(source.maxOutputTokens === undefined
         ? {}
         : { maxOutputTokens: source.maxOutputTokens }),
@@ -802,6 +817,11 @@ export class SessionManager {
   setSessionModel(session: AgentSession, model: string): void {
     if (session.model === model) return;
     session.model = model;
+    const sessionCfg = this.rt.context.configForSession(session);
+    const savedModelMeta = sessionCfg.modelCatalog?.[model];
+    session.contextWindow = sessionCfg.contextWindow ?? modelInputLimit(savedModelMeta);
+    session.totalContextWindow =
+      sessionCfg.contextWindow ?? modelTotalContextWindow(savedModelMeta);
     session.supportsImages = undefined;
     session.supportedEfforts = undefined;
     session.compactionOutputCap = undefined;

@@ -6,7 +6,7 @@ import {
 } from "../instructions.js";
 import { truncateMiddle } from "../tools.js";
 import type { PlanItem, ToolDefinition, WireContentPart, WireMessage } from "../types.js";
-import { type CompactBuffer, COMPACTION_SYSTEM_PROMPT, type CompactionJobSummary, type CompactionMetadata, type CompactionSkillSummary, type CompactionSubagentSummary, type CompactionTranscriptLevel, type CompactionTrigger, type ConversationSummaryContext, DEFAULT_CONTEXT_WINDOW, estimateMessageBytes, estimateMessageTokens, estimateTokens, MAX_ARCHIVED_IMAGE_CHARS, MAX_ARCHIVED_IMAGE_TOTAL_CHARS, type PostCompactionLiveState, TRANSCRIPT_CLIP_CHARS, TRANSCRIPT_LEVELS, wireContentImages, wireContentText } from "./compactionPolicy.js";
+import { type CompactBuffer, COMPACTION_SYSTEM_PROMPT, type CompactionJobSummary, type CompactionMetadata, type CompactionSkillSummary, type CompactionSubagentSummary, type CompactionTranscriptLevel, type CompactionTrigger, type ConversationSummaryContext, DEFAULT_CONTEXT_WINDOW, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateTokens, MAX_ARCHIVED_IMAGE_CHARS, MAX_ARCHIVED_IMAGE_TOTAL_CHARS, type PostCompactionLiveState, TRANSCRIPT_CLIP_CHARS, TRANSCRIPT_LEVELS, wireContentImages, wireContentText } from "./compactionPolicy.js";
 
 const MAX_SUMMARY_JOBS = 20;
 
@@ -523,6 +523,7 @@ export function selectCompactionTranscript(
   summaryMaxTokens: number,
   transcriptTokenLimit?: number,
   groundingFacts?: readonly string[],
+  totalContextWindow?: number,
 ): { text: string; level: CompactionTranscriptLevel } {
   const groundingChars =
     groundingFacts !== undefined && groundingFacts.length > 0
@@ -534,8 +535,13 @@ export function selectCompactionTranscript(
     estimateTokens(instructions ?? "") +
     Math.ceil(groundingChars / 4) +
     256;
+  const availableInputTokens = effectiveInputBudget(
+    contextWindow,
+    summaryMaxTokens,
+    totalContextWindow,
+  );
   const budget = Math.min(
-    Math.max(64, contextWindow - summaryMaxTokens - fixedTokens),
+    Math.max(64, availableInputTokens - fixedTokens),
     transcriptTokenLimit ?? Number.POSITIVE_INFINITY,
   );
   for (const level of TRANSCRIPT_LEVELS) {

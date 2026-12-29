@@ -132,8 +132,13 @@ export class SubagentStateManager {
     child.supportedEfforts = session.supportedEfforts;
     child.config = structuredClone(this.rt.context.configForSession(session));
     if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;
-    if (session.contextWindow !== undefined) child.contextWindow = session.contextWindow;
-    if (session.maxOutputTokens !== undefined) child.maxOutputTokens = session.maxOutputTokens;
+    if (modelChanged || session.contextWindow !== undefined) {
+      child.contextWindow = session.contextWindow;
+      child.totalContextWindow = session.totalContextWindow;
+    }
+    if (modelChanged || session.maxOutputTokens !== undefined) {
+      child.maxOutputTokens = session.maxOutputTokens;
+    }
     if (modelChanged) {
       child.learnedRequestByteLimit = session.learnedRequestByteLimit;
     } else if (session.learnedRequestByteLimit !== undefined) {

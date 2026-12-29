@@ -183,6 +183,7 @@ export type AgentEvent =
       type: "usage_update";
       used: number;
       size: number;
+      inputLimit?: number;
       cachedPromptTokens?: number;
       cacheCreationTokens?: number;
       promptCacheHitTokens?: number;

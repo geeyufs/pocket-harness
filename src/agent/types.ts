@@ -195,6 +195,7 @@ export interface AgentSession {
   yapMode?: boolean;
   yapModeInjected?: boolean;
   contextWindow?: number;
+  totalContextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;
   supportedEfforts?: readonly ReasoningEffort[];

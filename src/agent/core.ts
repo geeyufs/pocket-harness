@@ -132,6 +132,10 @@ export class HarnessCore {
     return this.rt.context.contextWindowSize(session);
   }
 
+  usageWindow(session: AgentSession): { size: number; inputLimit?: number } {
+    return this.rt.context.usageWindow(session);
+  }
+
   recordTokenUsage(session: AgentSession, usage: TokenUsage | undefined, options?: { persist?: boolean; host?: AgentHost }): void {
     return this.rt.context.recordTokenUsage(session, usage, options);
   }

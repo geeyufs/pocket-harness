@@ -1,4 +1,4 @@
-import type { CatalogModel } from "./catalog.js";
+import { modelInputLimit, type CatalogModel } from "./catalog.js";
 import { modelReasoningEfforts } from "./providerProfile.js";
 import type {
   CompactionEffortSetting,
@@ -166,24 +166,38 @@ export function resolveCompactionCandidates(input: {
     expandModelRefs(roles[roleKey] ?? [], roles, candidates, seenRoles, 1);
   }
 
-  const withWindow = catalogModels.filter(
+  const hasExplicitAllowedModels =
+    config.availableModels !== undefined &&
+    config.availableModels.some((entry) => entry.trim().length > 0);
+  const allowedSet = hasExplicitAllowedModels
+    ? new Set([
+        ...(activeModel.trim().length > 0 ? [activeModel.trim()] : []),
+        ...(config.availableModels ?? []).map((entry) => entry.trim()).filter(Boolean),
+      ])
+    : undefined;
+  const fallbackPool: CatalogModel[] =
+    catalogModels.length > 0
+      ? [...catalogModels]
+      : Object.entries(config.modelCatalog ?? {}).map(([id, meta]) => ({
+          id,
+          name: meta.name ?? id,
+          ...(meta.contextLength === undefined ? {} : { contextLength: meta.contextLength }),
+          ...(meta.inputLimit === undefined ? {} : { inputLimit: meta.inputLimit }),
+        }));
+  const withWindow = fallbackPool.filter(
     (model) =>
-      model.contextLength !== undefined &&
-      Number.isFinite(model.contextLength) &&
-      model.contextLength > 0,
+      modelInputLimit(model) !== undefined &&
+      (allowedSet === undefined || allowedSet.has(model.id)),
   );
   let largest: CatalogModel | undefined;
   for (const model of withWindow) {
-    if (largest === undefined || model.contextLength! > largest.contextLength!) {
+    if (largest === undefined || modelInputLimit(model)! > modelInputLimit(largest)!) {
       largest = model;
     }
   }
   if (largest !== undefined) candidates.push(largest.id);
 
   let unique = [...new Set(candidates.map((candidate) => candidate.trim()).filter(Boolean))];
-  const hasExplicitAllowedModels =
-    config.availableModels !== undefined &&
-    config.availableModels.some((entry) => entry.trim().length > 0);
   if ((catalogLive || hasExplicitAllowedModels) && catalogModels.length > 0) {
     const known = new Set(catalogModels.map((model) => model.id));
     const filtered = unique.filter((candidate) => known.has(candidate));
@@ -192,6 +206,9 @@ export function resolveCompactionCandidates(input: {
     } else {
       unique = [largest?.id ?? catalogModels[0]!.id];
     }
+  } else if (allowedSet !== undefined) {
+    const filtered = unique.filter((candidate) => allowedSet.has(candidate));
+    if (filtered.length > 0) unique = filtered;
   }
   if (unique.length === 0) unique = [activeModel];
   return unique;

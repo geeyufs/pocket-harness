@@ -578,3 +578,317 @@ test("manual compaction persists updated post-compaction contextUsedTokens", asy
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test("compaction candidate fallback ranks models by effective input limit", () => {
+  const catalog = [
+    { id: "active/model", name: "Active", contextLength: 150_000, inputLimit: 100_000 },
+    { id: "big-total-smaller-input", name: "GPT5", contextLength: 400_000, inputLimit: 272_000 },
+    { id: "larger-effective-input", name: "Shared300", contextLength: 300_000 },
+  ];
+  assert.deepEqual(
+    resolveCompactionCandidates({
+      activeModel: "active/model",
+      config: makeConfig(),
+      catalogModels: catalog,
+      catalogLive: true,
+    }),
+    ["active/model", "larger-effective-input"],
+  );
+
+  // An inputLimit-only model also participates in largest-window fallback.
+  assert.deepEqual(
+    resolveCompactionCandidates({
+      activeModel: "active/model",
+      config: makeConfig(),
+      catalogModels: [
+        ...catalog,
+        { id: "input-only-huge", name: "HugeInput", inputLimit: 500_000 },
+      ],
+      catalogLive: true,
+    }),
+    ["active/model", "input-only-huge"],
+  );
+
+  // When live catalog models are unavailable, saved modelCatalog entries still supply largest-input fallback
+  // while respecting availableModels restrictions.
+  assert.deepEqual(
+    resolveCompactionCandidates({
+      activeModel: "active/model",
+      config: makeConfig({
+        modelCatalog: {
+          "active/model": { contextLength: 150_000, inputLimit: 100_000 },
+          "saved-big-total": { contextLength: 400_000, inputLimit: 272_000 },
+          "saved-largest-input": { contextLength: 300_000 },
+        },
+      }),
+      catalogModels: [],
+      catalogLive: false,
+    }),
+    ["active/model", "saved-largest-input"],
+  );
+  assert.deepEqual(
+    resolveCompactionCandidates({
+      activeModel: "active/model",
+      config: makeConfig({
+        availableModels: ["active/model"],
+        modelCatalog: {
+          "active/model": { contextLength: 150_000, inputLimit: 100_000 },
+          "saved-largest-input": { contextLength: 300_000 },
+        },
+      }),
+      catalogModels: [],
+      catalogLive: false,
+    }),
+    ["active/model"],
+  );
+});
+
+test("review fixes: extraBody output caps, unknown fallback shared budget, and cache-reuse input budget", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-revfix-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-revfix-data-"));
+  const sockets = new Set();
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    requests.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "COMPACT OK" } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    const config = makeConfig({
+      baseUrl,
+      dataDir,
+      model: "split/model",
+      reasoningEffort: "off",
+      precomputeCompaction: false,
+      extraBody: { max_tokens: 70_000, custom_flag: true },
+      compactionModel: ["unknown/fallback"],
+      modelCatalog: {
+        "split/model": { contextLength: 150_000, inputLimit: 100_000, maxOutputTokens: 50_000 },
+      },
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const signal = new AbortController().signal;
+
+    // 1. extraBody.max_tokens: 70_000 on 150k total / 100k input sets threshold to 80_000 (not 83_616),
+    // and summarizer strips extraBody.max_tokens while keeping unrelated extraBody keys.
+    assert.equal(core.rt.context.compactionSettings(session).threshold, 80_000);
+    session.messages = [
+      { role: "user", content: "Old task" },
+      { role: "assistant", content: "Old answer" },
+    ];
+    await core.prompt(session, { text: "/compact" }, makeHost([]), signal);
+    const fallbackCall = requests.at(-1);
+    assert.equal(fallbackCall.model, "unknown/fallback");
+    assert.equal(fallbackCall.custom_flag, true);
+    // Clamped to floor(100_000 / 4) = 25_000 (not 70_000 from extraBody, and not floor(150_000 / 4) = 37_500!).
+    assert.equal(fallbackCall.max_tokens, 25_000);
+
+    // 2. Cache-reusing compaction skips an oversized prefix near the input cap and goes straight to standalone.
+    requests.length = 0;
+    const cacheCore = new HarnessCore(
+      makeConfig({
+        baseUrl,
+        dataDir,
+        model: "split/model",
+        reasoningEffort: "off",
+        precomputeCompaction: false,
+        modelCatalog: {
+          "split/model": { contextLength: 150_000, inputLimit: 100_000, maxOutputTokens: 50_000 },
+        },
+      }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const cacheSession = await cacheCore.newSession(workspace);
+    const olderUser = { role: "user", content: "Big prefix " + "a".repeat(20_000) };
+    const olderReply = { role: "assistant", content: "Big reply " + "b".repeat(20_000) };
+    cacheSession.messages = [olderUser, olderReply];
+    cacheSession.providerPromptTokens = 99_900;
+    cacheSession.providerPromptMessageCount = 2;
+    const dummyTools = [{ type: "function", function: { name: "noop", description: "noop", parameters: { type: "object" } } }];
+    await cacheCore.rt.compaction.runCompaction(
+      cacheSession,
+      [olderUser, olderReply],
+      makeHost([]),
+      signal,
+      cacheCore.rt.context.sessionConfig(cacheSession),
+      undefined,
+      { tools: dummyTools },
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].tools, undefined, "oversized cache-reuse attempt should be skipped for standalone summarizer");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("per-model inputLimit triggers compaction before input cap, honors global override, and surfaces irreducible overflow", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-input-e2e-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-input-e2e-data-"));
+  const sockets = new Set();
+  const requests = [];
+  let reportedPromptTokens = 55_000;
+  let rejectOverflow = false;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    requests.push(body);
+    if (rejectOverflow && body.tools !== undefined) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            code: "context_length_exceeded",
+            message: "Input tokens exceed the model's maximum input limit of 100000.",
+          },
+        }),
+      );
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (body.tools === undefined || body.messages.at(-1)?.content?.startsWith?.("Conversation compaction:")) {
+      response.write(sse({ choices: [{ index: 0, delta: { content: "SUMMARY: Prior work preserved." } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 1_000, completion_tokens: 20, total_tokens: 1_020 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Ack " + "x".repeat(26_000) } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    response.write(
+      sse({
+        choices: [],
+        usage: { prompt_tokens: reportedPromptTokens, completion_tokens: 2_000, total_tokens: reportedPromptTokens + 2_000 },
+      }),
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    const modelCatalog = {
+      "split/model": { contextLength: 150_000, inputLimit: 100_000, maxOutputTokens: 50_000 },
+      "shared/model": { contextLength: 200_000, maxOutputTokens: 16_000 },
+    };
+    const config = makeConfig({
+      baseUrl,
+      dataDir,
+      model: "split/model",
+      reasoningEffort: "off",
+      precomputeCompaction: false,
+      maxTokens: 40_000,
+      modelCatalog,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const events = [];
+    const signal = new AbortController().signal;
+
+    // Session budgets against the 100k input ceiling while exposing both 150k total context and 100k input limit for usage display.
+    assert.equal(core.contextWindowSize(session), 100_000);
+    assert.equal(session.totalContextWindow, 150_000);
+    assert.deepEqual(core.usageWindow(session), { size: 150_000, inputLimit: 100_000 });
+
+    // Turn 1: stays well below 83,616 threshold -> no compaction, usage gauge reports 150,000 total context and 100,000 input limit.
+    reportedPromptTokens = 40_000;
+    assert.equal(await core.prompt(session, { text: "Turn 1 task" }, makeHost(events), signal), "end_turn");
+    assert.equal(events.some((event) => event.type === "compaction_started"), false);
+    const usage1 = [...events].reverse().find((event) => event.type === "usage_update");
+    assert.equal(usage1.size, 150_000);
+    assert.equal(usage1.inputLimit, 100_000);
+
+    // Turn 2: ~66k still fits (< 83,616), so no unnecessary compaction pass.
+    // Provider reports 65,000 prompt tokens on Turn 2; adding the reply crosses 83,616 (still < 100k and << 150k).
+    reportedPromptTokens = 65_000;
+    assert.equal(await core.prompt(session, { text: "Turn 2 task" }, makeHost(events), signal), "end_turn");
+    assert.equal(events.some((event) => event.type === "compaction_started"), false);
+
+    // Turn 3: crosses 83,616 threshold -> triggers existing compaction pipeline BEFORE hitting 100k,
+    // preserving system prompt, tools, and current user prompt.
+    reportedPromptTokens = 12_000;
+    assert.equal(await core.prompt(session, { text: "Turn 3 current prompt" }, makeHost(events), signal), "end_turn");
+    assert.equal(events.some((event) => event.type === "compaction_completed"), true);
+    assert.equal(session.historySummary, "SUMMARY: Prior work preserved.");
+    const turn3Call = requests.at(-1);
+    assert.ok(Array.isArray(turn3Call.tools) && turn3Call.tools.length > 0);
+    assert.match(turn3Call.messages[0].content, /SUMMARY: Prior work preserved\./);
+    const turn3Users = turn3Call.messages.filter((message) => message.role === "user").map((message) => message.content);
+    assert.equal(turn3Users.at(-1), "Turn 3 current prompt");
+    assert.equal(turn3Users.includes("Turn 1 task"), false);
+
+    // Switching models updates inputLimit / totalContextWindow cleanly without leaking stale values.
+    core.setSessionModel(session, "shared/model");
+    assert.equal(core.contextWindowSize(session), 200_000);
+    assert.equal(session.totalContextWindow, 200_000);
+    assert.deepEqual(core.usageWindow(session), { size: 200_000 });
+    core.setSessionModel(session, "unknown/model");
+    assert.equal(core.contextWindowSize(session), 128_000);
+    assert.equal(session.totalContextWindow, undefined);
+    assert.deepEqual(core.usageWindow(session), { size: 128_000 });
+
+    // Explicit global contextWindow override takes precedence over per-model inputLimit.
+    const overrideCore = new HarnessCore(
+      makeConfig({
+        baseUrl,
+        dataDir,
+        model: "split/model",
+        reasoningEffort: "off",
+        precomputeCompaction: false,
+        contextWindow: 140_000,
+        maxTokens: 40_000,
+        modelCatalog,
+      }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const overrideSession = await overrideCore.newSession(workspace);
+    const overrideEvents = [];
+    assert.equal(overrideCore.contextWindowSize(overrideSession), 140_000);
+    reportedPromptTokens = 65_000;
+    assert.equal(
+      await overrideCore.prompt(overrideSession, { text: "Override turn 1" }, makeHost(overrideEvents), signal),
+      "end_turn",
+    );
+    assert.equal(
+      await overrideCore.prompt(overrideSession, { text: "Override turn 2" }, makeHost(overrideEvents), signal),
+      "end_turn",
+    );
+    // At ~91k (> 83,616 model inputLimit threshold, < 140k - 40k = 100k override threshold),
+    // global override must NOT trigger compaction at the 100k model inputLimit.
+    assert.equal(overrideEvents.some((event) => event.type === "compaction_started"), false);
+    const overrideUsage = [...overrideEvents].reverse().find((event) => event.type === "usage_update");
+    assert.equal(overrideUsage.size, 140_000);
+    assert.equal(overrideUsage.inputLimit, undefined);
+
+    // Mandatory irreducible single-turn overflow surfaces the provider error cleanly without dropping the prompt.
+    const overflowSession = await core.newSession(workspace);
+    rejectOverflow = true;
+    const hugePrompt = "Mandatory prompt " + "z".repeat(420_000);
+    await assert.rejects(
+      core.prompt(overflowSession, { text: hugePrompt }, makeHost([]), signal),
+      /maximum input limit of 100000/i,
+    );
+    assert.equal(overflowSession.messages.at(-1)?.content, hugePrompt);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

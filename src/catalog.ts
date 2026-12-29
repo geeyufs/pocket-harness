@@ -149,6 +149,13 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     record.limits !== null && typeof record.limits === "object"
       ? (record.limits as Record<string, unknown>)
       : undefined;
+  const inputLimit =
+    positiveInteger(record.input_limit) ??
+    positiveInteger(record.max_input_tokens) ??
+    positiveInteger(record.input_token_limit) ??
+    positiveInteger(limits?.input) ??
+    positiveInteger(limits?.max_input) ??
+    positiveInteger(limits?.max_input_tokens);
   const topProvider =
     record.top_provider !== null && typeof record.top_provider === "object"
       ? (record.top_provider as Record<string, unknown>)
@@ -174,6 +181,7 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     id,
     name,
     ...(contextLength === undefined ? {} : { contextLength }),
+    ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
     ...(supportsImages === undefined ? {} : { supportsImages }),
@@ -189,9 +197,31 @@ function collectEntries(payload: unknown): unknown[] {
   return [];
 }
 
+export function modelInputLimit(
+  model: Pick<CatalogModel, "contextLength" | "inputLimit"> | undefined,
+): number | undefined {
+  if (model === undefined) return undefined;
+  const contextLength = positiveInteger(model.contextLength);
+  const inputLimit = positiveInteger(model.inputLimit);
+  if (contextLength !== undefined && inputLimit !== undefined) {
+    return Math.min(contextLength, inputLimit);
+  }
+  return inputLimit ?? contextLength;
+}
+
+export function modelTotalContextWindow(
+  model: Pick<CatalogModel, "contextLength" | "inputLimit"> | undefined,
+): number | undefined {
+  const inputLimit = modelInputLimit(model);
+  if (inputLimit === undefined) return undefined;
+  const contextLength = positiveInteger(model?.contextLength);
+  return contextLength !== undefined && contextLength > inputLimit ? contextLength : inputLimit;
+}
+
 export interface ModelMetadataTarget {
   model: string;
   contextWindow?: number;
+  totalContextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;
   supportedEfforts?: readonly ReasoningEffort[];
@@ -204,12 +234,16 @@ export function applyModelMetadata(
   models: readonly CatalogModel[],
 ): void {
   const model = models.find((candidate) => candidate.id === target.model);
+  const inputLimit = modelInputLimit(model);
   if (config.contextWindow !== undefined) {
     target.contextWindow = config.contextWindow;
-  } else if (model?.contextLength !== undefined) {
-    target.contextWindow = model.contextLength;
+    target.totalContextWindow = config.contextWindow;
+  } else if (inputLimit !== undefined) {
+    target.contextWindow = inputLimit;
+    target.totalContextWindow = modelTotalContextWindow(model);
   } else {
     target.contextWindow = undefined;
+    target.totalContextWindow = undefined;
   }
   target.maxOutputTokens = model?.maxOutputTokens;
   target.supportsImages = model?.supportsImages;
@@ -232,6 +266,7 @@ export interface CatalogLookup {
 
 interface CachedCatalogEntry {
   updatedAt: string;
+  inputLimitParsed?: boolean;
   models: CatalogModel[];
 }
 
@@ -246,12 +281,14 @@ function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
   if (id.length === 0) return undefined;
   const name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : id;
   const contextLength = positiveInteger(raw.contextLength);
+  const inputLimit = positiveInteger(raw.inputLimit);
   const maxOutputTokens = positiveInteger(raw.maxOutputTokens);
   const supportedEfforts = extractEffortNames(raw.supportedEfforts);
   return {
     id,
     name,
     ...(contextLength === undefined ? {} : { contextLength }),
+    ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
     ...(typeof raw.supportsImages === "boolean" ? { supportsImages: raw.supportsImages } : {}),
@@ -262,6 +299,7 @@ export class ModelCatalog implements CatalogLookup {
   private models: CatalogModel[] | undefined;
   private diskCacheLoaded = false;
   private diskCachedRawModels: CatalogModel[] | undefined;
+  private diskCacheHasInputLimits = false;
   private pending: Promise<CatalogModel[]> | undefined;
   private fetchController: AbortController | undefined;
   private live = false;
@@ -282,6 +320,7 @@ export class ModelCatalog implements CatalogLookup {
     this.models = undefined;
     this.diskCacheLoaded = false;
     this.diskCachedRawModels = undefined;
+    this.diskCacheHasInputLimits = false;
     this.pending = undefined;
     this.live = false;
     this.singleModelSkipped = false;
@@ -446,7 +485,10 @@ export class ModelCatalog implements CatalogLookup {
         parsed.push(model);
         if (parsed.length >= MAX_CACHED_MODELS_PER_PROVIDER) break;
       }
-      if (parsed.length > 0) this.diskCachedRawModels = parsed;
+      if (parsed.length > 0) {
+        this.diskCachedRawModels = parsed;
+        this.diskCacheHasInputLimits = entry.inputLimitParsed === true;
+      }
     } catch {
       // Missing, unreadable, or corrupt cache is ignored safely.
     }
@@ -460,6 +502,7 @@ export class ModelCatalog implements CatalogLookup {
     const storedModels = rawModels.slice(0, MAX_CACHED_MODELS_PER_PROVIDER);
     this.diskCacheLoaded = true;
     this.diskCachedRawModels = storedModels;
+    this.diskCacheHasInputLimits = true;
     try {
       let entries: Record<string, CachedCatalogEntry> = {};
       try {
@@ -476,6 +519,7 @@ export class ModelCatalog implements CatalogLookup {
       }
       entries[this.cacheKey()] = {
         updatedAt: new Date().toISOString(),
+        inputLimitParsed: true,
         models: storedModels,
       };
       const sorted = Object.entries(entries)
@@ -623,7 +667,7 @@ export class ModelCatalog implements CatalogLookup {
     return ids.length === 1 ? ids[0] : undefined;
   }
 
-  private hasKnownContextWindow(model: CatalogModel): boolean {
+  private canSkipSingleModelFetch(singleModelId: string, resolved: CatalogModel): boolean {
     if (
       typeof this.config.contextWindow === "number" &&
       Number.isFinite(this.config.contextWindow) &&
@@ -631,7 +675,11 @@ export class ModelCatalog implements CatalogLookup {
     ) {
       return true;
     }
-    return model.contextLength !== undefined && model.contextLength > 0;
+    const saved = this.config.modelCatalog?.[singleModelId];
+    if (positiveInteger(saved?.contextLength) !== undefined) {
+      return true;
+    }
+    return this.diskCacheHasInputLimits && modelInputLimit(resolved) !== undefined;
   }
 
   async ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]> {
@@ -639,7 +687,7 @@ export class ModelCatalog implements CatalogLookup {
     if (singleModelId !== undefined && this.models === undefined) {
       const cachedBase = this.readDiskCache()?.find((model) => model.id === singleModelId);
       const resolved = this.applySavedMetadata(cachedBase ?? { id: singleModelId, name: singleModelId });
-      if (this.hasKnownContextWindow(resolved)) {
+      if (this.canSkipSingleModelFetch(singleModelId, resolved)) {
         this.models = [resolved];
         this.live = false;
         this.singleModelSkipped = true;

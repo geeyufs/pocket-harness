@@ -34,6 +34,55 @@ export function templateValue(
   return value;
 }
 
+const EXTRA_BODY_MAX_OUTPUT_KEYS = [
+  "max_output_tokens",
+  "max_completion_tokens",
+  "max_tokens",
+] as const;
+
+export function effectiveRequestMaxOutputTokens(
+  config: Pick<HarnessConfig, "apiStyle" | "maxTokens" | "extraBody">,
+): number | undefined {
+  const extra = config.extraBody;
+  const keys =
+    (config.apiStyle ?? "chat") === "responses"
+      ? (["max_output_tokens", "max_completion_tokens", "max_tokens"] as const)
+      : (["max_completion_tokens", "max_tokens", "max_output_tokens"] as const);
+  if (extra !== undefined) {
+    for (const key of keys) {
+      const value = extra[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+        return Math.floor(value);
+      }
+    }
+  }
+  if (
+    typeof config.maxTokens === "number" &&
+    Number.isFinite(config.maxTokens) &&
+    config.maxTokens >= 1
+  ) {
+    return Math.floor(config.maxTokens);
+  }
+  return undefined;
+}
+
+export function stripExtraBodyOutputLimits(
+  extraBody: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (extraBody === undefined) return undefined;
+  let hasOutputKey = false;
+  for (const key of EXTRA_BODY_MAX_OUTPUT_KEYS) {
+    if (Object.hasOwn(extraBody, key)) {
+      hasOutputKey = true;
+      break;
+    }
+  }
+  if (!hasOutputKey) return extraBody;
+  const sanitized = { ...extraBody };
+  for (const key of EXTRA_BODY_MAX_OUTPUT_KEYS) delete sanitized[key];
+  return sanitized;
+}
+
 export function mergeExtraBody(
   body: Record<string, unknown>,
   extra: Record<string, unknown> | undefined,

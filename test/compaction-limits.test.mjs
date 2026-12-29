@@ -6,8 +6,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
-import { applyModelMetadata, ModelCatalog } from "../dist/catalog.js";
-import { LlmError, extractMaxOutputLimit, isContextOverflowError, isOutputLimitError } from "../dist/llm.js";
+import { applyModelMetadata, ModelCatalog, modelInputLimit, modelTotalContextWindow } from "../dist/catalog.js";
+import {
+  compactionThreshold,
+  effectiveInputBudget,
+  resolveCompactionReserve,
+  selectCompactionTranscript,
+} from "../dist/context.js";
+import {
+  LlmError,
+  effectiveRequestMaxOutputTokens,
+  extractMaxOutputLimit,
+  isContextOverflowError,
+  isOutputLimitError,
+  stripExtraBodyOutputLimits,
+} from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 
 function sse(payload) {
@@ -380,4 +393,297 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test("catalog parses, caches, and applies per-model inputLimit with global override precedence", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-input-limit-"));
+  const sockets = new Set();
+  let modelFetches = 0;
+  const server = http.createServer((request, response) => {
+    modelFetches += 1;
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(
+      JSON.stringify({
+        data: [
+          {
+            id: "split-model",
+            name: "Split",
+            context_length: 150_000,
+            input_limit: 100_000,
+            max_output_tokens: 50_000,
+          },
+          {
+            id: "gpt5-shape",
+            name: "GPT5 Shape",
+            context_length: 400_000,
+            max_input_tokens: 272_000,
+            max_output_tokens: 128_000,
+          },
+          {
+            id: "nested-input",
+            name: "Nested Input",
+            context_length: 128_000,
+            limits: { input: 90_000, max_output: 16_000 },
+          },
+          {
+            id: "input-only",
+            name: "Input Only",
+            input_token_limit: 64_000,
+          },
+          {
+            id: "hostile-input",
+            name: "Hostile Input",
+            context_length: 50_000,
+            input_limit: 200_000,
+          },
+          {
+            id: "invalid-input",
+            name: "Invalid Input",
+            context_length: 80_000,
+            input_limit: -500,
+          },
+          {
+            id: "shared-pool",
+            name: "Shared Pool",
+            context_length: 150_000,
+            max_output_tokens: 40_000,
+          },
+          {
+            id: "saved-input-only",
+            name: "Saved Input Only",
+            context_length: 128_000,
+          },
+        ],
+      }),
+    );
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    const config = {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: "test-key",
+      model: "split-model",
+      dataDir,
+    };
+    const catalog = new ModelCatalog(config);
+    const models = await catalog.ensureLoaded();
+    const byId = new Map(models.map((model) => [model.id, model]));
+
+    assert.equal(byId.get("split-model").contextLength, 150_000);
+    assert.equal(byId.get("split-model").inputLimit, 100_000);
+    assert.equal(byId.get("gpt5-shape").inputLimit, 272_000);
+    assert.equal(byId.get("nested-input").inputLimit, 90_000);
+    assert.equal(byId.get("input-only").contextLength, undefined);
+    assert.equal(byId.get("input-only").inputLimit, 64_000);
+    assert.equal(byId.get("invalid-input").inputLimit, undefined);
+
+    // Effective helpers clamp hostile inputLimit > contextLength and handle input-only models.
+    assert.equal(modelInputLimit(byId.get("split-model")), 100_000);
+    assert.equal(modelTotalContextWindow(byId.get("split-model")), 150_000);
+    assert.equal(modelInputLimit(byId.get("input-only")), 64_000);
+    assert.equal(modelTotalContextWindow(byId.get("input-only")), 64_000);
+    assert.equal(modelInputLimit(byId.get("hostile-input")), 50_000);
+    assert.equal(modelTotalContextWindow(byId.get("hostile-input")), 50_000);
+    assert.equal(modelInputLimit(byId.get("shared-pool")), 150_000);
+    assert.equal(modelTotalContextWindow(byId.get("shared-pool")), 150_000);
+
+    // applyModelMetadata populates both input cap and total window, and honors global contextWindow.
+    const target = { model: "split-model" };
+    applyModelMetadata(target, config, models);
+    assert.equal(target.contextWindow, 100_000);
+    assert.equal(target.totalContextWindow, 150_000);
+
+    target.model = "input-only";
+    applyModelMetadata(target, config, models);
+    assert.equal(target.contextWindow, 64_000);
+    assert.equal(target.totalContextWindow, 64_000);
+
+    target.model = "hostile-input";
+    applyModelMetadata(target, config, models);
+    assert.equal(target.contextWindow, 50_000);
+    assert.equal(target.totalContextWindow, 50_000);
+
+    target.model = "split-model";
+    applyModelMetadata(target, { ...config, contextWindow: 80_000 }, models);
+    assert.equal(target.contextWindow, 80_000);
+    assert.equal(target.totalContextWindow, 80_000);
+
+    target.model = "missing-model";
+    applyModelMetadata(target, config, models);
+    assert.equal(target.contextWindow, undefined);
+    assert.equal(target.totalContextWindow, undefined);
+
+    // Legacy pre-upgrade disk cache (without inputLimitParsed) refreshes once in single-model mode so it learns inputLimit.
+    const cacheFilePath = path.join(dataDir, "model-catalog-cache.json");
+    const legacyCache = JSON.parse(fs.readFileSync(cacheFilePath, "utf8"));
+    for (const entry of Object.values(legacyCache.entries)) {
+      delete entry.inputLimitParsed;
+      for (const model of entry.models) delete model.inputLimit;
+    }
+    fs.writeFileSync(cacheFilePath, JSON.stringify(legacyCache), "utf8");
+    const fetchesBeforeLegacy = modelFetches;
+    const legacyCatalog = new ModelCatalog({
+      ...config,
+      availableModels: ["split-model"],
+    });
+    const refreshedFromLegacy = await legacyCatalog.ensureLoaded();
+    assert.equal(modelFetches, fetchesBeforeLegacy + 1);
+    assert.equal(refreshedFromLegacy[0].contextLength, 150_000);
+    assert.equal(refreshedFromLegacy[0].inputLimit, 100_000);
+
+    // Upgraded disk cache now skips /models in single-model mode and preserves inputLimit.
+    const fetchesBeforeCacheCheck = modelFetches;
+    const cachedCatalog = new ModelCatalog({
+      ...config,
+      availableModels: ["split-model"],
+    });
+    const cachedModels = await cachedCatalog.ensureLoaded();
+    assert.equal(cachedModels.length, 1);
+    assert.equal(cachedModels[0].inputLimit, 100_000);
+    assert.equal(cachedModels[0].contextLength, 150_000);
+    assert.equal(modelFetches, fetchesBeforeCacheCheck);
+
+    // Saved inputLimit alone (without contextLength) fetches /models once to discover total contextLength,
+    // then skips /models on subsequent runs using the upgraded disk cache.
+    const savedOnlyDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-input-only-cache-"));
+    try {
+      const savedOnlyCfg = {
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKey: "test-key",
+        model: "saved-input-only",
+        availableModels: ["saved-input-only"],
+        modelCatalog: { "saved-input-only": { inputLimit: 64_000 } },
+        dataDir: savedOnlyDataDir,
+      };
+      const firstSavedOnly = new ModelCatalog(savedOnlyCfg);
+      const discovered = await firstSavedOnly.ensureLoaded();
+      assert.equal(modelFetches, fetchesBeforeCacheCheck + 1);
+      assert.equal(discovered[0].inputLimit, 64_000);
+      assert.equal(discovered[0].contextLength, 128_000);
+
+      const secondSavedOnly = new ModelCatalog(savedOnlyCfg);
+      const cachedSavedOnly = await secondSavedOnly.ensureLoaded();
+      assert.equal(modelFetches, fetchesBeforeCacheCheck + 1);
+      assert.equal(cachedSavedOnly[0].inputLimit, 64_000);
+      assert.equal(cachedSavedOnly[0].contextLength, 128_000);
+    } finally {
+      fs.rmSync(savedOnlyDataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("separate input limit avoids double-reserving output headroom while honoring both caps", () => {
+  // 150k total / 100k input -> 50k dedicated output room. 40k output fits inside dedicated room.
+  const splitReserve = resolveCompactionReserve(100_000, undefined, 40_000, 150_000);
+  assert.equal(splitReserve, 16_384);
+  assert.equal(compactionThreshold(100_000, splitReserve), 83_616);
+
+  // GPT-5 shape: 400k total / 272k input -> 128k dedicated output room.
+  const gpt5Reserve = resolveCompactionReserve(272_000, undefined, 128_000, 400_000);
+  assert.equal(gpt5Reserve, 40_800);
+  assert.equal(compactionThreshold(272_000, gpt5Reserve), 231_200);
+
+  // Overlapping case: 150k total / 100k input, 70k required output exceeds 50k dedicated room by 20k.
+  const overlapReserve = resolveCompactionReserve(100_000, undefined, 70_000, 150_000);
+  assert.equal(overlapReserve, 20_000);
+  assert.equal(compactionThreshold(100_000, overlapReserve), 80_000);
+
+  // Explicit buffer respects both buffer and uncovered output overlap.
+  assert.equal(resolveCompactionReserve(100_000, 5_000, 40_000, 150_000), 5_000);
+  assert.equal(resolveCompactionReserve(100_000, 5_000, 70_000, 150_000), 20_000);
+
+  // Shared-pool model (no separate input cap): preserves existing 40k output reservation.
+  const sharedReserve = resolveCompactionReserve(150_000, undefined, 40_000, 150_000);
+  assert.equal(sharedReserve, 40_000);
+  assert.equal(compactionThreshold(150_000, sharedReserve), 110_000);
+
+  // Boundary clamp: huge output request never yields zero or negative threshold.
+  const tinyReserve = resolveCompactionReserve(1_000, undefined, 5_000, 1_500);
+  assert.equal(tinyReserve, 999);
+  assert.equal(compactionThreshold(1_000, tinyReserve), 1);
+
+  // effectiveInputBudget honors min(inputLimit, totalContext - requiredOutput).
+  assert.equal(effectiveInputBudget(100_000, 40_000, 150_000), 100_000);
+  assert.equal(effectiveInputBudget(100_000, 70_000, 150_000), 80_000);
+  assert.equal(effectiveInputBudget(150_000, 40_000, 150_000), 110_000);
+  assert.equal(effectiveInputBudget(100_000, 200_000, 150_000), 1);
+
+  // Summarizer transcript budgeting does not double-subtract dedicated output room.
+  const mediumHistory = [
+    { role: "user", content: "Request " + "a".repeat(45_000) },
+    { role: "assistant", content: "Answer " + "b".repeat(45_000) },
+  ];
+  // ~22.5k tokens of conversation: fits full inside 30k input / 40k total with 10k output reserve,
+  // but must downgrade inside a 30k shared pool (only 20k input left after 10k output reserve).
+  const splitTranscript = selectCompactionTranscript(
+    mediumHistory,
+    undefined,
+    undefined,
+    30_000,
+    10_000,
+    undefined,
+    [],
+    40_000,
+  );
+  assert.equal(splitTranscript.level, "full");
+
+  const sharedTranscript = selectCompactionTranscript(
+    mediumHistory,
+    undefined,
+    undefined,
+    30_000,
+    10_000,
+    undefined,
+    [],
+    30_000,
+  );
+  assert.notEqual(sharedTranscript.level, "full");
+
+  // extraBody output limits override maxTokens for reserve math and are stripped from summarizer requests.
+  assert.equal(
+    effectiveRequestMaxOutputTokens({
+      apiStyle: "chat",
+      maxTokens: 16_000,
+      extraBody: { max_tokens: 70_000, foo: "bar" },
+    }),
+    70_000,
+  );
+  assert.equal(
+    effectiveRequestMaxOutputTokens({
+      apiStyle: "responses",
+      maxTokens: 16_000,
+      extraBody: { max_output_tokens: 70_000 },
+    }),
+    70_000,
+  );
+  assert.deepEqual(
+    stripExtraBodyOutputLimits({
+      max_tokens: 70_000,
+      max_completion_tokens: 60_000,
+      max_output_tokens: 50_000,
+      temperature: 0.2,
+    }),
+    { temperature: 0.2 },
+  );
+  assert.equal(
+    compactionThreshold(
+      100_000,
+      resolveCompactionReserve(
+        100_000,
+        undefined,
+        effectiveRequestMaxOutputTokens({ apiStyle: "chat", extraBody: { max_tokens: 70_000 } }),
+        150_000,
+      ),
+    ),
+    80_000,
+  );
 });

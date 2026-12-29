@@ -51,7 +51,11 @@ export async function executeTool(
           throw new ToolInputError("This deletion requires an interactive client to approve the preview.");
         }
         if (context.commitFileEdit !== undefined && edit.paths !== undefined) {
-          await context.commitFileEdit(edit.paths, edit.commit, edit.unrestorablePaths);
+          if (edit.commitWithCheckpoint !== undefined) {
+            await edit.commitWithCheckpoint((mutate) => context.commitFileEdit!(edit.paths!, mutate, edit.unrestorablePaths));
+          } else {
+            await context.commitFileEdit(edit.paths, edit.commit, edit.unrestorablePaths);
+          }
         } else {
           await edit.commit();
         }

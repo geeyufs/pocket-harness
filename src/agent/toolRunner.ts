@@ -617,12 +617,18 @@ export class ToolRunnerManager {
       const commitFileEdit = recorder === undefined ? undefined :
         (paths: readonly string[], commit: () => Promise<void>, unrestorablePaths?: readonly string[]) =>
           recorder.record(paths, signal, commit, (warning) => {
-            checkpointWarning = warning;
+            checkpointWarning = checkpointWarning === undefined ? warning : `${checkpointWarning}\n${warning}`;
             host.debug?.(warning);
           }, unrestorablePaths);
       if (edit !== undefined) {
         if (edit.paths !== undefined && commitFileEdit !== undefined) {
-          await commitFileEdit(edit.paths, edit.commit, edit.unrestorablePaths);
+          const editPaths = edit.paths;
+          const editUnrestorable = edit.unrestorablePaths;
+          if (edit.commitWithCheckpoint !== undefined) {
+            await edit.commitWithCheckpoint((mutate) => commitFileEdit(editPaths, mutate, editUnrestorable));
+          } else {
+            await commitFileEdit(editPaths, edit.commit, editUnrestorable);
+          }
         } else {
           await edit.commit();
         }
@@ -842,8 +848,11 @@ export class ToolRunnerManager {
           error instanceof PartialRollbackError ||
           (isAbortError(error) && error.message.length > 0 && error.message !== "Aborted");
         const cancelNote = detailedAbort ? `Cancelled. ${error.message}` : "Cancelled.";
-        if (recentOutput.trim().length > 0) {
-          const preservedOutput = `${recentOutput}\n\n${cancelNote}`;
+        const hasRecentOutput = recentOutput.trim().length > 0;
+        if (hasRecentOutput || checkpointWarning !== undefined) {
+          const preservedOutput = [hasRecentOutput ? recentOutput : "", cancelNote, checkpointWarning ?? ""]
+            .filter((entry) => entry.length > 0)
+            .join("\n\n");
           await host.emit({
             type: "tool_call_update",
             toolCallId: call.id,
@@ -868,7 +877,9 @@ export class ToolRunnerManager {
         status: "failed",
         content: textUpdate(message),
       });
-      if (error instanceof CancelledWithOutputError) throw error;
+      if (error instanceof CancelledWithOutputError) {
+        throw checkpointWarning === undefined ? error : new CancelledWithOutputError(message);
+      }
       return message;
     }
   }

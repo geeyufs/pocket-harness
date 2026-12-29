@@ -4144,9 +4144,20 @@ test("ACP turn checkpoints survive a restart and restore working files without c
   assert.deepEqual(fs.readFileSync(binary), bytes);
 
   const large = path.join(workspace, "large.bin");
-  fs.closeSync(fs.openSync(large, "wx"));
-  fs.truncateSync(large, 8 * 1024 * 1024 + 1);
-  assert.match(await run("Delete beyond the checkpoint limit", "delete_file", { path: "large.bin" }), /Deleted 1 file/);
+  fs.writeFileSync(large, `${"a".repeat(8 * 1024 * 1024)}Z`);
+  const largeEditOutput = await run("Edit beyond the checkpoint limit", "edit_file", {
+    path: "large.bin",
+    old_string: "aaaaZ",
+    new_string: "aaaa!",
+  });
+  assert.match(largeEditOutput, /Replaced 1 occurrence in large\.bin/);
+  assert.match(largeEditOutput, /Turn checkpoint is incomplete.*large\.bin.*8 MiB checkpoint limit/i);
+  assert.match(await run("Refuse an incomplete edit checkpoint", "restore_turn"), /incomplete/);
+  assert.equal(fs.readFileSync(large, "utf8").endsWith("aaaa!"), true);
+
+  const largeDeleteOutput = await run("Delete beyond the checkpoint limit", "delete_file", { path: "large.bin" });
+  assert.match(largeDeleteOutput, /Deleted 1 file/);
+  assert.match(largeDeleteOutput, /Turn checkpoint is incomplete.*large\.bin.*8 MiB checkpoint limit/i);
   assert.match(await run("Refuse an incomplete checkpoint", "restore_turn"), /incomplete/);
   assert.equal(fs.existsSync(large), false);
 });
@@ -4195,6 +4206,43 @@ test("ACP turn checkpoints flag folder entries they cannot restore", async (t) =
   assert.match(await run("Reject restore of partial folder", "restore_turn"), /incomplete/);
   assert.equal(fs.existsSync(folder), false);
   assert.equal(fs.existsSync(linkTarget), true);
+});
+
+test("ACP turn checkpoints preserve complete turns on declined Recycle Bin deletion", async (t) => {
+  const { workspace, client, prompt, set, model } = await issueSession(t, [], {
+    POCKET_HARNESS_RECYCLE_BIN_ENABLED: "true",
+    POCKET_HARNESS_RECYCLE_BIN_MAX_FILE_MB: "1",
+  });
+  await set("access_mode", "full_access");
+
+  const small = path.join(workspace, "small.txt");
+  const oversized = path.join(workspace, "oversized.bin");
+  fs.writeFileSync(small, "small-before");
+  fs.writeFileSync(oversized, Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
+
+  // Dismiss the Recycle Bin oversize prompt after editing small.txt in the same turn.
+  client.elicitationHandler = () => ({ action: "cancel" });
+  const beforeCount = client.notifications.length;
+  await prompt("Edit small then decline oversized deletion", [
+    ["write_file", { path: "small.txt", content: "small-after" }],
+    ["delete_file", { path: "oversized.bin" }],
+  ]);
+  const failedDelete = client.notifications
+    .slice(beforeCount)
+    .map((entry) => entry.params?.update)
+    .findLast((update) => update?.sessionUpdate === "tool_call_update" && update?.status === "failed");
+  assert.ok(failedDelete, "expected failed tool_call_update for dismissed Recycle Bin prompt");
+  const deleteText = JSON.stringify(failedDelete.content);
+  assert.match(deleteText, /Nothing was deleted/i);
+  assert.doesNotMatch(deleteText, /Turn checkpoint is incomplete/i);
+  assert.equal(fs.existsSync(oversized), true);
+
+  // Whole-turn restore must still succeed for small.txt.
+  client.elicitationHandler = () => ({ action: "accept", content: { allow: true } });
+  await prompt("Restore the turn", [["restore_turn", {}]]);
+  const restoreOut = model.calls.at(-1).messages.findLast((message) => message.role === "tool").content;
+  assert.match(restoreOut, /Restored 1 file/);
+  assert.equal(fs.readFileSync(small, "utf8"), "small-before");
 });
 
 test("ACP uses the original custom command as the session placeholder", async (t) => {

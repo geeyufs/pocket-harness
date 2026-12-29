@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
@@ -30,11 +31,16 @@ const checkpointSchema = z.object({
     issue: z.string().optional(),
   })).max(MAX_PATHS),
   incomplete: z.boolean(),
+  omittedPaths: z.boolean().optional(),
 });
 
 export type TurnFileCheckpoint = z.infer<typeof checkpointSchema>;
 export type TurnFileState = z.infer<typeof fileStateSchema>;
 type TurnFile = TurnFileCheckpoint["files"][number];
+
+export function isTurnFileComplete(file: TurnFile): boolean {
+  return file.issue === undefined && file.before !== undefined && file.after !== undefined;
+}
 
 export function parseTurnFileCheckpoint(text: string, id: string): TurnFileCheckpoint {
   const parsed = checkpointSchema.parse(JSON.parse(text));
@@ -111,6 +117,29 @@ function encodeTurnFileState(bytes: Buffer, mode: number): NonNullable<TurnFileS
   return { bytes: bytes.toString("base64"), mode };
 }
 
+function sameFileStat(left: BigIntStats | undefined, right: BigIntStats | undefined): boolean {
+  return left !== undefined && right !== undefined &&
+    left.dev === right.dev && left.ino === right.ino && left.mode === right.mode &&
+    left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+async function statForNoopCheck(
+  filePath: string,
+  lstat: (target: string) => Promise<BigIntStats>,
+): Promise<BigIntStats | null | undefined> {
+  try {
+    return await lstat(filePath);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+  }
+}
+
+function sameNoopStat(left: BigIntStats | null | undefined, right: BigIntStats | null | undefined): boolean {
+  if (left === undefined || right === undefined) return false;
+  if (left === null || right === null) return left === right;
+  return sameFileStat(left, right);
+}
+
 export async function readTurnFileState(workspace: Workspace, filePath: string): Promise<TurnFileState> {
   validateTurnFilePath(workspace, filePath);
   const stat = await fs.lstat(filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -146,25 +175,31 @@ export async function readTurnFileState(workspace: Workspace, filePath: string):
 export class TurnFileRecorder {
   readonly id = `${Date.now()}-${randomUUID()}`;
   private files = new Map<string, TurnFile>();
-  private droppedPaths = new Set<string>();
-  private incomplete = false;
+  private droppedPaths = new Map<string, string>();
+  private omittedPaths = false;
   private fileDataChars = 0;
   private queue = Promise.resolve();
 
   private readonly maxCheckpointBytes: number;
   private readonly maxFileDataChars: number;
+  private readonly statEntry: (filePath: string) => Promise<BigIntStats>;
 
   constructor(
     private readonly workspace: Workspace,
     private readonly save: (id: string, text: string | undefined) => Promise<void>,
-    options?: { maxCheckpointBytes?: number; maxFileDataChars?: number },
+    options?: {
+      maxCheckpointBytes?: number;
+      maxFileDataChars?: number;
+      lstat?: (filePath: string) => Promise<BigIntStats>;
+    },
   ) {
     this.maxCheckpointBytes = options?.maxCheckpointBytes ?? MAX_TURN_FILE_CHECKPOINT_BYTES;
     this.maxFileDataChars = options?.maxFileDataChars ?? MAX_FILE_DATA_CHARS;
+    this.statEntry = options?.lstat ?? ((filePath) => fs.lstat(filePath, { bigint: true }));
   }
 
   get hasCheckpoint(): boolean {
-    return this.incomplete || this.files.size > 0;
+    return this.omittedPaths || this.files.size > 0;
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
@@ -177,6 +212,7 @@ export class TurnFileRecorder {
     try {
       return await readTurnFileState(this.workspace, file.path);
     } catch (error) {
+      this.clearFileData(file);
       file.issue = error instanceof Error ? error.message : String(error);
       return undefined;
     }
@@ -223,9 +259,16 @@ export class TurnFileRecorder {
     newEntryKeys: readonly string[] = [],
   ): Promise<void> {
     if (!this.hasCheckpoint) return this.save(this.id, undefined);
-    const checkpoint = (): TurnFileCheckpoint => ({
-      id: this.id, cwd: this.workspace.cwd, files: [...this.files.values()], incomplete: this.incomplete,
-    });
+    const checkpoint = (): TurnFileCheckpoint => {
+      const files = [...this.files.values()];
+      return {
+        id: this.id,
+        cwd: this.workspace.cwd,
+        files,
+        incomplete: this.omittedPaths || files.some((file) => !isTurnFileComplete(file)),
+        omittedPaths: this.omittedPaths,
+      };
+    };
     let text = JSON.stringify(checkpoint());
     if (Buffer.byteLength(text) > this.maxCheckpointBytes) {
       const stripPayload = (key: string): boolean => {
@@ -243,7 +286,7 @@ export class TurnFileRecorder {
         if (entry === undefined) return false;
         this.fileDataChars -= (entry.before?.bytes.length ?? 0) + (entry.after?.bytes.length ?? 0);
         this.files.delete(key);
-        this.droppedPaths.add(key);
+        this.droppedPaths.set(key, entry.issue ?? STORAGE_LIMIT_ISSUE);
         return true;
       };
 
@@ -273,7 +316,7 @@ export class TurnFileRecorder {
       for (const key of newUnrestorableOrder) {
         if (Buffer.byteLength(text) <= this.maxCheckpointBytes) break;
         if (dropEntry(key)) {
-          this.incomplete = true;
+          this.omittedPaths = true;
           text = JSON.stringify(checkpoint());
         }
       }
@@ -289,7 +332,7 @@ export class TurnFileRecorder {
         for (const key of newUsableOrder) {
           if (Buffer.byteLength(text) <= this.maxCheckpointBytes) break;
           if (dropEntry(key)) {
-            this.incomplete = true;
+            this.omittedPaths = true;
             text = JSON.stringify(checkpoint());
           }
         }
@@ -312,14 +355,88 @@ export class TurnFileRecorder {
         if (stripPayload(key)) text = JSON.stringify(checkpoint());
       }
       if (Buffer.byteLength(text) > this.maxCheckpointBytes) {
-        this.incomplete = true;
         for (const key of existingOrder) {
           if (Buffer.byteLength(text) <= this.maxCheckpointBytes) break;
-          if (dropEntry(key)) text = JSON.stringify(checkpoint());
+          if (dropEntry(key)) {
+            this.omittedPaths = true;
+            text = JSON.stringify(checkpoint());
+          }
         }
       }
     }
     await this.save(this.id, text);
+  }
+
+  private collectIntactNonTargets(
+    source: ReadonlyMap<string, TurnFile>,
+    targets: ReadonlyMap<string, string>,
+  ): Map<string, string> {
+    const intact = new Map<string, string>();
+    for (const [key, entry] of source) {
+      if (!targets.has(key) && isTurnFileComplete(entry)) intact.set(key, entry.path);
+    }
+    return intact;
+  }
+
+  private recordEvictedEarlier(
+    intactBefore: ReadonlyMap<string, string>,
+    evicted: Map<string, string>,
+  ): void {
+    for (const [key, filePath] of intactBefore) {
+      const after = this.files.get(key);
+      if (after === undefined || !isTurnFileComplete(after)) {
+        evicted.set(key, filePath);
+      }
+    }
+  }
+
+  private buildIssueWarning(
+    targets: ReadonlyMap<string, string>,
+    evictedEarlier: ReadonlyMap<string, string>,
+  ): string | undefined {
+    const issues: Array<{ display: string; reason: string }> = [];
+    const seen = new Set<string>();
+    const addIssue = (key: string, filePath: string, reason: string): void => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      issues.push({
+        display: this.workspace.display(filePath),
+        reason: reason.replace(/\.+$/u, ""),
+      });
+    };
+    for (const [key, filePath] of targets) {
+      const droppedReason = this.droppedPaths.get(key);
+      if (droppedReason !== undefined) {
+        addIssue(key, filePath, droppedReason);
+        continue;
+      }
+      const entry = this.files.get(key);
+      if (entry !== undefined && !isTurnFileComplete(entry)) {
+        addIssue(key, entry.path, entry.issue ?? "Checkpoint capture did not complete.");
+      }
+    }
+    for (const [key, filePath] of evictedEarlier) {
+      const droppedReason = this.droppedPaths.get(key);
+      if (droppedReason !== undefined) {
+        addIssue(key, filePath, droppedReason);
+        continue;
+      }
+      const entry = this.files.get(key);
+      if (entry === undefined || !isTurnFileComplete(entry)) {
+        addIssue(key, filePath, entry?.issue ?? STORAGE_LIMIT_ISSUE);
+      }
+    }
+    if (issues.length === 0) return undefined;
+    if (issues.length === 1) {
+      const { display, reason } = issues[0]!;
+      return `Warning: Turn checkpoint is incomplete; ${JSON.stringify(display)} cannot be restored from this turn's checkpoint (${reason}).`;
+    }
+    const preview = issues
+      .slice(0, 3)
+      .map(({ display, reason }) => `${JSON.stringify(display)} (${reason})`)
+      .join(", ");
+    const extra = issues.length > 3 ? `, and ${issues.length - 3} more` : "";
+    return `Warning: Turn checkpoint is incomplete; ${issues.length} paths cannot be restored from this turn's checkpoint: ${preview}${extra}.`;
   }
 
   async record(
@@ -339,26 +456,46 @@ export class TurnFileRecorder {
       targets.set(key, filePath);
     }
     if (targets.size === 0) return mutate();
+    const evictedEarlier = new Map<string, string>();
+    const preEvictedRestore = new Map<string, {
+      previous: TurnFile;
+      afterPrePersist: TurnFile | undefined;
+      droppedInPre: boolean;
+    }>();
+    const targetNoopSnapshots = new Map<string, {
+      filePath: string;
+      previous: TurnFile | undefined;
+      afterPrePersist: TurnFile | undefined;
+      droppedInPre: boolean;
+      preStat: BigIntStats | null | undefined;
+    }>();
     const recorded = await this.enqueue(async () => {
       throwIfAborted(signal);
       const previousFiles = new Map(this.files);
-      const previousDroppedPaths = new Set(this.droppedPaths);
+      const previousDroppedPaths = new Map(this.droppedPaths);
       const previousDataChars = this.fileDataChars;
-      const previouslyIncomplete = this.incomplete;
-      const touched: Array<{ file: TurnFile; current: TurnFileState | undefined; newUnrestorable?: boolean; isNew?: boolean }> = [];
+      const previouslyOmittedPaths = this.omittedPaths;
+      const intactBeforePre = this.collectIntactNonTargets(previousFiles, targets);
+      const touched: Array<{
+        file: TurnFile;
+        current: TurnFileState | undefined;
+        newUnrestorable?: boolean;
+        isNew?: boolean;
+      }> = [];
       for (const [key, filePath] of targets) {
         if (this.droppedPaths.has(key)) {
-          this.incomplete = true;
+          this.omittedPaths = true;
           continue;
         }
         const previous = this.files.get(key);
         if (previous === undefined && this.files.size >= MAX_PATHS) {
-          this.droppedPaths.add(key);
-          this.incomplete = true;
+          this.droppedPaths.set(key, `Turn exceeded the ${MAX_PATHS}-file checkpoint limit.`);
+          this.omittedPaths = true;
           continue;
         }
         const file = previous === undefined ? { path: filePath } : { ...previous };
         if (unrestorable.has(key)) {
+          this.clearFileData(file);
           file.issue ??= "A turn checkpoint cannot restore this folder entry.";
           this.files.set(key, file);
           touched.push({ file, current: undefined, newUnrestorable: previous === undefined, isNew: previous === undefined });
@@ -367,12 +504,17 @@ export class TurnFileRecorder {
         let current: TurnFileState | undefined;
         if (file.issue === undefined) {
           current = await this.capture(file);
-          if (previous === undefined) {
-            this.setState(file, "before", current);
-          } else if (current !== undefined && (file.after === undefined || !sameTurnFileState(file.after, current))) {
-            file.issue = "File changed between tool calls in this turn.";
+          if (file.issue === undefined) {
+            if (previous === undefined) {
+              this.setState(file, "before", current);
+            } else if (current !== undefined && (file.after === undefined || !sameTurnFileState(file.after, current))) {
+              this.clearFileData(file);
+              file.issue = "File changed between tool calls in this turn.";
+            }
+            if (file.issue === undefined) {
+              this.setState(file, "after", undefined);
+            }
           }
-          this.setState(file, "after", undefined);
         }
         this.files.set(key, file);
         touched.push({ file, current, isNew: previous === undefined });
@@ -385,8 +527,33 @@ export class TurnFileRecorder {
         this.files = previousFiles;
         this.droppedPaths = previousDroppedPaths;
         this.fileDataChars = previousDataChars;
-        this.incomplete = previouslyIncomplete;
+        this.omittedPaths = previouslyOmittedPaths;
         throw new Error("Could not save the file checkpoint before editing. The file operation did not run.", { cause: error });
+      }
+      this.recordEvictedEarlier(intactBeforePre, evictedEarlier);
+      for (const key of evictedEarlier.keys()) {
+        const previous = previousFiles.get(key);
+        if (previous !== undefined) {
+          preEvictedRestore.set(key, {
+            previous,
+            afterPrePersist: this.files.get(key),
+            droppedInPre: !previousDroppedPaths.has(key) && this.droppedPaths.has(key),
+          });
+        }
+      }
+      for (const [key, filePath] of targets) {
+        if (unrestorable.has(key)) continue;
+        const droppedInPre = !previousDroppedPaths.has(key) && this.droppedPaths.has(key);
+        const afterPrePersist = this.files.get(key);
+        if (droppedInPre || afterPrePersist === undefined || afterPrePersist.issue !== undefined) {
+          targetNoopSnapshots.set(key, {
+            filePath,
+            previous: previousFiles.get(key),
+            afterPrePersist,
+            droppedInPre,
+            preStat: await statForNoopCheck(filePath, this.statEntry),
+          });
+        }
       }
       return touched;
     });
@@ -396,7 +563,31 @@ export class TurnFileRecorder {
       await mutate();
       succeeded = true;
     } finally {
+      let issueWarning: string | undefined;
+      let saveFailed = false;
       await this.enqueue(async () => {
+        const entryDataChars = (entry: TurnFile | undefined): number =>
+          (entry?.before?.bytes.length ?? 0) + (entry?.after?.bytes.length ?? 0);
+        const restoredNoopKeys = new Set<string>();
+        if (!succeeded && targetNoopSnapshots.size > 0) {
+          for (const [key, snap] of targetNoopSnapshots) {
+            const currentEntry = this.files.get(key);
+            if (currentEntry !== snap.afterPrePersist) continue;
+            if (snap.droppedInPre && !this.droppedPaths.has(key)) continue;
+            const postStat = await statForNoopCheck(snap.filePath, this.statEntry);
+            if (!sameNoopStat(snap.preStat, postStat)) continue;
+            this.fileDataChars -= entryDataChars(currentEntry);
+            if (snap.droppedInPre) this.droppedPaths.delete(key);
+            if (snap.previous === undefined) {
+              this.files.delete(key);
+            } else {
+              this.files.set(key, snap.previous);
+              this.fileDataChars += entryDataChars(snap.previous);
+            }
+            restoredNoopKeys.add(key);
+          }
+          this.omittedPaths = this.droppedPaths.size > 0;
+        }
         const touchedKeys = recorded.map(({ file }) => pathKey(file.path));
         const newEntryKeys = recorded.filter((entry) => entry.isNew === true).map(({ file }) => pathKey(file.path));
         // Process previously captured files before newly added entries so a revisited intact file is not displaced.
@@ -404,20 +595,41 @@ export class TurnFileRecorder {
           ...recorded.filter((entry) => entry.isNew !== true),
           ...recorded.filter((entry) => entry.isNew === true),
         ];
+        const intactBeforePost = this.collectIntactNonTargets(this.files, targets);
+        let allTargetsUnchanged = !succeeded;
+        for (const [key] of targets) {
+          if (targetNoopSnapshots.has(key) && !restoredNoopKeys.has(key)) {
+            allTargetsUnchanged = false;
+          }
+        }
         for (const { file, current, newUnrestorable, isNew } of orderedRecorded) {
           const key = pathKey(file.path);
-          if (this.files.get(key) !== file) continue;
+          if (restoredNoopKeys.has(key)) continue;
+          if (this.files.get(key) !== file) {
+            allTargetsUnchanged = false;
+            continue;
+          }
           if (file.issue !== undefined) {
-            // A failure before the entry was removed does not make it unrecoverable.
+            // A failure before the entry was modified or removed does not make it unrecoverable.
             if (!succeeded && newUnrestorable) {
               const remainingEntry = await fs.lstat(file.path).catch(() => undefined);
-              if (remainingEntry !== undefined) this.files.delete(key);
+              if (remainingEntry !== undefined) {
+                this.files.delete(key);
+                continue;
+              }
             }
+            allTargetsUnchanged = false;
             continue;
           }
           const after = await this.capture(file);
+          if (file.issue !== undefined) {
+            allTargetsUnchanged = false;
+            continue;
+          }
           if (!succeeded && current !== undefined && after !== undefined && !sameTurnFileState(current, after)) {
+            this.clearFileData(file);
             file.issue = "File changed while the tool failed. The checkpoint cannot attribute this change to the turn.";
+            allTargetsUnchanged = false;
             continue;
           }
           // Check unchanged equality before charging `after` against maxFileDataChars so reverting an edit near the cap succeeds cleanly.
@@ -427,11 +639,30 @@ export class TurnFileRecorder {
             continue;
           }
           this.setState(file, "after", after, isNew ? undefined : newEntryKeys);
+          if (file.issue !== undefined) allTargetsUnchanged = false;
+        }
+        if (allTargetsUnchanged && preEvictedRestore.size > 0) {
+          for (const [key, saved] of preEvictedRestore) {
+            const currentEntry = this.files.get(key);
+            if (currentEntry !== saved.afterPrePersist) continue;
+            this.fileDataChars -= entryDataChars(currentEntry);
+            if (saved.droppedInPre) this.droppedPaths.delete(key);
+            this.files.set(key, saved.previous);
+            this.fileDataChars += entryDataChars(saved.previous);
+            evictedEarlier.delete(key);
+          }
+          this.omittedPaths = this.droppedPaths.size > 0;
         }
         await this.persist(touchedKeys, newEntryKeys);
+        this.recordEvictedEarlier(intactBeforePost, evictedEarlier);
+        issueWarning = this.buildIssueWarning(targets, evictedEarlier);
       }).catch(() => {
+        saveFailed = true;
         warn("Could not finish saving the file checkpoint. Review the working files before relying on this turn's checkpoint.");
       });
+      if (!saveFailed && issueWarning !== undefined) {
+        warn(issueWarning);
+      }
     }
   }
 }

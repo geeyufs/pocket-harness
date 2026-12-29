@@ -6,7 +6,7 @@ import { writeDebugLog } from "../../debugLog.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles, type GitIgnoreWalkState } from "../../gitignore.js";
 import type { ToolContext, ToolContent, ToolDescriptor, ToolResult } from "../../types.js";
 import { pathIsWithinRoot, type Workspace } from "../../workspace.js";
-import { decodeTurnFileBytes, decodeTurnFileBytesAsync, readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
+import { decodeTurnFileBytes, decodeTurnFileBytesAsync, isTurnFileComplete, readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
 import { readExistingSnapshotIfPresent } from "../read/common.js";
 import { createGitRevisionRepoResolver, readGitRevisionTextFile } from "../git/exec.js";
@@ -16,6 +16,7 @@ import { formatEditNotFoundHint } from "./hint.js";
 export interface PreparedEdit {
   result: ToolResult;
   commit: () => Promise<void>;
+  commitWithCheckpoint?: (record: (mutate: () => Promise<void>) => Promise<void>) => Promise<void>;
   descriptor?: ToolDescriptor;
   preview?: ToolContent[];
   paths?: readonly string[];
@@ -69,10 +70,9 @@ export async function prepareTurnFileTool(
   if (checkpoint === undefined) return noMutation(`No previous turn file checkpoint. ${TURN_FILE_SCOPE}`);
 
   const files = checkpoint.files.filter((file) => selectedPath === undefined || path.relative(selectedPath, file.path) === "");
-  const isFileComplete = (file: TurnFileCheckpoint["files"][number]): boolean =>
-    file.issue === undefined && file.before !== undefined && file.after !== undefined;
-  const incomplete = checkpoint.incomplete || checkpoint.files.some((file) => !isFileComplete(file));
-  const hasRestorableFile = checkpoint.files.some(isFileComplete);
+  const hasIncompleteFile = checkpoint.files.some((file) => !isTurnFileComplete(file));
+  const incomplete = checkpoint.incomplete || hasIncompleteFile;
+  const hasRestorableFile = checkpoint.files.some(isTurnFileComplete);
   const header = [`Turn ${checkpoint.id}`, TURN_FILE_SCOPE];
   if (incomplete) {
     header.push(
@@ -157,13 +157,14 @@ export async function prepareTurnFileTool(
   if (selectedPath === undefined) {
     if (incomplete) throw new ToolInputError(`Turn ${checkpoint.id} is incomplete. Use diff_turn to inspect it.`);
   } else if (files.length === 0) {
-    if (checkpoint.incomplete) {
+    const hasOmittedPaths = checkpoint.omittedPaths ?? checkpoint.incomplete;
+    if (hasOmittedPaths) {
       throw new ToolInputError(
         `Turn ${checkpoint.id} is incomplete and did not record ${JSON.stringify(workspace.display(selectedPath))}. Use diff_turn to inspect it.`,
       );
     }
   } else {
-    const broken = files.find((file) => !isFileComplete(file));
+    const broken = files.find((file) => !isTurnFileComplete(file));
     if (broken !== undefined) {
       throw new ToolInputError(
         `Cannot restore ${JSON.stringify(workspace.display(broken.path))} from turn ${checkpoint.id}: ${broken.issue ?? "capture did not complete"}. Use diff_turn to inspect it.`,
@@ -235,17 +236,21 @@ export async function prepareTurnFileTool(
   };
 }
 
+export function validateEditTargets(context: ToolContext, paths: readonly string[]): void {
+  throwIfAborted(context.signal);
+  for (const target of paths) {
+    if (context.workspace.resolve(target, "write") !== target) {
+      throw new Error(`Edit target changed after preview: ${target}`);
+    }
+  }
+}
+
 export function preparedEdit(context: ToolContext, paths: string[], write: () => Promise<void>, result: ToolResult): PreparedEdit {
   return {
     result,
     paths,
     async commit() {
-      throwIfAborted(context.signal);
-      for (const target of paths) {
-        if (context.workspace.resolve(target, "write") !== target) {
-          throw new Error(`Edit target changed after preview: ${target}`);
-        }
-      }
+      validateEditTargets(context, paths);
       await write();
     },
   };
@@ -617,6 +622,12 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
     },
     commit: context.deletionProtection === undefined || throughGitPath ? commit :
       () => context.deletionProtection!.protect(groups, (entry) => verifyDeleteEntry(workspace, entry), commit),
+    ...(context.deletionProtection === undefined || throughGitPath
+      ? {}
+      : {
+          commitWithCheckpoint: (record) =>
+            context.deletionProtection!.protect(groups, (entry) => verifyDeleteEntry(workspace, entry), () => record(commit)),
+        }),
   };
 }
 

@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import * as zlib from "node:zlib";
+import { HarnessCore } from "../dist/agent.js";
+import { CancelledWithOutputError } from "../dist/agent/types.js";
+import { SessionStore } from "../dist/sessionStore.js";
 import { TurnFileRecorder, decodeTurnFileBytes, parseTurnFileCheckpoint, sameTurnFileState } from "../dist/turnFiles.js";
 import { commitPendingWrites } from "../dist/tools/edit/atomic.js";
-import { prepareTurnFileTool } from "../dist/tools.js";
+import { prepareEdit, prepareTurnFileTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
 async function fixture(t) {
@@ -22,14 +26,19 @@ async function fixture(t) {
 test("a failed file tool does not mark a concurrent edit as restorable", async (t) => {
   const { workspace, file, signal } = await fixture(t);
   let stored;
+  const warnings = [];
   const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
   const failure = new Error("Stale target");
   await assert.rejects(recorder.record([file], signal, async () => {
     await fs.writeFile(file, "concurrent edit");
     throw failure;
-  }, assert.fail), (error) => error === failure);
+  }, (message) => warnings.push(message)), (error) => error === failure);
   const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
   assert.match(checkpoint.files[0].issue, /cannot attribute/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*example\.txt.*cannot attribute/i);
   await assert.rejects(
     prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => checkpoint),
     /incomplete/,
@@ -44,16 +53,22 @@ test("a partial folder deletion retains checkpoint issues for entries it removed
   await fs.mkdir(removed);
   await fs.mkdir(remaining);
   let stored;
+  const warnings = [];
   const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
   const failure = new Error("Could not remove remaining folder");
 
   await assert.rejects(recorder.record([], signal, async () => {
     await fs.rmdir(removed);
     throw failure;
-  }, assert.fail, [removed, remaining]), (error) => error === failure);
+  }, (message) => warnings.push(message), [removed, remaining]), (error) => error === failure);
   const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
   assert.deepEqual(checkpoint.files.map((entry) => entry.path), [removed]);
   assert.match(checkpoint.files[0].issue, /cannot restore/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*removed.*cannot restore/i);
+  assert.doesNotMatch(warnings[0], /remaining/);
   assert.equal((await fs.stat(remaining)).isDirectory(), true);
 });
 
@@ -81,8 +96,12 @@ test("checkpoint save failures preserve whether the file operation ran and its o
     if (failMutation) await assert.rejects(mutation, (error) => error === failure);
     else await mutation;
     assert.equal(await fs.readFile(file, "utf8"), content);
+    assert.equal(warnings.length, 1);
     assert.match(warnings[0], /Could not finish saving/);
-    assert.equal(parseTurnFileCheckpoint(stored, recorder.id).files[0].after, undefined);
+    const partial = parseTurnFileCheckpoint(stored, recorder.id);
+    assert.equal(partial.incomplete, true);
+    assert.equal(partial.omittedPaths, false);
+    assert.equal(partial.files[0].after, undefined);
   }
 });
 
@@ -146,14 +165,20 @@ test("storage overflow frees overflowing snapshot, preserves earlier files, and 
   await fs.writeFile(file3, "small before");
 
   let stored;
+  const warnings = [];
   const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
   await recorder.record([file1], signal, () => fs.writeFile(file1, bin1After), assert.fail);
   // file2's `after` exceeds 31.75 MiB data budget: must mark file2 with storage limit issue, free file2's `before`, and keep file1.
-  await recorder.record([file2], signal, () => fs.writeFile(file2, bin2After), assert.fail);
-  // file3 is a later small edit that fits because file2's partial `before` snapshot was freed.
+  await recorder.record([file2], signal, () => fs.writeFile(file2, bin2After), (message) => warnings.push(message));
+  // file3 is a later small edit that fits because file2's partial `before` snapshot was freed (and must not re-warn about file2).
   await recorder.record([file3], signal, () => fs.writeFile(file3, "small after"), assert.fail);
 
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*bin2\.dat.*storage limit/i);
+
   const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
   assert.equal(checkpoint.files.length, 3);
   const entry1 = checkpoint.files.find((f) => f.path === file1);
   const entry2 = checkpoint.files.find((f) => f.path === file2);
@@ -208,6 +233,7 @@ test("serialized JSON overflow evicts only overflowing payloads without wiping e
   await fs.writeFile(file2, secondBefore);
 
   let stored;
+  const warnings = [];
   // Tight serialized cap (2200 bytes) with generous fileDataChars so persist() hits the serialized byte check on file2.
   const recorder = new TurnFileRecorder(
     workspace,
@@ -215,10 +241,14 @@ test("serialized JSON overflow evicts only overflowing payloads without wiping e
     { maxCheckpointBytes: 2_200, maxFileDataChars: 2_200 },
   );
   await recorder.record([file1], signal, () => fs.writeFile(file1, firstAfter), assert.fail);
-  await recorder.record([file2], signal, () => fs.writeFile(file2, secondAfter), assert.fail);
+  await recorder.record([file2], signal, () => fs.writeFile(file2, secondAfter), (message) => warnings.push(message));
 
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*second\.bin.*storage limit/i);
   assert.ok(Buffer.byteLength(stored) <= 2_200);
   const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
   assert.equal(checkpoint.files.length, 2, "must not wipe checkpoint.files on serialized overflow");
   const entry1 = checkpoint.files.find((f) => f.path === file1);
   const entry2 = checkpoint.files.find((f) => f.path === file2);
@@ -364,11 +394,15 @@ test("new metadata-only overflow drops new entries instead of stripping earlier 
   // while ALSO revisiting file1 in the same mixed batch.
   const longPaths = Array.from({ length: 8 }, (_, i) => path.join(workspace.cwd, `${"d".repeat(60)}-${i}`));
   const keepAfter2 = randomBytes(350);
-  await recorder.record([file1], signal, () => fs.writeFile(file1, keepAfter2), assert.fail, longPaths);
+  const warnings = [];
+  await recorder.record([file1], signal, () => fs.writeFile(file1, keepAfter2), (message) => warnings.push(message), longPaths);
 
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*8 paths cannot be restored/i);
   assert.ok(Buffer.byteLength(stored) <= 1_500);
   const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
   assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, true);
   const kept = checkpoint.files.find((f) => f.path === file1);
   assert.ok(kept, "earlier file must still be recorded");
   assert.equal(kept.issue, undefined, "revisited earlier file must not lose its snapshot to overflowing new metadata");
@@ -380,7 +414,10 @@ test("new metadata-only overflow drops new entries instead of stripping earlier 
   const droppedPath = longPaths.at(-1);
   assert.equal(checkpoint.files.some((f) => f.path === droppedPath), false);
   await fs.writeFile(droppedPath, "mid-turn state");
-  await recorder.record([droppedPath], signal, () => fs.writeFile(droppedPath, "later edit"), assert.fail);
+  const secondWarnings = [];
+  await recorder.record([droppedPath], signal, () => fs.writeFile(droppedPath, "later edit"), (message) => secondWarnings.push(message));
+  assert.equal(secondWarnings.length, 1);
+  assert.match(secondWarnings[0], /Turn checkpoint is incomplete/i);
   const afterSecondEdit = parseTurnFileCheckpoint(stored, recorder.id);
   assert.equal(afterSecondEdit.files.some((f) => f.path === droppedPath), false, "dropped path must stay dropped for the rest of the turn");
   await assert.rejects(
@@ -460,11 +497,16 @@ test("mixed batch preserves earlier file over new file, handles revert-to-origin
     { maxCheckpointBytes: 4_000, maxFileDataChars: 2_400 },
   );
   await rec1.record([file1], signal, () => fs.writeFile(file1, f1After1), assert.fail);
+  const warnings1 = [];
   await rec1.record([file1, file2], signal, async () => {
     await fs.writeFile(file1, f1After2);
     await fs.writeFile(file2, f2After);
-  }, assert.fail);
+  }, (message) => warnings1.push(message));
+  assert.equal(warnings1.length, 1);
+  assert.match(warnings1[0], /Turn checkpoint is incomplete.*newcomer\.bin.*storage limit/i);
   const cp1 = parseTurnFileCheckpoint(stored1, rec1.id);
+  assert.equal(cp1.incomplete, true);
+  assert.equal(cp1.omittedPaths, false);
   const e1 = cp1.files.find((f) => f.path === file1);
   const e2 = cp1.files.find((f) => f.path === file2);
   assert.equal(e1.issue, undefined, "previously intact file must stay restorable over new file in mixed batch");
@@ -512,10 +554,14 @@ test("mixed batch preserves earlier file over new file, handles revert-to-origin
     async (_id, content) => { stored3 = content; },
     { maxCheckpointBytes: 420, maxFileDataChars: 420 },
   );
-  await rec3.record([usable], signal, () => fs.writeFile(usable, "u-after"), assert.fail, [unrestorableLong]);
+  const warnings3 = [];
+  await rec3.record([usable], signal, () => fs.writeFile(usable, "u-after"), (message) => warnings3.push(message), [unrestorableLong]);
+  assert.equal(warnings3.length, 1);
+  assert.match(warnings3[0], /Turn checkpoint is incomplete.*cannot restore/i);
   assert.ok(Buffer.byteLength(stored3) <= 420);
   const cp3 = parseTurnFileCheckpoint(stored3, rec3.id);
   assert.equal(cp3.incomplete, true);
+  assert.equal(cp3.omittedPaths, true);
   const usableEntry = cp3.files.find((f) => f.path === usable);
   assert.ok(usableEntry, "usable new file must be preserved when unrestorable metadata overflows");
   assert.equal(usableEntry.issue, undefined);
@@ -557,4 +603,573 @@ test("diff_turn lists many large compressed files asynchronously without decodin
     prepareTurnFileTool("diff_turn", {}, { workspace, signal: aborted.signal }, async () => cp),
     /abort/i,
   );
+});
+
+test("editing a file over 8 MiB marks the checkpoint incomplete, warns immediately, and preserves single-file restore", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const oversized = path.join(workspace.cwd, "oversized.txt");
+  const intact = path.join(workspace.cwd, "intact.txt");
+  const untouched = path.join(workspace.cwd, "untouched.txt");
+  await fs.writeFile(oversized, Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
+  await fs.writeFile(intact, "intact-before");
+  await fs.writeFile(untouched, "untouched");
+
+  let stored;
+  const warnings = [];
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  await recorder.record([oversized], signal, async () => {
+    await fs.writeFile(oversized, Buffer.alloc(8 * 1024 * 1024 + 1, 0x62));
+  }, (message) => warnings.push(message));
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*oversized\.txt.*8 MiB checkpoint limit/i);
+
+  const afterOversized = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(afterOversized.incomplete, true);
+  assert.equal(afterOversized.omittedPaths, false);
+  assert.equal(afterOversized.files.length, 1);
+  assert.equal(afterOversized.files[0].before, undefined);
+  assert.equal(afterOversized.files[0].after, undefined);
+  assert.match(afterOversized.files[0].issue, /8 MiB checkpoint limit/i);
+
+  // Editing another intact file in the same turn succeeds without re-warning about oversized.txt.
+  await recorder.record([intact], signal, () => fs.writeFile(intact, "intact-after"), assert.fail);
+  const combined = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(combined.incomplete, true);
+  assert.equal(combined.omittedPaths, false);
+
+  const load = async () => combined;
+  await assert.rejects(prepareTurnFileTool("restore_turn", {}, { workspace, signal }, load), /incomplete/);
+  await assert.rejects(
+    prepareTurnFileTool("restore_turn", { path: "oversized.txt" }, { workspace, signal }, load),
+    /8 MiB checkpoint limit/i,
+  );
+
+  // Untouched file is not falsely reported as dropped when omittedPaths is false.
+  const untouchedRestore = await prepareTurnFileTool("restore_turn", { path: "untouched.txt" }, { workspace, signal }, load);
+  assert.match(untouchedRestore.result.output, /no recorded changes left to restore/i);
+
+  // Intact file in the same turn can still be restored individually.
+  const intactRestore = await prepareTurnFileTool("restore_turn", { path: "intact.txt" }, { workspace, signal }, load);
+  await intactRestore.commit();
+  assert.equal(await fs.readFile(intact, "utf8"), "intact-before");
+
+  // Legacy checkpoints with incomplete: true and no omittedPaths field still treat missing paths as omitted,
+  // even when checkpoint.files also contains a recorded file issue.
+  const legacyId = `${Date.now()}-00000000-0000-0000-0000-000000000005`;
+  const legacyIncomplete = parseTurnFileCheckpoint(
+    JSON.stringify({
+      id: legacyId,
+      cwd: workspace.cwd,
+      files: [{ path: oversized, issue: "File exceeds the 8 MiB checkpoint limit." }],
+      incomplete: true,
+    }),
+    legacyId,
+  );
+  await assert.rejects(
+    prepareTurnFileTool("restore_turn", { path: "untouched.txt" }, { workspace, signal }, async () => legacyIncomplete),
+    /incomplete and did not record/i,
+  );
+});
+
+test("growing a file past 8 MiB during an edit clears partial data, marks incomplete, and warns", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const growing = path.join(workspace.cwd, "growing.bin");
+  await fs.writeFile(growing, Buffer.alloc(1024, 0x61));
+
+  let stored;
+  const warnings = [];
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  await recorder.record([growing], signal, async () => {
+    await fs.writeFile(growing, Buffer.alloc(8 * 1024 * 1024 + 1, 0x62));
+  }, (message) => warnings.push(message));
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*growing\.bin.*8 MiB checkpoint limit/i);
+
+  const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
+  assert.equal(checkpoint.files.length, 1);
+  assert.equal(checkpoint.files[0].before, undefined, "partial before snapshot should be cleared when after exceeds 8 MiB");
+  assert.equal(checkpoint.files[0].after, undefined);
+  assert.match(checkpoint.files[0].issue, /8 MiB checkpoint limit/i);
+});
+
+test("dropping a new overflowing path near an intact checkpoint size does not evict the earlier snapshot", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const earlier = path.join(workspace.cwd, "earlier-keep.bin");
+  const earlierBefore = randomBytes(150);
+  const earlierAfter = randomBytes(150);
+  await fs.writeFile(earlier, earlierBefore);
+
+  // Measure the exact serialized checkpoint size for `earlier` alone.
+  let measured;
+  const probe = new TurnFileRecorder(workspace, async (_id, content) => { measured = content; });
+  await probe.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  const exactSize = Buffer.byteLength(measured);
+
+  // Reset file and use a cap only 5 bytes above `exactSize`: adding a second file overflows and drops the new entry,
+  // omitting `omittedPaths` so the earlier intact snapshot is not evicted.
+  await fs.writeFile(earlier, earlierBefore);
+  let stored;
+  const warnings = [];
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: exactSize + 5, maxFileDataChars: exactSize + 500 },
+  );
+  await recorder.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  const filler = path.join(workspace.cwd, `${"f".repeat(80)}.txt`);
+  await fs.writeFile(filler, "x");
+  await recorder.record([filler], signal, () => fs.writeFile(filler, "y"), (message) => warnings.push(message));
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /f{20,}\.txt.*storage limit/i);
+  assert.doesNotMatch(warnings[0], /earlier-keep\.bin/);
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, true);
+  assert.equal(cp.omittedPaths, true);
+  const earlierEntry = cp.files.find((f) => f.path === earlier);
+  assert.ok(earlierEntry);
+  assert.equal(earlierEntry.issue, undefined, "earlier intact snapshot must remain intact");
+  assert.deepEqual(decodeTurnFileBytes(earlierEntry.before), earlierBefore);
+  assert.deepEqual(decodeTurnFileBytes(earlierEntry.after), earlierAfter);
+  // Single-file restore of the dropped path still reports it as omitted.
+  await assert.rejects(
+    prepareTurnFileTool("restore_turn", { path: path.basename(filler) }, { workspace, signal }, async () => cp),
+    /incomplete and did not record/i,
+  );
+});
+
+test("omittedPaths: false is dropped before evicting an unrelated intact earlier snapshot", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const earlier = path.join(workspace.cwd, "earlier-keep.bin");
+  const tiny = path.join(workspace.cwd, "t.txt");
+  const earlierBefore = randomBytes(120);
+  const earlierAfter = randomBytes(120);
+  await fs.writeFile(earlier, earlierBefore);
+  await fs.writeFile(tiny, "");
+
+  // Measure the exact serialized checkpoint size with `earlier` + `tiny` ("" -> "a").
+  // Replacing `tiny`'s payloads with STORAGE_LIMIT_ISSUE fits without `omittedPaths: false` (-14 bytes),
+  // whereas keeping `,"omittedPaths":false` (+21 bytes) would exceed `exactSize + 2`.
+  let measured;
+  const probe = new TurnFileRecorder(workspace, async (_id, content) => { measured = content; });
+  await probe.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  await probe.record([tiny], signal, () => fs.writeFile(tiny, "a"), assert.fail);
+  const exactSize = Buffer.byteLength(measured);
+
+  await fs.writeFile(earlier, earlierBefore);
+  await fs.writeFile(tiny, "");
+  let stored;
+  const warnings = [];
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: exactSize + 2, maxFileDataChars: exactSize + 500 },
+  );
+  await recorder.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  await recorder.record([tiny], signal, () => fs.writeFile(tiny, "a"), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  await recorder.record([tiny], signal, () => fs.writeFile(tiny, randomBytes(300)), (message) => warnings.push(message));
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /t\.txt.*storage limit/i);
+  assert.doesNotMatch(warnings[0], /earlier-keep\.bin/);
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, true);
+  assert.equal(cp.omittedPaths, false);
+  const earlierEntry = cp.files.find((f) => f.path === earlier);
+  assert.ok(earlierEntry);
+  assert.equal(earlierEntry.issue, undefined, "omittedPaths: false must not evict an unrelated intact snapshot");
+  assert.deepEqual(decodeTurnFileBytes(earlierEntry.before), earlierBefore);
+  assert.deepEqual(decodeTurnFileBytes(earlierEntry.after), earlierAfter);
+  // Untouched paths must still be distinguished from omitted paths (no false "did not record" error).
+  const untouched = path.join(workspace.cwd, "untouched.txt");
+  await fs.writeFile(untouched, "untouched");
+  const untouchedRestore = await prepareTurnFileTool("restore_turn", { path: "untouched.txt" }, { workspace, signal }, async () => cp);
+  assert.match(untouchedRestore.result.output, /no recorded changes left to restore/i);
+});
+
+test("serialized overflow that genuinely evicts an earlier intact file warns about the evicted file", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const earlier = path.join(workspace.cwd, "earlier-keep.bin");
+  const created = path.join(workspace.cwd, "c.txt");
+  const earlierBefore = randomBytes(120);
+  const earlierAfter = randomBytes(120);
+  await fs.writeFile(earlier, earlierBefore);
+
+  // Measure the exact serialized checkpoint size with `earlier` + newly created empty `c.txt` (`before: null`, `after: ""`).
+  // Replacing `c.txt`'s 42-byte before/after with 50-byte STORAGE_LIMIT_ISSUE grows the JSON even without `omittedPaths: false`,
+  // genuinely forcing step 4 to strip `earlier`.
+  let measured;
+  const probe = new TurnFileRecorder(workspace, async (_id, content) => { measured = content; });
+  await probe.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  await probe.record([created], signal, () => fs.writeFile(created, ""), assert.fail);
+  const exactSize = Buffer.byteLength(measured);
+
+  await fs.writeFile(earlier, earlierBefore);
+  await fs.unlink(created);
+  let stored;
+  const warnings = [];
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: exactSize + 2, maxFileDataChars: exactSize + 500 },
+  );
+  await recorder.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  await recorder.record([created], signal, () => fs.writeFile(created, ""), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  await recorder.record([created], signal, () => fs.writeFile(created, randomBytes(300)), (message) => warnings.push(message));
+
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /earlier-keep\.bin.*storage limit/i);
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, true);
+  const earlierEntry = cp.files.find((f) => f.path === earlier);
+  assert.ok(earlierEntry);
+  assert.match(earlierEntry.issue, /storage limit/i);
+});
+
+test("a failed no-op edit on the 201st file preserves a full 200-file checkpoint without warning", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  let stored;
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  const batch = [];
+  for (let i = 0; i < 200; i++) {
+    const f = path.join(workspace.cwd, `f-${i}.txt`);
+    await fs.writeFile(f, `before-${i}`);
+    batch.push(f);
+  }
+  await recorder.record(batch, signal, async () => {
+    for (let i = 0; i < 200; i++) await fs.writeFile(batch[i], `after-${i}`);
+  }, assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  const extra = path.join(workspace.cwd, "f-200.txt");
+  await fs.writeFile(extra, "before-200");
+  const failure = new Error("Failed before writing");
+  await assert.rejects(
+    recorder.record([extra], signal, async () => { throw failure; }, assert.fail),
+    (error) => error === failure,
+  );
+
+  const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, false);
+  assert.equal(checkpoint.files.length, 200);
+  const restore = await prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => checkpoint);
+  await restore.commit();
+  assert.equal(await fs.readFile(batch[0], "utf8"), "before-0");
+  assert.equal(await fs.readFile(batch[199], "utf8"), "before-199");
+});
+
+test("checkpointed apply_patch with deletionProtection still enforces final target validation", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const target = path.join(workspace.cwd, "target.txt");
+  const movedTarget = path.join(workspace.cwd, "moved-target.txt");
+  await fs.writeFile(target, "before\n");
+  await fs.writeFile(movedTarget, "other\n");
+  const patch = ["--- a/target.txt", "+++ b/target.txt", "@@ -1 +1 @@", "-before", "+after", ""].join("\n");
+
+  const context = {
+    workspace,
+    config: { debug: false, dataDir: workspace.cwd },
+    signal,
+    deletionProtection: {
+      protect: async (_groups, _verify, commit) => commit(),
+    },
+  };
+  const prepared = await prepareEdit("apply_patch", { patch }, context);
+  assert.ok(prepared.commitWithCheckpoint, "expected commitWithCheckpoint when deletionProtection is enabled");
+
+  // Simulate target path resolving differently after preview (e.g., workspace.resolve returns another path).
+  const originalResolve = workspace.resolve.bind(workspace);
+  workspace.resolve = (candidate, mode) =>
+    path.relative(candidate, target) === "" ? movedTarget : originalResolve(candidate, mode);
+
+  let recorded = false;
+  await assert.rejects(
+    prepared.commitWithCheckpoint(async (mutate) => {
+      recorded = true;
+      await mutate();
+    }),
+    /Edit target changed after preview/i,
+  );
+  assert.equal(recorded, false);
+  assert.equal(await fs.readFile(target, "utf8"), "before\n");
+});
+
+test("a failed no-op mutation on an oversized file preserves an earlier complete checkpoint without warning", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const small = path.join(workspace.cwd, "small.txt");
+  const oversized = path.join(workspace.cwd, "oversized.bin");
+  await fs.writeFile(small, "small-before");
+  await fs.writeFile(oversized, Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
+
+  let stored;
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  await recorder.record([small], signal, () => fs.writeFile(small, "small-after"), assert.fail);
+
+  const decline = new Error("Deletion cancelled. Nothing was deleted.");
+  await assert.rejects(
+    recorder.record([oversized], signal, async () => { throw decline; }, assert.fail),
+    (error) => error === decline,
+  );
+
+  const checkpoint = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(checkpoint.incomplete, false);
+  assert.deepEqual(checkpoint.files.map((entry) => entry.path), [small]);
+
+  const restore = await prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => checkpoint);
+  await restore.commit();
+  assert.equal(await fs.readFile(small, "utf8"), "small-before");
+});
+
+test("cancelling a partial delete after removing an oversized file includes the checkpoint warning in both result and terminal update", async (t) => {
+  const { workspace } = await fixture(t);
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-turn-files-data-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+
+  const batchDir = path.join(workspace.cwd, "batch");
+  await fs.mkdir(batchDir);
+  const oversized = path.join(batchDir, "a-oversized.bin");
+  const second = path.join(batchDir, "z-second.txt");
+  await fs.writeFile(oversized, Buffer.alloc(8 * 1024 * 1024 + 1, 0x61));
+  await fs.writeFile(second, "second");
+
+  const store = new SessionStore(dataDir);
+  const core = new HarnessCore({
+    baseUrl: "http://127.0.0.1:1",
+    apiKey: "test",
+    model: "fake-model",
+    reasoningEffort: "off",
+    compactionModel: [],
+    compactionModels: {},
+    modelRoles: {},
+    compactionEffort: "inherit",
+    modelEfforts: {},
+    autoCompact: false,
+    precomputeCompaction: false,
+    maxSteps: 4,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    dataDir,
+    recycleBinEnabled: false,
+    trustedExtensionDirs: [],
+    fullAccess: true,
+    debug: false,
+  }, store);
+
+  const session = await core.newSession(workspace.cwd, [], undefined, { fullAccess: true, persist: false });
+  let stored;
+  const turnFiles = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; });
+  const controller = new AbortController();
+  const events = [];
+  const host = {
+    emit: async (event) => { events.push(event); },
+    requestPermission: async () => "allow",
+  };
+
+  const originalUnlink = fsSync.promises.unlink;
+  let abortedAfterFirst = false;
+  fsSync.promises.unlink = async (target, ...rest) => {
+    await originalUnlink.call(fsSync.promises, target, ...rest);
+    if (!abortedAfterFirst && path.basename(String(target)) === "a-oversized.bin") {
+      abortedAfterFirst = true;
+      controller.abort();
+    }
+  };
+  t.after(() => { fsSync.promises.unlink = originalUnlink; });
+
+  await assert.rejects(
+    core.rt.toolRunner.runToolCall(
+      session,
+      { id: "call_del", name: "delete_file", arguments: JSON.stringify({ path: "batch" }) },
+      host,
+      controller.signal,
+      [],
+      [],
+      undefined,
+      { turnFiles },
+    ),
+    (error) => {
+      assert.ok(error instanceof CancelledWithOutputError, `expected CancelledWithOutputError, got ${error}`);
+      assert.match(error.output, /Cancelled\. Deleted \d+ item\(s\)/i);
+      assert.match(error.output, /Turn checkpoint is incomplete.*a-oversized\.bin.*8 MiB checkpoint limit/i);
+      return true;
+    },
+  );
+
+  assert.equal(abortedAfterFirst, true);
+  await assert.rejects(fs.stat(oversized), { code: "ENOENT" });
+  const checkpoint = parseTurnFileCheckpoint(stored, turnFiles.id);
+  assert.equal(checkpoint.incomplete, true);
+  assert.equal(checkpoint.omittedPaths, false);
+
+  const terminalUpdate = events.findLast((event) => event.type === "tool_call_update" && event.status === "failed");
+  assert.ok(terminalUpdate, "expected failed terminal tool_call_update");
+  const updateText = JSON.stringify(terminalUpdate.content);
+  assert.match(updateText, /Cancelled\. Deleted \d+ item\(s\)/i);
+  assert.match(updateText, /Turn checkpoint is incomplete.*a-oversized\.bin.*8 MiB checkpoint limit/i);
+});
+
+test("pre-edit lstat I/O error at 200-file limit does not mark a partial deletion complete", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  let stored;
+  let injected = false;
+  const recorder = new TurnFileRecorder(workspace, async (_id, content) => { stored = content; }, {
+    lstat: async (target) => {
+      if (!injected && path.basename(target) === "io-200.txt") {
+        injected = true;
+        const err = new Error("Transient I/O error");
+        err.code = "EIO";
+        throw err;
+      }
+      return fs.lstat(target, { bigint: true });
+    },
+  });
+  const batch = [];
+  for (let i = 0; i < 200; i++) {
+    const f = path.join(workspace.cwd, `io-${i}.txt`);
+    await fs.writeFile(f, `before-${i}`);
+    batch.push(f);
+  }
+  await recorder.record(batch, signal, async () => {
+    for (let i = 0; i < 200; i++) await fs.writeFile(batch[i], `after-${i}`);
+  }, assert.fail);
+
+  const extra = path.join(workspace.cwd, "io-200.txt");
+  await fs.writeFile(extra, "will-be-deleted");
+
+  const warnings = [];
+  const failure = new Error("Failed after deleting extra");
+  await assert.rejects(
+    recorder.record([extra], signal, async () => {
+      await fs.unlink(extra);
+      throw failure;
+    }, (message) => warnings.push(message)),
+    (error) => error === failure,
+  );
+
+  assert.equal(injected, true);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Turn checkpoint is incomplete.*io-200\.txt/i);
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, true);
+  await assert.rejects(prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => cp), /incomplete/);
+});
+
+test("a failed no-op dropped by pre-mutate byte limit preserves an earlier complete checkpoint without warning", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const earlier = path.join(workspace.cwd, "earlier.bin");
+  const earlierBefore = randomBytes(150);
+  const earlierAfter = randomBytes(150);
+  await fs.writeFile(earlier, earlierBefore);
+
+  let measured;
+  const probe = new TurnFileRecorder(workspace, async (_id, content) => { measured = content; });
+  await probe.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  const exactSize = Buffer.byteLength(measured);
+
+  await fs.writeFile(earlier, earlierBefore);
+  let stored;
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: exactSize + 5, maxFileDataChars: exactSize + 500 },
+  );
+  await recorder.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  const filler = path.join(workspace.cwd, `${"g".repeat(80)}.txt`);
+  await fs.writeFile(filler, "unchanged");
+  const failure = new Error("Failed before writing filler");
+  await assert.rejects(
+    recorder.record([filler], signal, async () => { throw failure; }, assert.fail),
+    (error) => error === failure,
+  );
+
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, false);
+  assert.deepEqual(cp.files.map((entry) => entry.path), [earlier]);
+  const restore = await prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => cp);
+  await restore.commit();
+  assert.deepEqual(await fs.readFile(earlier), earlierBefore);
+});
+
+test("a failed retry at the serialized byte limit preserves the target's earlier valid restore point", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const target = path.join(workspace.cwd, "target.bin");
+  const targetBefore = randomBytes(120);
+  const targetAfter = randomBytes(120);
+  await fs.writeFile(target, targetBefore);
+
+  let measured;
+  const probe = new TurnFileRecorder(workspace, async (_id, content) => { measured = content; });
+  await probe.record([target], signal, () => fs.writeFile(target, targetAfter), assert.fail);
+  const exactSize = Buffer.byteLength(measured);
+
+  await fs.writeFile(target, targetBefore);
+  let stored;
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: exactSize, maxFileDataChars: exactSize + 500 },
+  );
+  await recorder.record([target], signal, () => fs.writeFile(target, targetAfter), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  const other = path.join(workspace.cwd, `${"q".repeat(80)}.txt`);
+  await fs.writeFile(other, "unchanged");
+  const failure = new Error("Failed retry before writing");
+  await assert.rejects(
+    recorder.record([target, other], signal, async () => { throw failure; }, assert.fail),
+    (error) => error === failure,
+  );
+
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, false);
+  assert.equal(cp.omittedPaths, false);
+  assert.deepEqual(cp.files.map((entry) => entry.path), [target]);
+  const restore = await prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => cp);
+  await restore.commit();
+  assert.deepEqual(await fs.readFile(target), targetBefore);
+});
+
+test("a failed no-op edit exceeding maxFileDataChars preserves an earlier complete checkpoint without warning", async (t) => {
+  const { workspace, signal } = await fixture(t);
+  const earlier = path.join(workspace.cwd, "earlier.bin");
+  const bigNew = path.join(workspace.cwd, "big-new.bin");
+  const earlierBefore = randomBytes(150);
+  const earlierAfter = randomBytes(150);
+  await fs.writeFile(earlier, earlierBefore);
+  await fs.writeFile(bigNew, randomBytes(300));
+
+  let stored;
+  const recorder = new TurnFileRecorder(
+    workspace,
+    async (_id, content) => { stored = content; },
+    { maxCheckpointBytes: 4_000, maxFileDataChars: 450 },
+  );
+  await recorder.record([earlier], signal, () => fs.writeFile(earlier, earlierAfter), assert.fail);
+  assert.equal(parseTurnFileCheckpoint(stored, recorder.id).incomplete, false);
+
+  const failure = new Error("Failed before writing bigNew");
+  await assert.rejects(
+    recorder.record([bigNew], signal, async () => { throw failure; }, assert.fail),
+    (error) => error === failure,
+  );
+
+  const cp = parseTurnFileCheckpoint(stored, recorder.id);
+  assert.equal(cp.incomplete, false);
+  assert.equal(cp.omittedPaths, false);
+  assert.deepEqual(cp.files.map((entry) => entry.path), [earlier]);
+  const restore = await prepareTurnFileTool("restore_turn", {}, { workspace, signal }, async () => cp);
+  await restore.commit();
+  assert.deepEqual(await fs.readFile(earlier), earlierBefore);
 });

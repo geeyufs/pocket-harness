@@ -6,7 +6,7 @@ import { createGitRevisionRepoResolver, lookupGitTreeEntry, parseGitRevisionArg,
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile } from "./atomic.js";
 import { sameEntry } from "../../recycleBin/deletion.js";
 import { isGitPath, statIfPresent } from "../../recycleBin/store.js";
-import { preparedEdit, type PreparedEdit, toolEditBatch } from "./ops.js";
+import { preparedEdit, type PreparedEdit, toolEditBatch, validateEditTargets } from "./ops.js";
 
 interface PatchLine {
   kind: " " | "-" | "+";
@@ -657,10 +657,10 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       })),
     },
   );
-  const commit = async () => {
+  const paths = fileList.map((file) => file.filePath);
+  const runWithProtection = async (runWrite: () => Promise<void>) => {
     const protection = context.deletionProtection;
-    const write = () => commitPendingWrites(fileList, context.signal);
-    if (protection === undefined) return write();
+    if (protection === undefined) return runWrite();
     const deletions = new Map(fileList.filter((file) =>
       file.deleted && !gitTargets.has(file.filePath) && !isGitPath(file.filePath)).map((file) => [file.filePath, file]));
     const groups = await Promise.all([...deletions.keys()].map(async (filePath) => {
@@ -676,7 +676,18 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
           !(await fs.promises.readFile(entry.path)).equals(expected)) {
         throw new Error(`Path changed after preview: ${entry.path}`);
       }
-    }, write);
+    }, runWrite);
   };
-  return preparedEdit(context, fileList.map((file) => file.filePath), commit, result);
+  const write = async () => {
+    validateEditTargets(context, paths);
+    await commitPendingWrites(fileList, context.signal);
+  };
+  const prepared = preparedEdit(context, paths, () => runWithProtection(write), result);
+  if (context.deletionProtection !== undefined) {
+    prepared.commitWithCheckpoint = async (record) => {
+      validateEditTargets(context, paths);
+      await runWithProtection(() => record(write));
+    };
+  }
+  return prepared;
 }

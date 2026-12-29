@@ -282,7 +282,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
             ["9", "9 retries"],
             ["10", "10 retries"],
           ],
-          help: "How many times to retry temporary network or server errors.",
+          help: "Maximum retries per model request after a transient error. Retries stay within the same agent step.",
         },
         {
           key: "requestRetryDelayMs",

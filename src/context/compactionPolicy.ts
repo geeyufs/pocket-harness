@@ -32,6 +32,10 @@ export const PRUNE_PROTECT_TOKENS = 40_000;
 
 export const PRUNE_MIN_SAVING_TOKENS = 200;
 
+export const PRUNE_HEADROOM_MIN_TOKENS = 20_000;
+
+export const PRUNE_HEADROOM_SHARE = 0.1;
+
 export const TRANSCRIPT_CLIP_CHARS = 2_000;
 
 export const PRECOMPUTE_MARGIN_SHARE = 0.05;

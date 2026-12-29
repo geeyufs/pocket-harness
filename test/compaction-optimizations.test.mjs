@@ -702,7 +702,7 @@ test("automatic compaction keeps the active request when a tool returns an image
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    if (body.tools === undefined) {
+    if (body.tools === undefined || lastUserText(body).startsWith("Conversation compaction:")) {
       summaries++;
       response.write(sse({ choices: [{ delta: { content: "OLD SUMMARY" } }] }));
       response.write(sse({ choices: [{ delta: {}, finish_reason: "stop" }] }));
@@ -762,19 +762,20 @@ test("a long active turn preserves an early finding and the latest tool exchange
   let run;
   const server = http.createServer(async (request, response) => {
     const body = await readRequestBody(request);
-    if (body.tools !== undefined && run.forceOverflow && !run.rejected && run.mainCalls.length === 5) {
+    const isCacheReuseSummary = lastUserText(body).startsWith("Conversation compaction:");
+    if (body.tools !== undefined && !isCacheReuseSummary && run.forceOverflow && !run.rejected && run.mainCalls.length === 5) {
       run.rejected = true;
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
       return;
     }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    if (body.tools === undefined) {
-      const source = body.messages.at(-1).content;
+    if (body.tools === undefined || isCacheReuseSummary) {
+      const source = isCacheReuseSummary ? JSON.stringify(body.messages) : body.messages.at(-1).content;
       run.startedBeforeResponse.push(run.events.at(-1)?.type === "compaction_started");
-      run.summaries.push(source);
-      const truncate = run.failFirst && run.summaries.length === 1;
-      if (truncate) failures.push(structuredClone(run.session.messages));
+      if (!isCacheReuseSummary) run.summaries.push(source);
+      const truncate = run.failFirst && (isCacheReuseSummary || run.summaries.length === 1);
+      if (truncate && !isCacheReuseSummary) failures.push(structuredClone(run.session.messages));
       const summary = truncate ? "UNFINISHED SUMMARY" : `${source.includes(earlyFact) ? earlyFact + "\n" : ""}Continue the approved audit.`;
       response.write(sse({ choices: [{ delta: { content: summary }, finish_reason: truncate ? "length" : "stop" }] }));
     } else {
@@ -823,8 +824,8 @@ test("a long active turn preserves an early finding and the latest tool exchange
       const host = { emit: async (event) => { events.push(event); }, requestPermission: async () => "allow" };
       assert.equal(await core.prompt(session, { text: goal }, host, new AbortController().signal), "end_turn");
       assert.equal(run.mainCalls.length, 12);
-      assert.ok(run.summaries.length >= 1);
-      assert.ok(run.summaries.every((summary) => summary.includes(goal) && summary.includes("detail level: full")));
+      assert.ok(run.summaries.length >= 1 || !run.failFirst);
+      assert.ok(run.summaries.every((summary) => summary.includes(goal)));
       assert.ok(run.summaries.every((summary) => !summary.includes("[Earlier tool output omitted")));
       assert.ok(run.startedBeforeResponse.every(Boolean));
       for (const body of run.mainCalls) {
@@ -1639,6 +1640,417 @@ test("cancelling a waiting prompt aborts unshared precomputed compaction and res
     assert.equal(await waitB, "shared summary");
     assert.equal(shared.inflight.waiters, 0);
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("active-turn compaction scales with large context windows instead of clamping to 32k in / 8k out", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-active-compact-large-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-active-compact-large-data-"));
+  const sockets = new Set();
+  const summarizerCalls = [];
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    summarizerCalls.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Condensed large turn summary." }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 120_000, completion_tokens: 40, total_tokens: 120_040 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      apiStyle: "chat",
+      contextWindow: 1_000_000,
+      precomputeCompaction: false,
+      requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace, [], undefined, { persist: false });
+    const exchange = (id, chars = 120_000) => [
+      { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: `${id} ` + "x".repeat(chars) },
+    ];
+    // 6 older exchanges (~30k tokens each = ~180k tokens) + 3 recent exchanges (~90k tokens > 62.5k keepRecentTokens).
+    const olderIds = ["e1", "e2", "e3", "e4", "e5", "e6"];
+    const recentIds = ["r1", "r2", "r3"];
+    session.messages = [
+      { role: "user", content: "Merge upstream" },
+      ...olderIds.flatMap((id) => exchange(id)),
+      ...recentIds.flatMap((id) => exchange(id)),
+    ];
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+
+    assert.equal(await core.compactActiveTurn(session, host, signal, config, "auto"), true);
+    assert.equal(summarizerCalls.length, 1);
+    // When model max_output_tokens is unknown, request omits max_tokens so the provider uses the model default;
+    // the summary target (31,250 on 1M window) is enforced on the written text only (+15% tolerance).
+    assert.equal(summarizerCalls[0].max_tokens, undefined);
+    // All 6 older exchanges (~180k tokens, well over 32,768) should be summarized in a single pass.
+    const summaryInput = summarizerCalls[0].messages.at(-1).content;
+    for (const id of olderIds) {
+      assert.ok(summaryInput.includes(id), `expected ${id} to be included in the single-pass summary`);
+    }
+    assert.equal(session.messages[1].activeTurnSummary, true);
+    const remainingToolIds = session.messages.filter((m) => m.role === "tool").map((m) => m.tool_call_id);
+    assert.deepEqual(remainingToolIds, recentIds);
+
+    // Explicit summaryMaxTokens config is also honored on mid-turn compaction.
+    const explicitConfig = { ...config, summaryMaxTokens: 12_000 };
+    const session2 = await core.newSession(workspace, [], undefined, { persist: false, config: explicitConfig });
+    session2.messages = [
+      { role: "user", content: "Merge upstream" },
+      ...olderIds.flatMap((id) => exchange(id)),
+      ...recentIds.flatMap((id) => exchange(id)),
+    ];
+    assert.equal(await core.compactActiveTurn(session2, host, signal, explicitConfig, "auto"), true);
+    assert.equal(summarizerCalls.at(-1).max_tokens, undefined);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("autoCompactIfNeeded fallback pruning clears a headroom chunk instead of stopping 1 token below threshold", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-prune-headroom-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-prune-headroom-data-"));
+  try {
+    // 200k window -> reserve = 30k, threshold = 170k, headroom = 20k -> prune target = 150k.
+    const config = makeConfig("http://127.0.0.1:9/v1", dataDir, {
+      apiStyle: "chat",
+      contextWindow: 200_000,
+      precomputeCompaction: false,
+      requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace, [], undefined, { persist: false });
+    const exchange = (id, chars = 40_000) => [
+      { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: `${id} ` + "y".repeat(chars) },
+    ];
+    // 18 exchanges * ~10k tokens each = ~180k tokens (just 10k over the 170k threshold).
+    session.messages = [
+      { role: "user", content: "Long turn" },
+      ...Array.from({ length: 18 }, (_, i) => exchange(`t${i}`)).flat(),
+    ];
+    // Disable active-turn summarization so autoCompactIfNeeded exercises the fallback pruning path.
+    core.rt.autoCompaction.compactActiveTurn = async () => false;
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+
+    await core.rt.autoCompaction.autoCompactIfNeeded(session, host, new AbortController().signal, config, []);
+
+    const remainingTokens = core.currentContextTokens(session, []);
+    // Should prune down to <= 150k (at least 20k headroom below the 170k threshold), not stop at ~169k.
+    assert.ok(
+      remainingTokens <= 151_000,
+      `expected fallback pruning to leave ~20k headroom below 170k threshold, got ${remainingTokens} tokens`,
+    );
+    const prunedCount = session.messages.filter(
+      (m) => m.role === "tool" && typeof m.content === "string" && m.content.startsWith("[Earlier tool output omitted"),
+    ).length;
+    assert.ok(prunedCount >= 3, `expected a multi-output headroom sweep, pruned ${prunedCount}`);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("compaction gives reasoning headroom on max_tokens and enforces 15% tolerance on written summary text only", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-summary-tol-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-summary-tol-data-"));
+  const sockets = new Set();
+  const calls = [];
+  let summaryCharsToReturn = 0;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const text = "S".repeat(summaryCharsToReturn);
+    const visibleTokens = Math.ceil(summaryCharsToReturn / 4);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: text }, finish_reason: "stop" }] }));
+    response.write(
+      sse({
+        choices: [],
+        usage: {
+          prompt_tokens: 500,
+          completion_tokens: 8_500 + visibleTokens,
+          completion_tokens_details: { reasoning_tokens: 8_500 },
+          total_tokens: 500 + 8_500 + visibleTokens,
+        },
+      }),
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    // summaryMaxTokens = 1,000 -> 15% tolerance = 1,150 tokens (= 4,600 chars at 4 chars/token).
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      apiStyle: "chat",
+      contextWindow: 128_000,
+      reasoningEffort: "max",
+      compactionEffort: "inherit",
+      summaryMaxTokens: 1_000,
+      autoCompact: false,
+      precomputeCompaction: false,
+      requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+
+    // 1. Written summary is 1,125 tokens (4,500 chars) — within 15% of 1,000 — even though reasoning used 8,500 tokens!
+    summaryCharsToReturn = 4_500;
+    const sessionOk = await core.newSession(workspace, [], undefined, { persist: false });
+    sessionOk.reasoningEffort = "max";
+    sessionOk.messages = [
+      { role: "user", content: "Do task" },
+      { role: "assistant", content: "Done." },
+    ];
+    assert.equal(await core.prompt(sessionOk, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.equal(sessionOk.historySummary.length, 4_500);
+    // Request omits max_tokens when the model's max output is unknown so thinking cannot be cut off.
+    assert.equal(calls[0].max_tokens, undefined);
+
+    // 2. Written summary is 1,250 tokens (5,000 chars) — 25% over the 1,000 target (> 15%) -> rejected without replacing history!
+    summaryCharsToReturn = 5_000;
+    const sessionTooLong = await core.newSession(workspace, [], undefined, { persist: false });
+    sessionTooLong.reasoningEffort = "max";
+    sessionTooLong.messages = [
+      { role: "user", content: "Do task" },
+      { role: "assistant", content: "Done." },
+    ];
+    const original = structuredClone(sessionTooLong.messages);
+    await assert.rejects(
+      core.prompt(sessionTooLong, { text: "/compact" }, host, new AbortController().signal),
+      /exceeded the target size/,
+    );
+    assert.deepEqual(sessionTooLong.messages, original);
+    assert.equal(sessionTooLong.historySummary, undefined);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("compaction tries cache-reusing prefix first with full summarizer instructions and falls back to standalone on tool call", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cache-reuse-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cache-reuse-data-"));
+  const sockets = new Set();
+  const calls = [];
+  let forceToolCallOnCacheReuse = false;
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    const isCacheReuse = body.tools !== undefined && lastUserText(body).startsWith("Conversation compaction:");
+    const isStandalone = body.tools === undefined;
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (isCacheReuse && forceToolCallOnCacheReuse) {
+      response.write(sse({
+        choices: [{
+          delta: { tool_calls: [{ index: 0, id: "bad_call", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+          finish_reason: "tool_calls",
+        }],
+      }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010 } }));
+    } else if (isCacheReuse) {
+      response.write(sse({ choices: [{ delta: { content: "CACHE-REUSE SUMMARY" }, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020 } }));
+    } else if (isStandalone) {
+      response.write(sse({ choices: [{ delta: { content: "STANDALONE FALLBACK SUMMARY" }, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 400, completion_tokens: 20, total_tokens: 420 } }));
+    } else {
+      response.write(sse({ choices: [{ delta: { content: "Main reply." }, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 900, completion_tokens: 15, total_tokens: 915 } }));
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      apiStyle: "chat",
+      contextWindow: 128_000,
+      autoCompact: false,
+      precomputeCompaction: false,
+      requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+
+    // 1. Warm session -> /compact reuses the exact main-turn prefix (system prompt, messages, tools) + summarizer instructions.
+    const session1 = await core.newSession(workspace, [], undefined, { persist: false });
+    assert.equal(await core.prompt(session1, { text: "First turn work" }, host, new AbortController().signal), "end_turn");
+    const mainCall = calls[0];
+    assert.equal(await core.prompt(session1, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.equal(calls.length, 2);
+    const cacheReuseCall = calls[1];
+    assert.deepEqual(cacheReuseCall.tools, mainCall.tools);
+    assert.equal(cacheReuseCall.messages[0].content, mainCall.messages[0].content);
+    assert.equal(cacheReuseCall.messages[1].content, "First turn work");
+    assert.match(lastUserText(cacheReuseCall), /You maintain a concise but complete working summary/);
+    assert.match(lastUserText(cacheReuseCall), /Do not call any tools/);
+    assert.equal(session1.historySummary, "CACHE-REUSE SUMMARY");
+
+    // 2. If the model ignores instructions and emits a tool call, fall back cleanly to standalone summarizer.
+    calls.length = 0;
+    forceToolCallOnCacheReuse = true;
+    const session2 = await core.newSession(workspace, [], undefined, { persist: false });
+    assert.equal(await core.prompt(session2, { text: "Second turn work" }, host, new AbortController().signal), "end_turn");
+    assert.equal(await core.prompt(session2, { text: "/compact" }, host, new AbortController().signal), "end_turn");
+    assert.equal(calls.length, 3);
+    assert.ok(calls[1].tools !== undefined);
+    assert.equal(calls[2].tools, undefined);
+    assert.equal(session2.historySummary, "STANDALONE FALLBACK SUMMARY");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("review fixes: cache reuse respects instruction redaction, exact boundary, promptCacheKeyDisabled, output budget alignment, and visible token counts", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-review-fixes-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-review-fixes-data-"));
+  const sockets = new Set();
+  const calls = [];
+  let responseUsage = { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 };
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    calls.push(body);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: "Short summary text." }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: responseUsage }));
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+      apiStyle: "chat",
+      contextWindow: 128_000,
+      autoCompact: false,
+      precomputeCompaction: false,
+      requestRetries: 0,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const host = { emit: async () => {}, requestPermission: async () => "allow" };
+    const signal = new AbortController().signal;
+
+    // 1. Instruction redaction: removed instruction update skips cache reuse and uses standalone filtering.
+    const s1 = await core.newSession(workspace, [], undefined, { persist: false });
+    s1.providerPromptTokens = 10_000;
+    s1.messages = [
+      { role: "user", content: "Do task" },
+      { role: "user", origin: "tool", removedInstructionPaths: ["AGENTS.md"], content: "OBSOLETE SECRET RULE" },
+      { role: "assistant", content: "Done." },
+    ];
+    await core.prompt(s1, { text: "/compact" }, host, signal);
+    assert.equal(calls.at(-1).tools, undefined, "expected standalone path when instruction artifacts exist");
+    assert.doesNotMatch(JSON.stringify(calls.at(-1).messages), /OBSOLETE SECRET RULE/);
+
+    // 2. Exact boundary + promptCacheKeyDisabled: only the compacted prefix is sent, and prompt_cache_key is omitted.
+    calls.length = 0;
+    const s2 = await core.newSession(workspace, [], undefined, { persist: false });
+    s2.providerPromptTokens = 10_000;
+    s2.promptCacheKeyDisabled = true;
+    const olderMsg = { role: "user", content: "OLDER TURN TO COMPACT" };
+    const olderReply = { role: "assistant", content: "OLDER REPLY" };
+    const recentMsg = { role: "user", content: "RECENT TURN KEPT VERBATIM" };
+    const recentReply = { role: "assistant", content: "RECENT REPLY" };
+    s2.messages = [olderMsg, olderReply, recentMsg, recentReply];
+    const reqConfig = { ...config, sessionId: s2.id };
+    const dummyTools = [{ type: "function", function: { name: "noop", description: "noop", parameters: { type: "object" } } }];
+    await core.rt.compaction.runCompaction(s2, [olderMsg, olderReply], host, signal, reqConfig, undefined, { tools: dummyTools });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].tools, dummyTools, "expected cache-reusing path with preserved tools");
+    assert.match(lastUserText(calls[0]), /^Conversation compaction: summarize the entire conversation above/);
+    const serialized = JSON.stringify(calls[0].messages);
+    assert.match(serialized, /OLDER TURN TO COMPACT/);
+    assert.doesNotMatch(serialized, /RECENT TURN KEPT VERBATIM/);
+    assert.equal(calls[0].prompt_cache_key, undefined);
+
+    // 3. Output budget alignment: 70k exchange on 128k window with 128k maxOutputTokens reaches the model.
+    calls.length = 0;
+    const s3 = await core.newSession(workspace, [], undefined, { persist: false });
+    s3.maxOutputTokens = 128_000;
+    s3.messages = [
+      { role: "user", content: "Big turn" },
+      { role: "assistant", content: null, tool_calls: [{ id: "big", type: "function", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "big", content: "x".repeat(280_000) },
+      { role: "assistant", content: null, tool_calls: [{ id: "recent", type: "function", function: { name: "shell", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "recent", content: "y".repeat(40_000) },
+    ];
+    assert.equal(await core.compactActiveTurn(s3, host, signal, config, "auto"), true);
+    assert.equal(calls.length, 1);
+
+    // 4. Provider-reported visible token count (2,000 visible + 7,000 reasoning) is rejected against a 1,150 ceiling.
+    calls.length = 0;
+    responseUsage = {
+      prompt_tokens: 100,
+      completion_tokens: 9_000,
+      completion_tokens_details: { reasoning_tokens: 7_000 },
+      total_tokens: 9_100,
+    };
+    const s4 = await core.newSession(workspace, [], undefined, { persist: false, config: { ...config, summaryMaxTokens: 1_000 } });
+    s4.messages = [
+      { role: "user", content: "Task" },
+      { role: "assistant", content: "Done" },
+    ];
+    await assert.rejects(
+      core.prompt(s4, { text: "/compact" }, host, signal),
+      /exceeded the target size/,
+    );
+
+    // 5. Provider-default reasoning (effort undefined, reasoning delta emitted, no reasoning_tokens breakdown)
+    // falls back to written text estimate instead of counting hidden reasoning against the ceiling.
+    calls.length = 0;
+    const defaultReasoningServer = http.createServer(async (request, response) => {
+      const body = await readRequestBody(request);
+      calls.push(body);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ delta: { reasoning_content: "deep thought" } }] }));
+      response.write(sse({ choices: [{ delta: { content: "A".repeat(4_800) }, finish_reason: "stop" }] }));
+      // 700 visible tokens reported with reasoning_tokens=0 -> must NOT be prematurely aborted by 4800/4=1200 > 1150!
+      response.write(sse({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 700, completion_tokens_details: { reasoning_tokens: 0 }, total_tokens: 800 } }));
+      response.end("data: [DONE]\n\n");
+    });
+    const drSockets = new Set();
+    defaultReasoningServer.on("connection", (socket) => { drSockets.add(socket); socket.on("close", () => drSockets.delete(socket)); });
+    await new Promise((resolve) => defaultReasoningServer.listen(0, "127.0.0.1", resolve));
+    try {
+      const drConfig = makeConfig(`http://127.0.0.1:${defaultReasoningServer.address().port}/v1`, dataDir, {
+        apiStyle: "chat",
+        contextWindow: 128_000,
+        reasoningEffort: "default",
+        summaryMaxTokens: 1_000,
+        autoCompact: false,
+        precomputeCompaction: false,
+        requestRetries: 0,
+      });
+      const drCore = new HarnessCore(drConfig, new SessionStore(dataDir, { snapshotFsync: false }));
+      const s5 = await drCore.newSession(workspace, [], undefined, { persist: false });
+      s5.reasoningEffort = "default";
+      s5.messages = [
+        { role: "user", content: "Task" },
+        { role: "assistant", content: "Done" },
+      ];
+      assert.equal(await drCore.prompt(s5, { text: "/compact" }, host, signal), "end_turn");
+      assert.equal(s5.historySummary.length, 4_800);
+    } finally {
+      for (const socket of drSockets) socket.destroy();
+      await new Promise((resolve) => defaultReasoningServer.close(resolve));
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

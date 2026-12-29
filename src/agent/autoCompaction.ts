@@ -1,11 +1,13 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
+import { STARTUP_CATALOG_GRACE_MS, type CatalogModel } from "../catalog.js";
+import { resolveCompactionCandidates } from "../compaction.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { MIN_LEARNED_REQUEST_BYTES, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, estimateMessageTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, collectGroundingFacts, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
 import { sentRequestModel } from "../llm.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
 import { beginCompactionTransaction, errorMessage, newId } from "./helpers.js";
-import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_ACTIVE_COMPACTION_INPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, MIN_ACTIVE_COMPACTION_BATCH_TOKENS, type PrecomputeInFlight } from "./types.js";
+import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, MIN_ACTIVE_COMPACTION_BATCH_TOKENS, type PrecomputeInFlight } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class AutoCompactionManager {
@@ -155,7 +157,7 @@ export class AutoCompactionManager {
           controller.signal,
           requestConfig,
           undefined,
-          { silent: true, historySummary, automaticAttempt: attempt },
+          { silent: true, historySummary, automaticAttempt: attempt, tools },
         );
         if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
           session.precomputedCompaction = {
@@ -184,6 +186,7 @@ export class AutoCompactionManager {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
     trigger: CompactionTrigger = "auto",
+    tools?: readonly ToolDefinition[],
   ): Promise<boolean> {
     const { older, recent, lastUserIndex } = this.rt.compaction.olderCompletedTurns(session, keepRecentTokens);
     if (older.length === 0) return false;
@@ -212,7 +215,7 @@ export class AutoCompactionManager {
         return false;
       }
       this.rt.compaction.resetPrecompute(session, true);
-      summary = await this.rt.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt });
+      summary = await this.rt.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt, tools, allowCacheReuse: trigger !== "overflow" });
     } else {
       this.rt.compaction.resetPrecompute(session, true);
       const compactionId = newId("compact");
@@ -236,6 +239,7 @@ export class AutoCompactionManager {
     signal: AbortSignal,
     requestConfig: HarnessConfig,
     trigger: "auto" | "overflow",
+    tools?: readonly ToolDefinition[],
   ): Promise<boolean> {
     const messages = session.messages;
     const requestIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
@@ -247,7 +251,63 @@ export class AutoCompactionManager {
     const policy = this.rt.context.compactionSettings(session);
     const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
     const keepTokens = Math.max(1_000, policy.keepRecentTokens);
-    const limit = Math.min(MAX_ACTIVE_COMPACTION_INPUT_TOKENS, Math.floor(policy.windowSize / 2));
+    const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(policy.summaryMaxTokens * 1.15));
+    const useLiveCatalog = this.rt.catalog !== undefined && this.rt.context.isLiveConfigSession(session);
+    const loadedCatalogModels: CatalogModel[] = !useLiveCatalog
+      ? []
+      : await this.rt.catalog!.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS });
+    throwIfAborted(signal);
+    const catalogStillLive = useLiveCatalog && this.rt.context.isLiveConfigSession(session);
+    const catalogModels: CatalogModel[] = catalogStillLive ? loadedCatalogModels : [];
+    const catalogLive = catalogStillLive && (this.rt.catalog?.hasLiveModels() ?? false);
+    const sessionCfg = this.rt.context.configForSession(session);
+    const candidates = resolveCompactionCandidates({
+      activeModel: session.model,
+      config: sessionCfg,
+      catalogModels,
+      catalogLive,
+    });
+    const budgetForCandidate = (candidateId: string): number => {
+      const catalogModel = catalogModels.find((model) => model.id === candidateId);
+      const effectiveWindowSize =
+        catalogModel?.contextLength !== undefined && catalogModel.contextLength > 0
+          ? Math.min(policy.windowSize, catalogModel.contextLength)
+          : policy.windowSize;
+      const effectiveMaxOutput =
+        catalogModel?.maxOutputTokens ??
+        (candidateId === session.model ? session.maxOutputTokens : undefined);
+      const outputReserve =
+        this.rt.compaction.resolveOutputLimit({
+          windowSize: effectiveWindowSize,
+          maxAcceptedSummaryTokens,
+          requestMaxTokens: requestConfig.maxTokens,
+          candidateMaxOutput: effectiveMaxOutput,
+          learnedOutputCap:
+            session.compactionOutputCap?.model === candidateId
+              ? session.compactionOutputCap.tokens
+              : undefined,
+        }) ?? maxAcceptedSummaryTokens;
+      const baseOverhead =
+        estimateTokens(COMPACTION_SYSTEM_PROMPT) +
+        estimateTokens(ACTIVE_TURN_COMPACTION_INSTRUCTIONS) +
+        Math.min(2_000, estimateTokens(wireContentText(messages[requestIndex]!.content))) +
+        (previousIndex >= 0 ? estimateTokens(wireContentText(messages[previousIndex]!.content)) : 0) +
+        256;
+      const safeTranscriptBudget = Math.max(
+        MIN_ACTIVE_COMPACTION_BATCH_TOKENS,
+        effectiveWindowSize - outputReserve - baseOverhead,
+      );
+      return Math.min(safeTranscriptBudget, policy.threshold);
+    };
+    const candidateIds = candidates.length > 0 ? candidates : [session.model];
+    const candidateLimits = candidateIds.map((candidateId) => budgetForCandidate(candidateId));
+    const limit = Math.max(...candidateLimits);
+    const groundingOverheadFor = (end: number): number => {
+      const facts = collectGroundingFacts(messages.slice(start, end));
+      return facts.length > 0
+        ? Math.ceil(facts.reduce((sum, fact) => sum + fact.length + 3, 80) / 4)
+        : 0;
+    };
     let remainingTokens = messages.slice(start).reduce((tokens, message) => tokens + estimateMessageTokens(message, tokenScale), 0);
     const batches: Array<{ end: number; tokens: number }> = [];
     let batchTokens = 0;
@@ -263,22 +323,40 @@ export class AutoCompactionManager {
       if (messages[index + 1]?.role !== "assistant") continue;
       if (remainingTokens < keepTokens) break;
 
+      const candidateTotal = batchTokens + exchangeTokens + groundingOverheadFor(index + 1);
       // Preserve an exchange that cannot be summarized whole. If it comes before
       // any viable batch, start looking again on the other side of it.
-      if (exchangeHasAttachment || batchTokens + exchangeTokens > limit) {
+      if (exchangeHasAttachment || candidateTotal > limit) {
         if (batches.length > 0) break;
         start = index + 1;
         batchTokens = 0;
       } else {
         batchTokens += exchangeTokens;
-        if (batchTokens >= MIN_ACTIVE_COMPACTION_BATCH_TOKENS) batches.push({ end: index + 1, tokens: batchTokens });
+        if (batchTokens >= MIN_ACTIVE_COMPACTION_BATCH_TOKENS) {
+          batches.push({ end: index + 1, tokens: batchTokens + groundingOverheadFor(index + 1) });
+        }
       }
       exchangeTokens = 0;
       exchangeHasAttachment = false;
     }
-    const batch = batches.at(-1);
-    if (batch === undefined) return false;
-    const smaller = batches.findLast((item) => item.tokens <= batch.tokens / 2) ?? batches[0]!;
+    if (batches.length === 0) return false;
+    const attemptBatches: Array<{ end: number; tokens: number }> = [];
+    const addAttemptBatch = (item: { end: number; tokens: number } | undefined): void => {
+      if (item !== undefined && !attemptBatches.includes(item)) attemptBatches.push(item);
+    };
+    const primaryBatch = batches.findLast((item) => item.tokens <= candidateLimits[0]!);
+    if (primaryBatch !== undefined) {
+      addAttemptBatch(primaryBatch);
+      addAttemptBatch(batches.findLast((item) => item.tokens <= primaryBatch.tokens / 2) ?? batches[0]);
+    }
+    for (const candidateLimit of candidateLimits.slice(1)) {
+      const candidateBatch = batches.findLast((item) => item.tokens <= candidateLimit);
+      addAttemptBatch(candidateBatch);
+      if (primaryBatch === undefined && candidateBatch !== undefined) {
+        addAttemptBatch(batches.findLast((item) => item.tokens <= candidateBatch.tokens / 2) ?? batches[0]);
+      }
+    }
+    if (attemptBatches.length === 0) return false;
     const previous = start - 1 === previousIndex ? messages[previousIndex] : undefined;
     const source = {
       request: messages[requestIndex]!,
@@ -294,7 +372,7 @@ export class AutoCompactionManager {
         failed.config === source.config && failed.model === source.model && failed.effort === source.effort) return false;
 
     this.rt.compaction.resetPrecompute(session, true);
-    for (const attempt of smaller === batch ? [batch] : [batch, smaller]) {
+    for (const attempt of attemptBatches) {
       const older = messages.slice(start, attempt.end);
       let summary: string;
       try {
@@ -302,6 +380,8 @@ export class AutoCompactionManager {
           ACTIVE_TURN_COMPACTION_INSTRUCTIONS, {
             activeRequest: source.request,
             historySummary: previous === undefined ? undefined : wireContentText(previous.content),
+            tools,
+            allowCacheReuse: trigger !== "overflow",
           });
       } catch (error) {
         throwIfAborted(signal);
@@ -425,6 +505,8 @@ export class AutoCompactionManager {
           compactionHost,
           signal,
           requestConfig,
+          "auto",
+          tools,
         );
       }
       throwIfAborted(signal);
@@ -439,7 +521,7 @@ export class AutoCompactionManager {
 
     try {
       if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
-        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto") || compacted;
+        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto", tools) || compacted;
       }
       throwIfAborted(signal);
     } catch (error) {
@@ -452,7 +534,12 @@ export class AutoCompactionManager {
         PRUNE_PROTECT_TOKENS,
         Math.max(1_000, Math.floor(policy.windowSize * 0.05)),
       );
-      pruned = this.rt.compaction.pruneOldToolOutputs(session, policy.threshold, tools, {
+      const pruneHeadroom = Math.min(
+        Math.max(PRUNE_HEADROOM_MIN_TOKENS, Math.floor(policy.windowSize * PRUNE_HEADROOM_SHARE)),
+        Math.floor(policy.threshold * 0.25),
+      );
+      const pruneTarget = Math.max(protectTokens, policy.threshold - pruneHeadroom);
+      pruned = this.rt.compaction.pruneOldToolOutputs(session, pruneTarget, tools, {
         protectTokens,
         minSavingsTokens: PRUNE_MIN_SAVING_TOKENS,
       });
@@ -508,6 +595,7 @@ export class AutoCompactionManager {
         signal,
         requestConfig,
         "overflow",
+        tools,
       );
       throwIfAborted(signal);
       if (compacted) changed = true;
@@ -518,7 +606,7 @@ export class AutoCompactionManager {
 
     try {
       if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
-        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow") || changed;
+        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow", tools) || changed;
       }
       throwIfAborted(signal);
     } catch (error) {
@@ -552,6 +640,7 @@ export class AutoCompactionManager {
           signal,
           requestConfig,
           "overflow",
+          tools,
         );
         throwIfAborted(signal);
         if (compacted) changed = true;
@@ -575,7 +664,7 @@ export class AutoCompactionManager {
         try {
           this.rt.compaction.resetPrecompute(session, true);
           const summary = await this.rt.runCompaction(session, tail, recoveryHost, signal, requestConfig, undefined,
-            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined } : undefined);
+            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined, tools, allowCacheReuse: false } : { tools, allowCacheReuse: false });
           throwIfAborted(signal);
           if (keepSummaryInTurn) {
             this.recordActiveTurnCompaction(session, lastUserIndex + 1, start, session.messages.length, summary, "overflow");

@@ -408,7 +408,8 @@ test("compaction uses per-model compactionModel and session effort without chang
     const call = model.summarizerCalls.at(-1);
     assert.equal(call.model, "compactor/model");
     assert.equal(call.reasoning_effort, "high");
-    assert.equal(call.max_tokens, 3125);
+    // With reasoning enabled, request max_tokens gets headroom above the 3,125-token summary target so thinking tokens don't cut off the summary.
+    assert.ok(call.max_tokens > 3125, `expected reasoning headroom above 3125, got ${call.max_tokens}`);
 
     const offConfig = makeConfig({
       baseUrl: model.baseUrl,
@@ -428,6 +429,9 @@ test("compaction uses per-model compactionModel and session effort without chang
     const offCall = model.summarizerCalls.at(-1);
     assert.equal(offCall.model, "compactor/model");
     assert.equal(Object.hasOwn(offCall, "reasoning_effort"), false);
+    // Request max_tokens uses the same generous headroom regardless of reasoning_effort;
+    // the summary target (+15% tolerance) is enforced on the written summary text only.
+    assert.equal(offCall.max_tokens, call.max_tokens);
 
     const limitedConfig = makeConfig({
       baseUrl: model.baseUrl,
@@ -511,10 +515,9 @@ test("compaction output cap is remembered per compaction model and cleared on ac
     const events = [];
     const signal = new AbortController().signal;
     await core.prompt(session, { text: "/compact" }, makeHost(events), signal);
-    assert.deepEqual(
-      model.summarizerCalls.map((call) => call.max_tokens),
-      [3125, 1024],
-    );
+    assert.equal(model.summarizerCalls.length, 2);
+    assert.ok(model.summarizerCalls[0].max_tokens > 1024);
+    assert.equal(model.summarizerCalls[1].max_tokens, 1024);
     assert.deepEqual(session.compactionOutputCap, {
       model: "compactor/model",
       tokens: 1024,
@@ -535,7 +538,7 @@ test("compaction output cap is remembered per compaction model and cleared on ac
     await core.prompt(session, { text: "/compact" }, makeHost(events), signal);
     assert.equal(session.compactionOutputCap, undefined);
     assert.equal(model.summarizerCalls.at(-1).model, "other/model");
-    assert.equal(model.summarizerCalls.at(-1).max_tokens, 3125);
+    assert.equal(model.summarizerCalls.at(-1).max_tokens, 8192);
 
     const lastUsage = [...events].reverse().find((event) => event.type === "usage_update");
     assert.ok(lastUsage);

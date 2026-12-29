@@ -300,7 +300,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     state.message = JSON.stringify({
       error: { type: "invalid_request_error", message: "max_tokens must be <= 1024" },
     });
-    const hinted = await runManualCompact(undefined);
+    const hinted = await runManualCompact(2048);
     assert.equal(hinted.stop, "end_turn");
     assert.deepEqual(state.requests, [2048, 1024]);
     assert.equal(hinted.session.historySummary, "SUMMARY OK");
@@ -328,7 +328,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     state.requests = [];
     state.failAbove = null;
     const fresh = await runManualCompact(undefined);
-    assert.deepEqual(state.requests, [2048]);
+    assert.deepEqual(state.requests, [undefined]);
     assert.equal(fresh.session.compactionOutputCap, undefined);
 
     state.requests = [];
@@ -340,7 +340,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     ];
     const reloadedResult = await runCompactOnSession(reloaded);
     assert.equal(reloadedResult.stop, "end_turn");
-    assert.deepEqual(state.requests, [2048]);
+    assert.deepEqual(state.requests, [undefined]);
     assert.equal(reloaded.compactionOutputCap, undefined);
 
     state.requests = [];
@@ -361,7 +361,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     state.message = JSON.stringify({
       error: { type: "invalid_request_error", message: "max_tokens is too large for this model" },
     });
-    const halved = await runManualCompact(undefined);
+    const halved = await runManualCompact(2048);
     assert.equal(halved.stop, "end_turn");
     assert.deepEqual(state.requests, [2048, 1024, 512]);
     assert.equal(halved.session.historySummary, "SUMMARY OK");
@@ -372,7 +372,7 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     state.message = JSON.stringify({
       error: { type: "invalid_request_error", message: "max_tokens is too large for this model" },
     });
-    await assert.rejects(runManualCompact(undefined), /Could not compact context|max_tokens/);
+    await assert.rejects(runManualCompact(2048), /Could not compact context|max_tokens/);
     assert.deepEqual(state.requests, [2048, 1024, 512]);
   } finally {
     for (const socket of sockets) socket.destroy();

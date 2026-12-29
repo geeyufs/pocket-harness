@@ -134,7 +134,7 @@ test("provider context overflow compacts harder and retries once", async () => {
     );
     assert.equal(model.mainCalls.length, 3);
     assert.equal(model.summarizerCalls.length, 1);
-    assert.equal(model.summarizerCalls[0].max_tokens, 2048);
+    assert.equal(model.summarizerCalls[0].max_tokens, undefined);
     const overflowEvents = events.slice(eventStart);
     assert.ok(overflowEvents.some((event) => event.type === "compaction_started"));
     const completed = overflowEvents.find((event) => event.type === "compaction_completed");

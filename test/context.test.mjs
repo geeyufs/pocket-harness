@@ -101,7 +101,7 @@ async function startFakeModel() {
     const body = await readRequestBody(request);
     calls.push(body);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    if (body.tools === undefined) {
+    if (body.tools === undefined || lastUserText(body).startsWith("Conversation compaction:")) {
       const lastMessage = body.messages.at(-1);
       const input = typeof lastMessage?.content === "string" ? lastMessage.content : "";
       const summary = input.includes("preserve tests")
@@ -271,13 +271,12 @@ test("core tracks usage and compacts old turns automatically and on /compact", a
     assert.equal(reloaded.messages.length, 0);
     assert.equal(reloaded.archivedMessages.length, 4);
     const summarizerCall = model.calls.at(-1);
-    assert.equal(summarizerCall.tools, undefined);
     assert.match(
       summarizerCall.messages.at(-1).content,
-      /Additional details the user wants preserved:\npreserve tests/,
+      /preserve tests/,
     );
     assert.match(
-      summarizerCall.messages.at(-1).content,
+      JSON.stringify(summarizerCall.messages),
       /AUTO SUMMARY: First question answered\./,
     );
     assert.equal(
@@ -539,7 +538,7 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     const body = await readRequestBody(request);
     calls.push(body);
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    if (body.tools === undefined) {
+    if (body.tools === undefined || lastUserText(body).startsWith("Conversation compaction:")) {
       response.write(sse({ choices: [{ index: 0, delta: { content: "SKILL SUMMARY" }, finish_reason: "stop" }] }));
       response.write(sse({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 } }));
       response.end("data: [DONE]\n\n");

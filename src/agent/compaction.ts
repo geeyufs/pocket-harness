@@ -1,10 +1,10 @@
 import { abortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsForModel } from "../compaction.js";
-import type { HarnessConfig } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCompactionUserMessage, collectGroundingFacts, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, resolveSummaryMaxTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText } from "../context.js";
+import type { HarnessConfig, ReasoningEffort } from "../config.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
 import { compressImageBase64Async } from "../imageCompress.js";
-import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion } from "../llm.js";
+import { LlmError, type LlmUsage, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion } from "../llm.js";
 import {
   classifyReadFileInstructionCall,
   redactInstructionReadOutput,
@@ -15,11 +15,82 @@ import { truncateMiddle } from "../tools.js";
 import type { AgentHost, StopReason, ToolDefinition, WireContent, WireContentPart, WireMessage } from "../types.js";
 import { beginCompactionTransaction, emitModelUsage, errorMessage, newId } from "./helpers.js";
 import { DROPPED_IMAGE_HISTORY_NOTICE } from "./oversizedImages.js";
-import { type AgentSession, type AutomaticCompactionAttempt, HarnessError, isCompactionSizeFailure, isPrunedToolOutput, MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS, MAX_AUTOMATIC_COMPACTION_FAILURES, MAX_COMPACTION_OUTPUT_RETRIES, MediaCompactionError, MIN_COMPACTION_OUTPUT_TOKENS } from "./types.js";
+import { type AgentSession, type AutomaticCompactionAttempt, HarnessError, isCompactionSizeFailure, isPrunedToolOutput, MAX_AUTOMATIC_COMPACTION_FAILURES, MAX_COMPACTION_OUTPUT_RETRIES, MediaCompactionError, MIN_COMPACTION_OUTPUT_TOKENS } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class CompactionManager {
   constructor(private readonly rt: AgentRuntime) {}
+
+  resolveOutputLimit(input: {
+    windowSize: number;
+    maxAcceptedSummaryTokens: number;
+    requestMaxTokens?: number;
+    candidateMaxOutput?: number;
+    learnedOutputCap?: number;
+  }): number | undefined {
+    const explicitOutputCeiling = Math.min(
+      input.requestMaxTokens ?? Number.POSITIVE_INFINITY,
+      input.candidateMaxOutput ?? Number.POSITIVE_INFINITY,
+      input.learnedOutputCap ?? Number.POSITIVE_INFINITY,
+    );
+    if (!Number.isFinite(explicitOutputCeiling)) return undefined;
+    const headroomCap = Math.max(
+      input.maxAcceptedSummaryTokens,
+      Math.min(65_536, Math.floor(input.windowSize / 4)),
+    );
+    return Math.max(
+      1,
+      Math.floor(
+        Math.min(
+          explicitOutputCeiling,
+          headroomCap,
+          Math.max(64, input.windowSize - 256),
+        ),
+      ),
+    );
+  }
+
+  private measuredSummaryTokens(
+    summary: string,
+    usage: LlmUsage | undefined,
+    effort: ReasoningEffort | undefined,
+    sawReasoningDelta: boolean,
+  ): number {
+    if (usage?.completionTokens !== undefined) {
+      if (usage.reasoningTokens !== undefined) {
+        return Math.max(0, usage.completionTokens - usage.reasoningTokens);
+      }
+      if (effort === "off" && !sawReasoningDelta) {
+        return usage.completionTokens;
+      }
+    }
+    return estimateTokens(summary);
+  }
+
+  private resolveCacheReusePrefix(
+    session: AgentSession,
+    messagesToCompact: readonly WireMessage[],
+    activeRequest: WireMessage | undefined,
+  ): WireMessage[] | undefined {
+    if (messagesToCompact.length === 0 || session.messages.length === 0) return undefined;
+    if (activeRequest === undefined) {
+      if (messagesToCompact.length > session.messages.length) return undefined;
+      for (let index = 0; index < messagesToCompact.length; index++) {
+        if (session.messages[index] !== messagesToCompact[index]) return undefined;
+      }
+      return session.messages.slice(0, messagesToCompact.length);
+    }
+    // For active-turn compaction, only reuse the prefix when the active turn starts at index 0
+    // and messagesToCompact is contiguous immediately after the request (and optional prior activeTurnSummary).
+    if (session.messages[0] !== activeRequest) return undefined;
+    const startIndex = session.messages[1]?.activeTurnSummary === true ? 2 : 1;
+    const endIndex = startIndex + messagesToCompact.length;
+    if (endIndex > session.messages.length) return undefined;
+    for (let index = 0; index < messagesToCompact.length; index++) {
+      if (session.messages[startIndex + index] !== messagesToCompact[index]) return undefined;
+    }
+    return session.messages.slice(0, endIndex);
+  }
 
   async runCompaction(
     session: AgentSession,
@@ -34,6 +105,8 @@ export class CompactionManager {
       retryShorterTranscript?: boolean;
       automaticAttempt?: AutomaticCompactionAttempt;
       activeRequest?: WireMessage;
+      tools?: readonly ToolDefinition[];
+      allowCacheReuse?: boolean;
     } = {},
   ): Promise<string> {
     const silent = options.silent === true;
@@ -109,10 +182,8 @@ export class CompactionManager {
       const catalogModels: CatalogModel[] = catalogStillLive ? loadedCatalogModels : [];
       const catalogLive = catalogStillLive && (this.rt.catalog?.hasLiveModels() ?? false);
       const sessionCfg = this.rt.context.configForSession(session);
-      // A current-turn batch can need substantial reasoning even when the raw tail is short.
-      const activeSummaryCap = Math.max(1, Math.min(MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS, Math.floor(policy.windowSize / 6)));
-      const summaryMaxTokens = activeRequest === undefined ? policy.summaryMaxTokens :
-        resolveSummaryMaxTokens(policy.windowSize, activeSummaryCap * 2, sessionCfg.summaryMaxTokens);
+      const summaryTargetTokens = Math.max(1, policy.summaryMaxTokens);
+      const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(summaryTargetTokens * 1.15));
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
         config: sessionCfg,
@@ -152,22 +223,210 @@ export class CompactionManager {
         const learnedOutputCap =
           session.compactionOutputCap?.model === candidate
             ? session.compactionOutputCap.tokens
-            : Number.POSITIVE_INFINITY;
-        let outputLimit = Math.max(
-          1,
-          Math.floor(
-            Math.min(
-              summaryMaxTokens,
-              requestConfig.maxTokens ?? summaryMaxTokens,
-              candidateMaxOutput ?? Number.POSITIVE_INFINITY,
-              Math.max(64, candidateWindowSize - 256),
-              learnedOutputCap,
-            ),
-          ),
-        );
+            : undefined;
+        // Omit max_tokens unless the model, user config, or a learned provider cap specifies one;
+        // enforce the summary target (+15% tolerance) strictly on the written summary text we receive.
+        let outputLimit = this.resolveOutputLimit({
+          windowSize: candidateWindowSize,
+          maxAcceptedSummaryTokens,
+          requestMaxTokens: requestConfig.maxTokens,
+          candidateMaxOutput,
+          learnedOutputCap,
+        });
         let adjustedOutputLimit = false;
         let rollingSummary = priorSummary;
-        for (const [passIndex, attachment] of passes.entries()) {
+        let usedCacheReuse = false;
+        const cacheReusePrefix =
+          options.allowCacheReuse !== false &&
+          attachments.length === 0 &&
+          candidate === session.model &&
+          options.tools !== undefined &&
+          session.providerPromptTokens !== undefined
+            ? this.resolveCacheReusePrefix(session, messagesToCompact, activeRequest)
+            : undefined;
+        const lastPrefixMessage = cacheReusePrefix?.at(-1);
+        const hasPendingToolCalls =
+          lastPrefixMessage?.role === "assistant" &&
+          (lastPrefixMessage.tool_calls?.length ?? 0) > 0;
+        const hasInstructionArtifacts =
+          cacheReusePrefix !== undefined &&
+          cacheReusePrefix.some((message) => {
+            if (isSyntheticInstructionMessage(message)) return true;
+            if (
+              message.role === "tool" &&
+              Array.isArray(message.loadedInstructionPaths) &&
+              message.loadedInstructionPaths.length > 0
+            ) {
+              return true;
+            }
+            if (message.role === "assistant" && message.tool_calls !== undefined) {
+              return message.tool_calls.some(
+                (toolCall) =>
+                  toolCall.function.name === "read_file" &&
+                  classifyReadFileInstructionCall(toolCall.function.arguments).hasInstruction,
+              );
+            }
+            return false;
+          });
+        const canTryCacheReuse =
+          cacheReusePrefix !== undefined &&
+          !hasPendingToolCalls &&
+          !hasInstructionArtifacts;
+        if (canTryCacheReuse) {
+          const summaryCtx = this.rt.context.summaryContext(session);
+          const openingSystem = withConversationSummary(
+            session.systemPrompt,
+            session.historySummary,
+            summaryCtx.compaction,
+          );
+          const cacheReusePrompt = buildCacheReuseCompactionPrompt({
+            instructions,
+          });
+          const cacheReuseMessages: WireMessage[] = [
+            { role: "system", content: openingSystem },
+            ...cacheReusePrefix,
+            { role: "user", content: cacheReusePrompt },
+          ];
+          const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
+          const sendAutoReasoningInclude =
+            (requestConfig.apiStyle ?? "chat") === "responses" &&
+            !hasExplicitInclude &&
+            session.reasoningIncludeDisabled !== true &&
+            requestConfig.replayReasoningItems !== false;
+          const hasExplicitPromptCacheKey = Object.hasOwn(requestConfig.extraBody ?? {}, "prompt_cache_key");
+          const sendAutoPromptCacheKey =
+            !hasExplicitPromptCacheKey &&
+            session.promptCacheKeyDisabled !== true &&
+            typeof requestConfig.sessionId === "string" &&
+            requestConfig.sessionId.trim().length > 0;
+          const cacheReuseConfig: HarnessConfig = {
+            ...requestConfig,
+            model: candidate,
+            reasoningEffort: effort,
+            requestSupportsImages: catalogModel?.supportsImages,
+            requestSupportedEfforts: catalogModel?.supportedEfforts,
+            maxTokens: outputLimit,
+            responsesPreviousResponseId: false,
+            ...(sendAutoReasoningInclude ? { includeEncryptedReasoning: true } : {}),
+            ...(sendAutoPromptCacheKey || hasExplicitPromptCacheKey ? {} : { sendPromptCacheKey: false }),
+          };
+          host.debug?.(
+            `Trying cache-reusing compaction on ${cacheReusePrefix.length} session message(s) with model "${candidate}", effort "${effort}", and summary target ${summaryTargetTokens} tokens (max ${maxAcceptedSummaryTokens}).`,
+          );
+          const streamController = new AbortController();
+          const onParentAbort = () => streamController.abort();
+          if (signal.aborted) {
+            streamController.abort();
+          } else {
+            signal.addEventListener("abort", onParentAbort, { once: true });
+          }
+          let attemptSummary = "";
+          let sawReasoningDelta = false;
+          let summaryExceededLimit = false;
+          const runawayStreamGuardTokens = Math.max(
+            maxAcceptedSummaryTokens * 2,
+            maxAcceptedSummaryTokens + 4_000,
+          );
+          try {
+            const result = await streamChatCompletion(
+              cacheReuseConfig,
+              cacheReuseMessages,
+              [...options.tools!],
+              streamController.signal,
+              async (delta) => {
+                if (delta.type === "thought") {
+                  sawReasoningDelta = true;
+                  return;
+                }
+                if (delta.type !== "text") return;
+                attemptSummary += delta.text;
+                if (estimateTokens(attemptSummary) > runawayStreamGuardTokens) {
+                  summaryExceededLimit = true;
+                  streamController.abort();
+                }
+              },
+            );
+            if (cacheReuseConfig.sessionsLog && result.usage !== undefined) {
+              writeTokenLog(
+                cacheReuseConfig.dataDir,
+                formatModelUsageLog({
+                  sessionId: session.id,
+                  scope: "compaction",
+                  model: result.model ?? sentRequestModel(cacheReuseConfig),
+                  usage: result.usage,
+                }),
+              );
+            }
+            await emitModelUsage(host, session, result, {
+              background: silent,
+              ...(silent
+                ? {
+                    onRecorded: () => {
+                      if (session.deleted === true) return;
+                      if ((session.activePrompts ?? 0) > 0) {
+                        session.pendingTokenUsagePersist = true;
+                        return;
+                      }
+                      void this.rt.core.persistSessionAsync(session, host).catch(() => {
+                        // Best-effort persistence for background compaction usage.
+                      });
+                    },
+                  }
+                : {}),
+            });
+            throwIfAborted(signal);
+            if (summaryExceededLimit) {
+              throw new LlmError(
+                `Compaction summary exceeded the target size (over ${maxAcceptedSummaryTokens} tokens; maximum allowed is within 15% of the ${summaryTargetTokens}-token target).`,
+                { code: "compaction_summary_too_long" },
+              );
+            }
+            if (result.finishReason === "length") {
+              throw new LlmError("Compaction summary was truncated.", {
+                code: "compaction_summary_truncated",
+              });
+            }
+            if (result.finishReason === "content_filter") {
+              throw new LlmError("Compaction summary was filtered by the model provider.", {
+                code: "compaction_summary_filtered",
+              });
+            }
+            if (result.toolCalls.length > 0 || result.finishReason === "tool_calls" || result.finishReason === "function_call") {
+              throw new LlmError("Compaction summary requested a tool instead of completing.", {
+                code: "compaction_summary_tool_call",
+              });
+            }
+            const summary =
+              attemptSummary.trim().length > 0 ? attemptSummary.trim() : result.content.trim();
+            if (summary.length === 0) {
+              throw new Error("The model returned an empty compaction summary.");
+            }
+            const summaryTokens = this.measuredSummaryTokens(summary, result.usage, effort, sawReasoningDelta);
+            if (summaryTokens > maxAcceptedSummaryTokens) {
+              throw new LlmError(
+                `Compaction summary exceeded the target size (${summaryTokens} tokens; maximum allowed is ${maxAcceptedSummaryTokens} tokens, within 15% of the ${summaryTargetTokens}-token target).`,
+                { code: "compaction_summary_too_long" },
+              );
+            }
+            if (activeRequest !== undefined) {
+              const batchTokens = messagesToCompact.reduce((tokens, message) => tokens + estimateMessageTokens(message), 0);
+              const summaryGrowth = summaryTokens - estimateTokens(priorSummary ?? "");
+              if (batchTokens - summaryGrowth < PRUNE_MIN_SAVING_TOKENS) {
+                throw new LlmError("The current-turn summary did not free enough context.", { code: "compaction_summary_no_savings" });
+              }
+            }
+            rollingSummary = summary;
+            usedCacheReuse = true;
+          } catch (cacheError) {
+            if (signal.aborted) throw cacheError;
+            host.debug?.(
+              `Cache-reusing compaction attempt failed (${errorMessage(cacheError)}); falling back to standalone summarizer.`,
+            );
+          } finally {
+            signal.removeEventListener("abort", onParentAbort);
+          }
+        }
+        for (const [passIndex, attachment] of (usedCacheReuse ? [] : passes).entries()) {
           let attempt = 0;
           let transcriptTokenLimit: number | undefined;
           let transcriptOverflow: unknown;
@@ -177,11 +436,12 @@ export class CompactionManager {
               rollingSummary,
               instructions,
               candidateWindowSize,
-              outputLimit,
+              outputLimit ?? maxAcceptedSummaryTokens,
               transcriptTokenLimit,
+              groundingFacts,
             );
             host.debug?.(
-              `Compacting ${messagesToCompact.length} message(s) with model "${candidate}", effort "${effort}", transcript level "${transcript.level}", and summary budget ${outputLimit} tokens.`,
+              `Compacting ${messagesToCompact.length} message(s) with model "${candidate}", effort "${effort}", transcript level "${transcript.level}", and summary target ${summaryTargetTokens} tokens (max ${maxAcceptedSummaryTokens}).`,
             );
             let attemptSummary = "";
             try {
@@ -218,29 +478,70 @@ export class CompactionManager {
                 { type: "text", text: `${summaryText}\n\nSummarize this attachment and fold its contents into the existing summary, preserving earlier details. This is attachment ${passIndex} of ${attachments.length} in conversation order: ${attachment.type === "file" ? attachment.filename : attachment.mimeType}.` },
                 attachment,
               ];
-              const result = await streamChatCompletion(
-                compactionConfig,
-                [
-                  { role: "system", content: COMPACTION_SYSTEM_PROMPT },
-                  {
-                    role: "user",
-                    content: summaryContent,
-                  },
-                ],
-                [],
-                signal,
-                async (delta) => {
-                  if (delta.type !== "text") return;
-                  attemptSummary += delta.text;
-                  if (!silent && attachments.length === 0) {
-                    await host.emit({
-                      type: "compaction_summary_delta",
-                      compactionId,
-                      text: delta.text,
-                    });
-                  }
-                },
+              const streamController = new AbortController();
+              const onParentAbort = () => streamController.abort();
+              if (signal.aborted) {
+                streamController.abort();
+              } else {
+                signal.addEventListener("abort", onParentAbort, { once: true });
+              }
+              let sawReasoningDelta = false;
+              let summaryExceededLimit = false;
+              const runawayStreamGuardTokens = Math.max(
+                maxAcceptedSummaryTokens * 2,
+                maxAcceptedSummaryTokens + 4_000,
               );
+              let result;
+              try {
+                result = await streamChatCompletion(
+                  compactionConfig,
+                  [
+                    { role: "system", content: COMPACTION_SYSTEM_PROMPT },
+                    {
+                      role: "user",
+                      content: summaryContent,
+                    },
+                  ],
+                  [],
+                  streamController.signal,
+                  async (delta) => {
+                    if (delta.type === "thought") {
+                      sawReasoningDelta = true;
+                      return;
+                    }
+                    if (delta.type !== "text") return;
+                    attemptSummary += delta.text;
+                    if (estimateTokens(attemptSummary) > runawayStreamGuardTokens) {
+                      summaryExceededLimit = true;
+                      streamController.abort();
+                      return;
+                    }
+                    if (!silent && attachments.length === 0) {
+                      await host.emit({
+                        type: "compaction_summary_delta",
+                        compactionId,
+                        text: delta.text,
+                      });
+                    }
+                  },
+                );
+              } catch (streamError) {
+                if (summaryExceededLimit && !signal.aborted) {
+                  throw new LlmError(
+                    `Compaction summary exceeded the target size (over ${maxAcceptedSummaryTokens} tokens; maximum allowed is within 15% of the ${summaryTargetTokens}-token target).`,
+                    { code: "compaction_summary_too_long" },
+                  );
+                }
+                throw streamError;
+              } finally {
+                signal.removeEventListener("abort", onParentAbort);
+              }
+              if (summaryExceededLimit && !signal.aborted) {
+                throw new LlmError(
+                  `Compaction summary exceeded the target size (over ${maxAcceptedSummaryTokens} tokens; maximum allowed is within 15% of the ${summaryTargetTokens}-token target).`,
+                  { code: "compaction_summary_too_long" },
+                );
+              }
               if (compactionConfig.sessionsLog && result.usage !== undefined) {
                 writeTokenLog(
                   compactionConfig.dataDir,
@@ -290,6 +591,13 @@ export class CompactionManager {
               if (summary.length === 0) {
                 throw new Error("The model returned an empty compaction summary.");
               }
+              const summaryTokens = this.measuredSummaryTokens(summary, result.usage, effort, sawReasoningDelta);
+              if (summaryTokens > maxAcceptedSummaryTokens) {
+                throw new LlmError(
+                  `Compaction summary exceeded the target size (${summaryTokens} tokens; maximum allowed is ${maxAcceptedSummaryTokens} tokens, within 15% of the ${summaryTargetTokens}-token target).`,
+                  { code: "compaction_summary_too_long" },
+                );
+              }
               rollingSummary = summary;
               break;
             } catch (error) {
@@ -303,12 +611,16 @@ export class CompactionManager {
               }
               if (attempt < MAX_COMPACTION_OUTPUT_RETRIES && isOutputLimitError(error)) {
                 const namedLimit = extractMaxOutputLimit(error);
-                const halved = Math.floor(outputLimit / 2);
-                const nextLimit = Math.min(halved, namedLimit ?? halved);
+                const halved = outputLimit !== undefined ? Math.floor(outputLimit / 2) : undefined;
+                const nextLimit =
+                  namedLimit !== undefined && halved !== undefined
+                    ? Math.min(halved, namedLimit)
+                    : (namedLimit ?? halved);
                 if (
+                  nextLimit !== undefined &&
                   Number.isFinite(nextLimit) &&
                   nextLimit >= MIN_COMPACTION_OUTPUT_TOKENS &&
-                  nextLimit < outputLimit
+                  (outputLimit === undefined || nextLimit < outputLimit)
                 ) {
                   outputLimit = nextLimit;
                   attempt += 1;
@@ -341,14 +653,14 @@ export class CompactionManager {
         }
         throwIfAborted(signal);
         if (!silent) {
-          if (attachments.length > 0) {
+          if (attachments.length > 0 || usedCacheReuse) {
             await host.emit({ type: "compaction_summary_delta", compactionId, text: rollingSummary });
             throwIfAborted(signal);
           }
           await host.emit({ type: "compaction_completed", compactionId, summary: rollingSummary });
           throwIfAborted(signal);
         }
-        if (adjustedOutputLimit) {
+        if (adjustedOutputLimit && outputLimit !== undefined) {
           const previousCap =
             session.compactionOutputCap?.model === candidate
               ? session.compactionOutputCap.tokens
@@ -439,7 +751,7 @@ export class CompactionManager {
         signal,
         requestConfig,
         instructions,
-        { retryShorterTranscript: true },
+        { retryShorterTranscript: true, tools },
       );
       throwIfAborted(signal);
       session.historySummary = summary;

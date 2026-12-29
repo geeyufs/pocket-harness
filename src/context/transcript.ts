@@ -522,11 +522,17 @@ export function selectCompactionTranscript(
   contextWindow: number,
   summaryMaxTokens: number,
   transcriptTokenLimit?: number,
+  groundingFacts?: readonly string[],
 ): { text: string; level: CompactionTranscriptLevel } {
+  const groundingChars =
+    groundingFacts !== undefined && groundingFacts.length > 0
+      ? groundingFacts.reduce((sum, fact) => sum + fact.length + 3, 80)
+      : 0;
   const fixedTokens =
     estimateTokens(COMPACTION_SYSTEM_PROMPT) +
     estimateTokens(existingSummary ?? "") +
     estimateTokens(instructions ?? "") +
+    Math.ceil(groundingChars / 4) +
     256;
   const budget = Math.min(
     Math.max(64, contextWindow - summaryMaxTokens - fixedTokens),
@@ -583,6 +589,21 @@ export function collectGroundingFacts(messages: readonly WireMessage[]): string[
     }
   }
   return facts;
+}
+
+export function buildCacheReuseCompactionPrompt(input: {
+  instructions?: string;
+}): string {
+  const sections: string[] = [
+    "Conversation compaction: summarize the entire conversation above so it can be compacted.",
+    COMPACTION_SYSTEM_PROMPT,
+  ];
+  const extra = input.instructions?.trim();
+  if (extra !== undefined && extra.length > 0) {
+    sections.push(`Additional instructions:\n${extra}`);
+  }
+  sections.push("Do not call any tools. Respond only with the Markdown summary.");
+  return sections.join("\n\n");
 }
 
 export function buildCompactionUserMessage(input: {

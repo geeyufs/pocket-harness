@@ -31,11 +31,7 @@ export const MAX_COMPACTION_OUTPUT_RETRIES = 2;
 
 export const MAX_AUTOMATIC_COMPACTION_FAILURES = 2;
 
-export const MAX_ACTIVE_COMPACTION_INPUT_TOKENS = 32_768;
-
 export const MIN_ACTIVE_COMPACTION_BATCH_TOKENS = 2_000;
-
-export const MAX_ACTIVE_COMPACTION_OUTPUT_TOKENS = 8_192;
 
 export const ACTIVE_TURN_COMPACTION_INSTRUCTIONS = [
   "Summarize completed work inside the current turn. The original user request and the most recent work remain in the conversation.",
@@ -163,6 +159,7 @@ export function isPrunedToolOutput(content: string): boolean {
 
 export function isCompactionSizeFailure(error: unknown): boolean {
   return (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+    error.code === "compaction_summary_too_long" ||
     error.code === "compaction_transcript_unavailable")) ||
   isContextOverflowError(error) || isOutputLimitError(error);
 }

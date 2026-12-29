@@ -189,7 +189,7 @@ test("DeepSeek replays a plain reply after session reload and remembers explicit
     await core.prompt(defaultSession, { text: "/compact" }, host, signal);
     assert.equal(defaultSession.historySummary, "ok");
     assert.equal(server.requests[3].body.thinking, undefined);
-    assert.equal(typeof server.requests[3].body.max_tokens, "number");
+    assert.equal(server.requests[3].body.max_tokens, undefined);
     const legacy = await core.store.loadAsync(defaultSession.id);
     legacy.reasoningEffort = "off";
     await core.store.saveAsync(legacy);

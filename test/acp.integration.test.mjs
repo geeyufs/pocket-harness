@@ -233,7 +233,7 @@ async function startFakeModel(toolRequests = new Map(), beforeTitleReply) {
       return;
     }
 
-    if (body.tools === undefined) {
+    if (body.tools === undefined || userText.startsWith("Conversation compaction:")) {
       const isTitle = isTitleRequest(body);
       if (isTitle) {
         await beforeTitleReply?.(response);
@@ -2295,11 +2295,10 @@ test("ACP server speaks v1 to T3, gates edits, persists sessions, and cancels tu
     assert.equal(compactUsage.params.update.size, 65536);
     assert.ok(compactUsage.params.update.used < 65536);
     const summarizerCall = model.calls.at(-1);
-    assert.equal(summarizerCall.tools, undefined);
-    assert.match(summarizerCall.messages[0].content, /working summary of an agent conversation/);
-    const compactInput = summarizerCall.messages.at(-1).content;
-    assert.match(compactInput, /Create hello\.txt/);
-    assert.match(compactInput, /thread-123/);
+    const allCompactText = JSON.stringify(summarizerCall.messages);
+    assert.match(allCompactText, /working summary of an agent conversation/);
+    assert.match(allCompactText, /Create hello\.txt/);
+    assert.match(allCompactText, /thread-123/);
 
     const afterCompactStart = secondClient.notifications.length;
     const afterCompact = await secondClient.request("session/prompt", {

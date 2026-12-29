@@ -973,6 +973,7 @@ test("config UI tests selected model live and restricts advertised models when a
   let modelMode = "ok";
   let lastTestedModel = "";
   let lastTestBody = null;
+  let lastTestHeaders = null;
   const providerServer = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url?.endsWith("/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -991,6 +992,7 @@ test("config UI tests selected model live and restricts advertised models when a
     const body = raw ? JSON.parse(raw) : {};
     lastTestedModel = body.model ?? "";
     lastTestBody = body;
+    lastTestHeaders = req.headers;
     if (modelMode === "error") {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: "Model not found" } }));
@@ -1031,6 +1033,8 @@ test("config UI tests selected model live and restricts advertised models when a
           apiKey: "k",
           model: "alpha-1",
           apiStyle: "chat",
+          sessionIdHeaders: ["CommandCode-Session-Id"],
+          maxTokens: 256,
           serviceTier: "priority",
           providerRouting: { order: ["acme"], allow_fallbacks: false },
           modelCatalog: {
@@ -1043,11 +1047,25 @@ test("config UI tests selected model live and restricts advertised models when a
     assert.equal(okRes.body.ok, true);
     assert.equal(okRes.body.model, "alpha-1");
     assert.equal(lastTestedModel, "alpha-1");
-    assert.equal(lastTestBody.max_completion_tokens, 128);
+    assert.equal(lastTestBody.max_completion_tokens, 256);
     assert.equal(lastTestBody.max_tokens, undefined);
     assert.equal(lastTestBody.service_tier, "priority");
     assert.deepEqual(lastTestBody.provider, { order: ["acme"], allow_fallbacks: false });
+    assert.match(lastTestHeaders["commandcode-session-id"] ?? "", /^test_/);
+    assert.equal(lastTestBody.prompt_cache_key, undefined);
     assert.equal(okRes.body.replyPreview, "OK.");
+
+    // Without explicit maxTokens, /api/test-model omits max_tokens so thinking models are not truncated
+    const defaultCapRes = await apiFetch(server, "/api/test-model", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: { baseUrl, apiKey: "k", model: "alpha-1", apiStyle: "chat" },
+      }),
+    });
+    assert.equal(defaultCapRes.status, 200);
+    assert.equal(lastTestBody.max_tokens, undefined);
+    assert.equal(lastTestBody.max_completion_tokens, undefined);
 
     // Get models ignores saved availableModels restriction so all live models stay discoverable
     const getAllRes = await apiFetch(server, "/api/test-connection", {

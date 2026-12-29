@@ -485,8 +485,10 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           const started = Date.now();
           const testConfig: HarnessConfig = {
             ...built.config,
+            sessionId: `test_${crypto.randomUUID()}`,
+            sendPromptCacheKey: false,
             requestRetries: 0,
-            maxTokens: built.config.maxTokens ?? 128,
+            maxTokens: built.config.maxTokens,
             requestTimeoutMs: Math.min(built.config.requestTimeoutMs, 30_000),
           };
           try {

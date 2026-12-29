@@ -22,6 +22,7 @@ function tempDir(name) {
 
 function startFakeLlmServer(responses) {
   let index = 0;
+  const requestHeaders = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
@@ -31,6 +32,7 @@ function startFakeLlmServer(responses) {
         res.end(JSON.stringify({ data: [{ id: "fake-model", context_length: 100000 }] }));
         return;
       }
+      requestHeaders.push(req.headers);
       const next = responses[Math.min(index, responses.length - 1)];
       index += 1;
       res.writeHead(200, {
@@ -63,6 +65,7 @@ function startFakeLlmServer(responses) {
       const address = server.address();
       resolve({
         baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        requestHeaders,
         close: () => new Promise((done) => server.close(() => done())),
       });
     });
@@ -271,6 +274,7 @@ test("HarnessCore accumulates running token totals across turns, preserves on un
       requestTimeoutMs: 10000,
       dataDir,
       contextWindow: 100000,
+      sessionIdHeaders: ["CommandCode-Session-Id"],
     };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(workspace);
@@ -416,6 +420,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       requestTimeoutMs: 10000,
       dataDir,
       contextWindow: 100000,
+      sessionIdHeaders: ["CommandCode-Session-Id"],
     };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(workspace);
@@ -425,6 +430,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       { messages: [{ role: "user", content: { type: "text", text: "ping" } }] },
       new AbortController().signal,
     );
+    assert.equal(server.requestHeaders.at(-1)["commandcode-session-id"], session.id);
     core.recordTokenUsage(
       session,
       { totalTokens: 50, inputTokens: 35, outputTokens: 15 },
@@ -474,6 +480,7 @@ test("out-of-turn sampleMcp and persisted background usage survive session reloa
       },
       child.id,
     );
+    assert.equal(server.requestHeaders.at(-1)["commandcode-session-id"], child.id);
     child.isBackgroundSubagent = true;
     await core.sampleMcp(
       session,

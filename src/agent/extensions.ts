@@ -61,6 +61,7 @@ export class ExtensionsManager {
     const targetSession = this.resolveMcpSamplingSession(session, callerSessionId);
     const config: HarnessConfig = {
       ...this.rt.context.sessionConfig(session),
+      sessionId: targetSession.id,
       logSessionId: targetSession.id,
       sendPromptCacheKey: false,
       ...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),

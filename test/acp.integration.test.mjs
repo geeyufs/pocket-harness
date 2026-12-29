@@ -3156,6 +3156,7 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-reason-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-reason-data-"));
   const calls = [];
+  const callHeaders = [];
   let rejectMessage = "Unsupported value: 'none' for reasoning_effort";
   const server = http.createServer(async (request, response) => {
     if (request.method === "GET" && request.url === "/v1/models") {
@@ -3165,6 +3166,7 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
     }
     const body = await readRequestBody(request);
     calls.push(body);
+    callHeaders.push(request.headers);
     if (typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Predict up to three short")) {
       if (body.reasoning_effort === "none") {
         response.writeHead(400, { "Content-Type": "application/json" });
@@ -3195,6 +3197,7 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
     shellTimeoutMs: 5000,
     maxSteps: 4,
     dataDir,
+    sessionIdHeaders: ["CommandCode-Session-Id"],
     extraBody: { reasoning_effort: "high", thinking: { type: "enabled" }, custom_field: "keep" },
     chatExtraBody: { reasoning_effort: "high", reasoning: { effort: "high" } },
     responsesExtraBody: {},
@@ -3208,7 +3211,15 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
     const update = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
     assert.deepEqual(update.params.update.suggestions.map((item) => item.prompt[0].text), ["Check logs"]);
     const suggestionCalls = calls.filter((call) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short"));
+    const suggestionHeaders = calls
+      .map((call, idx) => ({ call, headers: callHeaders[idx] }))
+      .filter(({ call }) => call.messages?.[0]?.content?.startsWith?.("Predict up to three short"))
+      .map(({ headers }) => headers);
     assert.equal(suggestionCalls.length, 2);
+    assert.equal(suggestionHeaders[0]["commandcode-session-id"], sessionId);
+    assert.equal(suggestionHeaders[1]["commandcode-session-id"], sessionId);
+    assert.equal(suggestionCalls[0].prompt_cache_key, undefined);
+    assert.equal(suggestionCalls[1].prompt_cache_key, undefined);
     assert.equal(suggestionCalls[0].reasoning_effort, "none");
     assert.equal(suggestionCalls[0].reasoning, undefined);
     assert.equal(suggestionCalls[0].thinking, undefined);

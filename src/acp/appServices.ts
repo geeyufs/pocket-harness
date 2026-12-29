@@ -59,7 +59,9 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
     const baseExtraBody = stripReasoningOverrides(sessionCfg.extraBody);
     const baseRequestConfig: HarnessConfig = {
       ...sessionCfg,
+      sessionId: session.id,
       logSessionId: session.id,
+      sendPromptCacheKey: false,
       model: session.model,
       reasoningEffort: "off",
       maxTokens: Math.min(sessionCfg.maxTokens ?? 160, 160),

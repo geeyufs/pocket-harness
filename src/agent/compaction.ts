@@ -301,6 +301,7 @@ export class CompactionManager {
             requestConfig.sessionId.trim().length > 0;
           const cacheReuseConfig: HarnessConfig = {
             ...requestConfig,
+            sessionId: requestConfig.sessionId ?? session.id,
             model: candidate,
             reasoningEffort: effort,
             requestSupportsImages: catalogModel?.supportsImages,
@@ -460,6 +461,7 @@ export class CompactionManager {
               }
               const compactionConfig: HarnessConfig = {
                 ...requestConfig,
+                sessionId: requestConfig.sessionId ?? session.id,
                 model: candidate,
                 reasoningEffort: effort,
                 requestSupportsImages: catalogModel?.supportsImages,

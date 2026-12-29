@@ -6,7 +6,7 @@ import { writeDebugLog } from "../../debugLog.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles, type GitIgnoreWalkState } from "../../gitignore.js";
 import type { ToolContext, ToolContent, ToolDescriptor, ToolResult } from "../../types.js";
 import { pathIsWithinRoot, type Workspace } from "../../workspace.js";
-import { readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
+import { decodeTurnFileBytes, decodeTurnFileBytesAsync, readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
 import { readExistingSnapshotIfPresent } from "../read/common.js";
 import { createGitRevisionRepoResolver, readGitRevisionTextFile } from "../git/exec.js";
@@ -22,11 +22,11 @@ export interface PreparedEdit {
   unrestorablePaths?: readonly string[];
 }
 
-const TURN_FILE_SCOPE = "Covers this session's built-in file mutations within workspace roots, including restores. Checkpoints hold up to 200 paths, 8 MiB per file, and 32 MiB per turn.";
+const TURN_FILE_SCOPE = "Covers this session's built-in file mutations within workspace roots, including restores. Checkpoints hold up to 200 paths, 8 MiB per file, and a 32 MiB serialized checkpoint per turn (snapshots are gzip-compressed when smaller).";
 
-function turnFileText(state: TurnFileState): string | null {
-  if (state === null) return "";
-  const bytes = Buffer.from(state.bytes, "base64");
+async function turnFileTextAsync(state: TurnFileState): Promise<string | null> {
+  const bytes = await decodeTurnFileBytesAsync(state);
+  if (bytes === null) return "";
   if (bytes.includes(0)) return null;
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -69,15 +69,25 @@ export async function prepareTurnFileTool(
   if (checkpoint === undefined) return noMutation(`No previous turn file checkpoint. ${TURN_FILE_SCOPE}`);
 
   const files = checkpoint.files.filter((file) => selectedPath === undefined || path.relative(selectedPath, file.path) === "");
-  const incomplete = checkpoint.incomplete || checkpoint.files.some((file) =>
-    file.issue !== undefined || file.before === undefined || file.after === undefined);
+  const isFileComplete = (file: TurnFileCheckpoint["files"][number]): boolean =>
+    file.issue === undefined && file.before !== undefined && file.after !== undefined;
+  const incomplete = checkpoint.incomplete || checkpoint.files.some((file) => !isFileComplete(file));
+  const hasRestorableFile = checkpoint.files.some(isFileComplete);
   const header = [`Turn ${checkpoint.id}`, TURN_FILE_SCOPE];
-  if (incomplete) header.push("This checkpoint is incomplete and cannot be restored.");
+  if (incomplete) {
+    header.push(
+      hasRestorableFile
+        ? "This checkpoint is incomplete and cannot be restored as a whole; intact files can still be restored individually by passing path."
+        : "This checkpoint is incomplete and cannot be restored.",
+    );
+  }
   if (!restore) {
     const lines = [...header];
     const diffs: ToolContent[] = [];
     let previewChars = 0;
+    const showDetailedFile = selectedPath !== undefined || files.length === 1;
     for (const file of files) {
+      throwIfAborted(signal);
       const display = JSON.stringify(workspace.display(file.path));
       if (file.issue !== undefined || file.before === undefined || file.after === undefined) {
         lines.push(`- ${display}: unavailable (${file.issue ?? "capture did not complete"})`);
@@ -89,9 +99,25 @@ export async function prepareTurnFileTool(
         lines.push(`- ${display}: unavailable (path is outside checkpoint scope or now resolves elsewhere)`);
         continue;
       }
-      lines.push(`- ${display}: ${file.before === null ? "created" : file.after === null ? "deleted" : "modified"}`);
-      const before = turnFileText(file.before);
-      const after = turnFileText(file.after);
+      const changeKind = file.before === null ? "created" : file.after === null ? "deleted" : "modified";
+      if (!showDetailedFile && previewChars >= 120_000) {
+        lines.push(`- ${display}: ${changeKind}`);
+        continue;
+      }
+      let before: string | null;
+      let after: string | null;
+      try {
+        before = await turnFileTextAsync(file.before);
+        throwIfAborted(signal);
+        after = await turnFileTextAsync(file.after);
+        throwIfAborted(signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        const detail = error instanceof Error ? error.message : String(error);
+        lines.push(`- ${display}: unavailable (invalid or corrupt snapshot: ${detail})`);
+        continue;
+      }
+      lines.push(`- ${display}: ${changeKind}`);
       if (before === null || after === null) {
         lines.push("  Binary or non-UTF-8 content.");
         continue;
@@ -128,7 +154,22 @@ export async function prepareTurnFileTool(
     return noMutation(output, [...textContent(output), ...diffs]);
   }
 
-  if (incomplete) throw new ToolInputError(`Turn ${checkpoint.id} is incomplete. Use diff_turn to inspect it.`);
+  if (selectedPath === undefined) {
+    if (incomplete) throw new ToolInputError(`Turn ${checkpoint.id} is incomplete. Use diff_turn to inspect it.`);
+  } else if (files.length === 0) {
+    if (checkpoint.incomplete) {
+      throw new ToolInputError(
+        `Turn ${checkpoint.id} is incomplete and did not record ${JSON.stringify(workspace.display(selectedPath))}. Use diff_turn to inspect it.`,
+      );
+    }
+  } else {
+    const broken = files.find((file) => !isFileComplete(file));
+    if (broken !== undefined) {
+      throw new ToolInputError(
+        `Cannot restore ${JSON.stringify(workspace.display(broken.path))} from turn ${checkpoint.id}: ${broken.issue ?? "capture did not complete"}. Use diff_turn to inspect it.`,
+      );
+    }
+  }
   const pending: PendingFileWrite[] = [];
   const expected = new Map<string, TurnFileState>();
   for (const file of files) {
@@ -136,6 +177,19 @@ export async function prepareTurnFileTool(
     const before = file.before!;
     const after = file.after!;
     const current = await readTurnFileState(workspace, file.path);
+    try {
+      // Validate snapshots decode cleanly before prompting without retaining decoded buffers in memory.
+      await decodeTurnFileBytesAsync(before);
+      throwIfAborted(signal);
+      await decodeTurnFileBytesAsync(after);
+      throwIfAborted(signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new ToolInputError(
+        `Cannot restore ${JSON.stringify(workspace.display(file.path))} from turn ${checkpoint.id}: invalid or corrupt snapshot (${detail}). Use diff_turn to inspect it.`,
+      );
+    }
     if (sameTurnFileState(current, before)) continue;
     if (!sameTurnFileState(current, after)) {
       throw new ToolInputError(`Restore conflict: ${JSON.stringify(workspace.display(file.path))} changed after this turn.`);
@@ -144,11 +198,11 @@ export async function prepareTurnFileTool(
     pending.push({
       filePath: file.path,
       original: "",
-      originalBytes: after === null ? undefined : Buffer.from(after.bytes, "base64"),
+      ...(after === null ? {} : { loadOriginalBytes: () => decodeTurnFileBytes(after)! }),
       existed: after !== null,
       deleted: before === null,
       text: "",
-      bytes: before === null ? undefined : Buffer.from(before.bytes, "base64"),
+      ...(before === null ? {} : { loadBytes: () => decodeTurnFileBytes(before)! }),
       mode: before !== null && process.platform !== "win32" ? before.mode : undefined,
       replacements: 0,
     });

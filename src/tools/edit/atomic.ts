@@ -207,10 +207,12 @@ export interface PendingFileWrite {
   filePath: string;
   original: string;
   originalBytes?: Buffer;
+  loadOriginalBytes?: () => Buffer;
   convertedFrom?: string;
   existed: boolean;
   text: string;
   bytes?: Buffer;
+  loadBytes?: () => Buffer;
   mode?: number;
   deleted: boolean;
   replacements: number;
@@ -304,7 +306,8 @@ export async function commitPendingWrites(
         const existingMode = file.mode ?? (file.existed && process.platform !== "win32"
           ? (await fs.promises.stat(file.filePath)).mode & 0o7777
           : undefined);
-        await fs.promises.writeFile(entry.tempPath, file.bytes ?? file.text, {
+        const writePayload = file.bytes ?? file.loadBytes?.() ?? file.text;
+        await fs.promises.writeFile(entry.tempPath, writePayload, {
           encoding: "utf8",
           ...(existingMode === undefined ? {} : { mode: existingMode }),
         });
@@ -322,21 +325,24 @@ export async function commitPendingWrites(
       if (signal !== undefined) throwIfAborted(signal);
       checkPath?.(entry.file.filePath);
       if (entry.file.deleted) {
-        await verifyTargetUnchanged(entry.file.filePath, entry.file.originalBytes ?? entry.file.original);
+        await verifyTargetUnchanged(
+          entry.file.filePath,
+          entry.file.originalBytes ?? entry.file.loadOriginalBytes?.() ?? entry.file.original,
+        );
         try {
           await fs.promises.unlink(entry.file.filePath);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
       } else {
-        const expectedOriginal = entry.file.existed
-          ? (entry.file.originalBytes ?? entry.file.original)
-          : null;
         await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
           verifyBeforeFirstAttempt: true,
           signal,
           verifyUnchanged: () => {
             checkPath?.(entry.file.filePath);
+            const expectedOriginal = entry.file.existed
+              ? (entry.file.originalBytes ?? entry.file.loadOriginalBytes?.() ?? entry.file.original)
+              : null;
             return verifyTargetUnchanged(entry.file.filePath, expectedOriginal);
           },
         });
@@ -361,9 +367,11 @@ export async function commitPendingWrites(
       if (entry.file.existed) {
         const backupPath = entry.backupPath;
         if (backupPath !== undefined) {
-          const expectedDuringRollback = entry.file.deleted ? null : (entry.file.bytes ?? entry.file.text);
           const verifyRollbackTarget = () => {
             checkPath?.(entry.file.filePath);
+            const expectedDuringRollback = entry.file.deleted
+              ? null
+              : (entry.file.bytes ?? entry.file.loadBytes?.() ?? entry.file.text);
             return verifyTargetUnchanged(entry.file.filePath, expectedDuringRollback);
           };
           try {
@@ -407,7 +415,9 @@ export async function commitPendingWrites(
                 if ((readErr as NodeJS.ErrnoException).code === "ENOENT") return;
                 throw readErr;
               }
-              if (!current.equals(entry.file.bytes ?? Buffer.from(entry.file.text, "utf8"))) {
+              const expectedCreated =
+                entry.file.bytes ?? entry.file.loadBytes?.() ?? Buffer.from(entry.file.text, "utf8");
+              if (!current.equals(expectedCreated)) {
                 throw new Error(
                   `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
                 );

@@ -21,7 +21,7 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
     type: "function",
     function: {
       name: "restore_turn",
-      description: "After explicit user confirmation, revert changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Pass path to restore one file. Refuses stale or incomplete checkpoints and preserves the Git index.",
+      description: "After explicit user confirmation, revert changes from one of the last 10 recorded turns in this session. Defaults to the latest checkpoint. Pass path to restore one file (even from an incomplete turn, when that file's snapshot is intact). Refuses stale files or whole-turn restore of incomplete checkpoints, and preserves the Git index.",
       parameters: {
         type: "object",
         properties: { turn_id: { type: "string" }, path: { type: "string" } },

@@ -17,7 +17,6 @@ import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
 import { attachTrailingLiveStateFallback, beginCompactionTransaction, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
-import { renderImageSizeNotices } from "./oversizedImages.js";
 import type { AgentSession } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -288,10 +287,9 @@ export class PromptRunner {
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
             session.providerResponseState !== undefined;
-          const messagesForRequest = renderImageSizeNotices(
-            session.messages,
-            useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
-          );
+          const messagesForRequest = useResponsesChain
+            ? session.messages.slice(session.providerResponseState!.nextInputIndex)
+            : session.messages;
           const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
           const sendAutoReasoningInclude =
             (requestConfig.apiStyle ?? "chat") === "responses" &&

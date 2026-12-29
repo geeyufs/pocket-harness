@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
-import type { WireContentPart, WireMessage } from "../types.js";
 import type { Workspace } from "../workspace.js";
 import { newId } from "./helpers.js";
 
@@ -105,28 +104,4 @@ export function formatImageHandoffNote(
   return `[User uploaded an image (${mimeType}, ${formatImageByteSize(bytes)}). The file is available at "${filePath}". The harness could not decode the file. Use an available tool that can read the format or convert it to PNG or JPEG and inspect the result. If no available tool can read it, ask the user for a readable copy.]`;
 }
 
-export const IMAGE_SIZE_LIMIT_NOTICE =
-  "[One or more images could not be included because of size limits. If the image is essential, stop and tell the user it could not be viewed. Otherwise, continue with the available information.]";
-
 export const DROPPED_IMAGE_HISTORY_NOTICE = "[This image was dropped because of size limits.]";
-
-export function renderImageSizeNotices(messages: readonly WireMessage[], startIndex: number): WireMessage[] {
-  const currentUserIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
-  return messages.slice(startIndex).map((message, index) => {
-    const isCurrentTurn = currentUserIndex >= 0 && startIndex + index >= currentUserIndex;
-    const from = isCurrentTurn ? DROPPED_IMAGE_HISTORY_NOTICE : IMAGE_SIZE_LIMIT_NOTICE;
-    const to = isCurrentTurn ? IMAGE_SIZE_LIMIT_NOTICE : DROPPED_IMAGE_HISTORY_NOTICE;
-    const needsNoticeUpdate = (part: WireContentPart) => part.type === "text" && (
-      part.text === from ||
-      (message.origin === "tool" && part.text.startsWith("[Earlier tool image omitted to fit request size limit (") &&
-        part.text.endsWith(" Re-read or recapture it before relying on visual details.]"))
-    );
-    if (!Array.isArray(message.content) || !message.content.some(needsNoticeUpdate)) {
-      return message;
-    }
-    return {
-      ...message,
-      content: message.content.map((part) => needsNoticeUpdate(part) ? { type: "text", text: to } : part),
-    };
-  });
-}

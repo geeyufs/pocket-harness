@@ -484,13 +484,30 @@ test("HTTP 413 prunes older tool images and retries without compacting conversat
       (m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.content) && m.content.some((p) => p.type === "image"),
     );
     assert.ok(remainingToolImageMsgs.length >= 1, "most recent tool image should be preserved");
+    const marker = "[This image was dropped because of size limits.]";
     assert.ok(
       session.messages.some(
         (m) => m.role === "user" && m.origin === "tool" && Array.isArray(m.content) &&
-          m.content.some((p) => p.type === "text" && p.text === "[This image was dropped because of size limits.]"),
+          m.content.some((p) => p.type === "text" && p.text === marker),
       ),
     );
-    assert.match(JSON.stringify(mainRequests.at(-1).body.messages), /If the image is essential, stop and tell the user/);
+    const turn1Messages = mainRequests.at(-1).body.messages;
+    assert.ok(
+      turn1Messages.some(
+        (m) => m.role === "user" && Array.isArray(m.content) &&
+          m.content.some((p) => p.type === "text" && p.text === marker),
+      ),
+    );
+    assert.doesNotMatch(JSON.stringify(turn1Messages), /If the image is essential, stop and tell the user/);
+
+    const followUp = await core.prompt(session, { text: "Summarize what you saw" }, host, new AbortController().signal);
+    assert.equal(followUp, "end_turn");
+    const turn2Messages = mainRequests.at(-1).body.messages;
+    assert.deepEqual(
+      turn2Messages.slice(0, turn1Messages.length),
+      turn1Messages,
+      "pruned tool-image notice must stay byte-for-byte identical on the next turn",
+    );
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
@@ -571,7 +588,13 @@ test("proactive byte-budget pruning trims older tool images with hysteresis befo
     assert.equal(events.some((e) => e.type === "compaction_started"), false);
     assert.ok(debug.some((line) => line.includes("Pruned") && line.includes("older tool image")));
     assert.ok(maxSeenBytes.value < 350_000, `expected bounded request bytes, saw ${maxSeenBytes.value}`);
-    assert.match(JSON.stringify(lastRequestBody.messages), /If the image is essential, stop and tell the user/);
+    assert.ok(
+      lastRequestBody.messages.some(
+        (m) => m.role === "user" && Array.isArray(m.content) &&
+          m.content.some((p) => p.type === "text" && p.text === "[This image was dropped because of size limits.]"),
+      ),
+    );
+    assert.doesNotMatch(JSON.stringify(lastRequestBody.messages), /If the image is essential, stop and tell the user/);
   } finally {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
@@ -1574,18 +1597,18 @@ test("Review fixes: 413 handoff before compaction, chained 413 scoping, animated
         const img = jpeg.decode(Buffer.from(url.split(",")[1], "base64"));
         assert.ok(Math.min(img.width, img.height) >= 350);
       }
-      const finalUser = strictBodies.at(-1).messages.findLast((message) => message.role === "user");
+      const marker = "[This image was dropped because of size limits.]";
+      const turn1Messages = strictBodies.at(-1).messages;
+      const finalUser = turn1Messages.findLast((message) => message.role === "user");
       assert.ok(finalUser.content.every((part) => part.type === "text"));
+      assert.ok(finalUser.content.some((part) => part.text === marker));
       const finalText = finalUser.content.map((part) => part.text).join("\n");
-      assert.match(finalText, /One or more images could not be included because of size limits\./);
-      assert.match(finalText, /If the image is essential, stop and tell the user it could not be viewed\. Otherwise, continue with the available information\./);
-      assert.doesNotMatch(finalText, /save_compress_image|file is available/);
+      assert.doesNotMatch(finalText, /If the image is essential|save_compress_image|file is available/);
       assert.ok(strictBodies.every((body) =>
         body.tools.every((tool) => tool.function?.name !== "save_compress_image")));
       assert.equal(fs.existsSync(strictStore.tempImageDirectory(strictSession.id)), false);
       assert.equal(strictSession.historySummary, undefined);
 
-      const marker = "[This image was dropped because of size limits.]";
       const droppedMessage = strictSession.messages.find((message) =>
         Array.isArray(message.content) && message.content.some((part) => part.text === "See this noisy image"));
       assert.ok(droppedMessage.content.some((part) => part.text === marker));
@@ -1595,10 +1618,15 @@ test("Review fixes: 413 handoff before compaction, chained 413 scoping, animated
         { emit: async () => {}, requestPermission: async () => "allow" },
         new AbortController().signal,
       );
-      const priorUser = strictBodies.at(-1).messages.find((message) =>
+      const turn2Messages = strictBodies.at(-1).messages;
+      assert.deepEqual(
+        turn2Messages.slice(0, turn1Messages.length),
+        turn1Messages,
+        "dropped user-image notice must stay byte-for-byte identical on the next turn",
+      );
+      const priorUser = turn2Messages.find((message) =>
         Array.isArray(message.content) && message.content.some((part) => part.text === "See this noisy image"));
-      assert.ok(priorUser.content.some((part) => part.text === marker));
-      assert.ok(priorUser.content.every((part) => !part.text.includes("If the image is essential")));
+      assert.deepEqual(priorUser, finalUser);
       await strictStore.deleteAsync(strictSession.id);
     } finally {
       await new Promise((resolve) => strictServer.close(resolve));

@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { compactTranscriptForStorage } from "../acp/helpers.js";
 import { APP_TITLE } from "../version.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
@@ -349,6 +350,8 @@ export class SessionManager {
       mergedHydratedSkills,
     );
     const strippedResumeMessages = strippedInstructionUpdates || filteredHydrated.changed;
+    const compactedTranscript = compactTranscriptForStorage(stored.transcript);
+    const pendingTranscriptSnapshotCompaction = compactedTranscript !== stored.transcript;
     const session: AgentSession = {
       ...stored,
       cwd: workspace.cwd,
@@ -398,7 +401,8 @@ export class SessionManager {
         : {}),
       messages: filteredHydrated.messages,
       archivedMessages: [...archivedMessages],
-      transcript: stored.transcript,
+      transcript: compactedTranscript,
+      ...(pendingTranscriptSnapshotCompaction ? { pendingTranscriptSnapshotCompaction: true } : {}),
       mcpTools: [],
       shellJobs: new ShellJobManager(),
       todos: stored.todos ?? [],
@@ -778,7 +782,14 @@ export class SessionManager {
     const tokenUsageAtStart = session.tokenUsage;
     try {
       session.updatedAt = new Date().toISOString();
-      await this.rt.store.saveAsync(toStoredSession(session), options);
+      const compactSnapshot = session.pendingTranscriptSnapshotCompaction === true;
+      await this.rt.store.saveAsync(
+        toStoredSession(session),
+        compactSnapshot ? { ...options, compactSnapshot: true } : options,
+      );
+      if (compactSnapshot) {
+        session.pendingTranscriptSnapshotCompaction = undefined;
+      }
       if (session.tokenUsage === tokenUsageAtStart) {
         session.pendingTokenUsagePersist = false;
       }

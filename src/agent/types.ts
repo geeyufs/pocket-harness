@@ -252,6 +252,7 @@ export interface AgentSession {
   reasoningIncludeDisabled?: boolean;
   responsesChainingDisabled?: boolean;
   fullAccessToggledMidSession?: boolean;
+  pendingTranscriptSnapshotCompaction?: boolean;
   approvedWebSites?: Set<string>;
   approvedWebSitesOwner?: AgentSession;
   lastCacheUsage?: CacheUsage;

@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
+import { compactTranscriptForStorage, MAX_PERSISTED_EVENT_CONTENT_BYTES, recordTranscriptEvent } from "../dist/acp/helpers.js";
 import {
   COMPACTION_SYSTEM_PROMPT,
   DEFAULT_ARCHIVED_MESSAGE_LIMIT,
@@ -665,4 +666,154 @@ test("serializeTranscriptLevel labels tool-origin user messages as tool attachme
   assert.match(userOnly, /User:\nInspect the screenshot/);
   assert.ok(!userOnly.includes("Tool attachment"));
   assert.ok(!userOnly.includes("Tool image result"));
+});
+
+test("recordTranscriptEvent keeps small diffs intact and compacts oversized and subagent diffs without mutating live events", () => {
+  const transcript = [];
+
+  // 1. Small diff stays verbatim.
+  const smallEvent = {
+    type: "tool_call_update",
+    toolCallId: "c1",
+    status: "completed",
+    content: [{ type: "diff", path: "small.ts", oldText: "const a = 1;\n", newText: "const a = 2;\n" }],
+  };
+  recordTranscriptEvent(transcript, smallEvent);
+  assert.equal(transcript[0].event.content[0].type, "diff");
+  assert.equal(transcript[0].event.content[0].newText, "const a = 2;\n");
+
+  // 2. Oversized single-file diff (> 64KB) is compacted in transcript while live event keeps full diff.
+  const prefix = "line\n".repeat(10_000); // 50,000 chars
+  const bigOld = `${prefix}old_value\n${prefix}`;
+  const bigNew = `${prefix}new_value\n${prefix}`;
+  const bigEvent = {
+    type: "tool_call_update",
+    toolCallId: "c2",
+    status: "completed",
+    content: [{ type: "diff", path: "huge.ts", oldText: bigOld, newText: bigNew }],
+  };
+  recordTranscriptEvent(transcript, bigEvent);
+  assert.equal(bigEvent.content[0].type, "diff", "live event must remain untouched");
+  assert.equal(bigEvent.content[0].newText.length, bigNew.length);
+  const savedBig = transcript[1].event.content[0];
+  assert.equal(savedBig.type, "content");
+  assert.match(savedBig.content.text, /Saved diff preview: huge\.ts.*first change at line 10001/);
+  assert.match(savedBig.content.text, /old_value/);
+  assert.match(savedBig.content.text, /new_value/);
+  assert.ok(savedBig.content.text.length < 12_000);
+
+  // 3. Batch edit exceeding 128KB total diff chars is compacted.
+  const medium = "m".repeat(20_000);
+  const batchEvent = {
+    type: "tool_call_update",
+    toolCallId: "c3",
+    status: "completed",
+    content: Array.from({ length: 5 }, (_, i) => ({
+      type: "diff",
+      path: `file_${i}.ts`,
+      oldText: `${medium}old${i}`,
+      newText: `${medium}new${i}`,
+    })),
+  };
+  recordTranscriptEvent(transcript, batchEvent);
+  assert.ok(batchEvent.content.every((b) => b.type === "diff"));
+  assert.ok(transcript[2].event.content.some((b) => b.type === "content" && b.content.text.includes("Saved diff preview:")));
+  assert.ok(transcript[2].event.content.some((b) => b.type === "diff"), "remaining diffs that fit under 128KB stay exact");
+  assert.ok(Buffer.byteLength(JSON.stringify(transcript[2].event.content), "utf8") <= MAX_PERSISTED_EVENT_CONTENT_BYTES + 2048);
+
+  // 4. Subagent-wrapped oversized diff is also compacted without mutating the live event.
+  const subEvent = {
+    type: "subagent_event",
+    sessionId: "child_1",
+    event: {
+      type: "tool_call_update",
+      toolCallId: "c4",
+      status: "completed",
+      content: [{ type: "diff", path: "sub.ts", oldText: bigOld, newText: bigNew }],
+    },
+  };
+  recordTranscriptEvent(transcript, subEvent);
+  assert.equal(subEvent.event.content[0].type, "diff", "live subagent event must remain untouched");
+  assert.equal(transcript[3].event.event.content[0].type, "content");
+  assert.match(transcript[3].event.event.content[0].content.text, /Saved diff preview: sub\.ts/);
+
+  // 5. Mixed batch: large file + tiny file keeps the tiny file as an exact diff.
+  const mixedEvent = {
+    type: "tool_call_update",
+    toolCallId: "c5",
+    status: "completed",
+    content: [
+      { type: "diff", path: "big.ts", oldText: bigOld, newText: bigNew },
+      { type: "diff", path: "tiny.ts", oldText: "a", newText: "b" },
+    ],
+  };
+  recordTranscriptEvent(transcript, mixedEvent);
+  assert.equal(transcript[4].event.content[0].type, "content");
+  assert.equal(transcript[4].event.content[1].type, "diff");
+  assert.equal(transcript[4].event.content[1].newText, "b");
+
+  // 6. Identical-content rewrite does not claim a change at line 1.
+  const identical = "same\n".repeat(20_000);
+  recordTranscriptEvent(transcript, {
+    type: "tool_call_update",
+    toolCallId: "c6",
+    status: "completed",
+    content: [{ type: "diff", path: "same.ts", oldText: identical, newText: identical }],
+  });
+  assert.match(transcript[5].event.content[0].content.text, /identical content/);
+  assert.doesNotMatch(transcript[5].event.content[0].content.text, /first change at line/);
+
+  // 7. Huge 100-file CJK batch stays strictly under MAX_PERSISTED_EVENT_CONTENT_BYTES in serialized UTF-8 bytes.
+  const cjk = "漢".repeat(15_000); // 45 KB UTF-8 each
+  const cjkBatch = {
+    type: "tool_call_update",
+    toolCallId: "c7",
+    status: "completed",
+    content: Array.from({ length: 100 }, (_, i) => ({
+      type: "diff",
+      path: `cjk_${i}.ts`,
+      oldText: `${cjk}旧${i}`,
+      newText: `${cjk}新${i}`,
+    })),
+  };
+  recordTranscriptEvent(transcript, cjkBatch);
+  const serializedBytes = Buffer.byteLength(JSON.stringify(transcript[6].event.content), "utf8");
+  assert.ok(serializedBytes <= MAX_PERSISTED_EVENT_CONTENT_BYTES + 2048, `expected bounded batch bytes, got ${serializedBytes}`);
+
+  // 8. Large image attachment block is NEVER dropped or counted against the 128KB diff/text cap.
+  const largeImageData = "A".repeat(300_000);
+  recordTranscriptEvent(transcript, {
+    type: "tool_call_update",
+    toolCallId: "c8",
+    status: "completed",
+    content: [
+      { type: "content", content: { type: "text", text: "Read image.png" } },
+      { type: "content", content: { type: "image", mimeType: "image/png", data: largeImageData } },
+    ],
+  });
+  assert.equal(transcript[7].event.content.length, 2);
+  assert.equal(transcript[7].event.content[1].content.type, "image");
+  assert.equal(transcript[7].event.content[1].content.data, largeImageData);
+
+  // 9. JSON escape expansion (e.g. ANSI escape codes) is measured in serialized bytes.
+  const ansiLog = "\u001b[31merr\n".repeat(4_000); // raw ~40KB, JSON-escaped ~64KB each -> 2 files > 128KB serialized
+  recordTranscriptEvent(transcript, {
+    type: "tool_call_update",
+    toolCallId: "c9",
+    status: "completed",
+    content: [
+      { type: "diff", path: "a.log", oldText: `${ansiLog}1`, newText: `${ansiLog}2` },
+      { type: "diff", path: "b.log", oldText: `${ansiLog}1`, newText: `${ansiLog}2` },
+    ],
+  });
+  const ansiBytes = Buffer.byteLength(JSON.stringify(transcript[8].event.content), "utf8");
+  assert.ok(ansiBytes <= MAX_PERSISTED_EVENT_CONTENT_BYTES, `expected serialized ANSI batch <= 128KB, got ${ansiBytes}`);
+
+  // 10. Historical oversized diff in an existing loaded transcript is compacted by compactTranscriptForStorage.
+  const historical = [
+    { id: "old_1", role: "event", text: "", event: structuredClone(bigEvent) },
+  ];
+  const compactedHist = compactTranscriptForStorage(historical);
+  assert.equal(compactedHist[0].event.content[0].type, "content");
+  assert.match(compactedHist[0].event.content[0].content.text, /Saved diff preview: huge\.ts/);
 });

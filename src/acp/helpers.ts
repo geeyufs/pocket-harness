@@ -378,6 +378,172 @@ export function isLiveOutput(event: AgentEvent): boolean {
   return event.type === "tool_call_update" && event.status === "in_progress" && event.content !== undefined;
 }
 
+export const MAX_PERSISTED_DIFF_BYTES = 64 * 1024;
+export const MAX_PERSISTED_EVENT_CONTENT_BYTES = 128 * 1024;
+const PERSISTED_DIFF_PREVIEW_CONTEXT_CHARS = 500;
+const PERSISTED_DIFF_PREVIEW_WINDOW_CHARS = 4_000;
+const MAX_PERSISTED_TEXT_BLOCK_BYTES = 16 * 1024;
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function sliceToMaxUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Bytes(text) <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (utf8Bytes(text.slice(0, mid)) <= maxBytes) low = mid;
+    else high = mid - 1;
+  }
+  let end = low;
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function isTextOrDiffBlock(block: ToolContent): boolean {
+  return block.type === "diff" || (block.type === "content" && block.content.type === "text");
+}
+
+function blockByteSize(block: ToolContent): number {
+  return utf8Bytes(JSON.stringify(block)) + 1;
+}
+
+function compactDiffBlock(block: Extract<ToolContent, { type: "diff" }>): ToolContent {
+  const before = block.oldText ?? "";
+  const after = block.newText;
+  if (before === after) {
+    const preview = `Saved diff preview: ${block.path} (file rewritten with identical content; full file omitted from saved transcript).`;
+    return { type: "content", content: { type: "text", text: preview } };
+  }
+  let start = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (start < minLen && before[start] === after[start]) start++;
+  const offset = Math.max(0, start - PERSISTED_DIFF_PREVIEW_CONTEXT_CHARS);
+  const line = before.slice(0, start).split("\n").length;
+  const halfBudget = Math.floor(MAX_PERSISTED_TEXT_BLOCK_BYTES / 2) - 256;
+  const beforeSnippet = sliceToMaxUtf8Bytes(before.slice(offset, start + PERSISTED_DIFF_PREVIEW_WINDOW_CHARS), halfBudget);
+  const afterSnippet = sliceToMaxUtf8Bytes(after.slice(offset, start + PERSISTED_DIFF_PREVIEW_WINDOW_CHARS), halfBudget);
+  const preview =
+    `Saved diff preview: ${block.path} (full file diff omitted from saved transcript; first change at line ${line}).\n` +
+    `Before:\n${beforeSnippet}\n` +
+    `After:\n${afterSnippet}`;
+  return { type: "content", content: { type: "text", text: preview } };
+}
+
+function compactToolContentForTranscript(content: ToolContent[] | undefined): ToolContent[] | undefined {
+  if (content === undefined || content.length === 0) return content;
+  let totalBytes = 0;
+  let needsChange = false;
+  for (const block of content) {
+    // Non-text blocks (images, audio, files, terminal) are stored separately by SessionStore
+    // and must never be dropped or counted against the diff/text preview budget.
+    if (!isTextOrDiffBlock(block)) continue;
+    const size = blockByteSize(block);
+    totalBytes += size;
+    if (block.type === "diff" && size > MAX_PERSISTED_DIFF_BYTES) needsChange = true;
+  }
+  if (!needsChange && totalBytes <= MAX_PERSISTED_EVENT_CONTENT_BYTES) return content;
+
+  // 1. Compact individual diffs that exceed the per-diff serialized byte cap (keeping small diffs intact).
+  const next: ToolContent[] = content.map((block) => {
+    if (block.type !== "diff") return block;
+    const size = blockByteSize(block);
+    if (size <= MAX_PERSISTED_DIFF_BYTES) return block;
+    const compacted = compactDiffBlock(block);
+    return blockByteSize(compacted) < size ? compacted : block;
+  });
+
+  // 2. If aggregate diff/text serialized bytes still exceed the event budget, compact remaining diffs largest-first.
+  let currentBytes = next.reduce((sum, block) => sum + (isTextOrDiffBlock(block) ? blockByteSize(block) : 0), 0);
+  if (currentBytes > MAX_PERSISTED_EVENT_CONTENT_BYTES) {
+    const diffIndices = next
+      .map((block, index) => ({ block, index, size: blockByteSize(block) }))
+      .filter((entry) => entry.block.type === "diff")
+      .sort((a, b) => b.size - a.size);
+    for (const entry of diffIndices) {
+      if (currentBytes <= MAX_PERSISTED_EVENT_CONTENT_BYTES) break;
+      const compacted = compactDiffBlock(entry.block as Extract<ToolContent, { type: "diff" }>);
+      const compactedSize = blockByteSize(compacted);
+      if (compactedSize < entry.size) {
+        next[entry.index] = compacted;
+        currentBytes -= entry.size - compactedSize;
+      }
+    }
+  }
+
+  // 3. Enforce a hard aggregate serialized byte ceiling across diff/text blocks only,
+  // preserving all attachment/media blocks untouched.
+  if (currentBytes > MAX_PERSISTED_EVENT_CONTENT_BYTES) {
+    const noticeReserve = 256;
+    const budget = Math.max(1024, MAX_PERSISTED_EVENT_CONTENT_BYTES - noticeReserve);
+    const bounded: ToolContent[] = [];
+    let used = 0;
+    let keptTextOrDiff = 0;
+    let omitted = 0;
+    for (const block of next) {
+      if (!isTextOrDiffBlock(block)) {
+        bounded.push(block);
+        continue;
+      }
+      const size = blockByteSize(block);
+      if (used + size <= budget) {
+        bounded.push(block);
+        used += size;
+        keptTextOrDiff += 1;
+      } else if (block.type === "content" && block.content.type === "text" && keptTextOrDiff === 0) {
+        const clipped = sliceToMaxUtf8Bytes(block.content.text, Math.max(256, Math.floor((budget - 128) / 2)));
+        bounded.push({ type: "content", content: { type: "text", text: `${clipped}\n...[truncated in saved transcript]` } });
+        used = budget;
+        keptTextOrDiff += 1;
+      } else {
+        omitted += 1;
+      }
+    }
+    if (omitted > 0) {
+      bounded.push({
+        type: "content",
+        content: {
+          type: "text",
+          text: `[${omitted} additional tool output block(s) omitted from saved transcript to stay within the size budget.]`,
+        },
+      });
+    }
+    return bounded;
+  }
+
+  return next;
+}
+
+export function compactEventForTranscript(event: AgentEvent): AgentEvent {
+  if (event.type === "subagent_event") {
+    const compactedInner = compactEventForTranscript(event.event);
+    return compactedInner === event.event ? event : { ...event, event: compactedInner };
+  }
+  if (event.type === "tool_call" || event.type === "tool_call_update") {
+    const compactedContent = compactToolContentForTranscript(event.content);
+    return compactedContent === event.content ? event : { ...event, content: compactedContent };
+  }
+  return event;
+}
+
+export function compactTranscriptForStorage(transcript: TranscriptEntry[]): TranscriptEntry[] {
+  let changed = false;
+  const result = transcript.map((entry) => {
+    if (entry.role !== "event" || entry.event === undefined) return entry;
+    const compacted = compactEventForTranscript(entry.event);
+    if (compacted === entry.event) return entry;
+    changed = true;
+    return { ...entry, event: compacted };
+  });
+  return changed ? result : transcript;
+}
+
 export function recordTranscriptEvent(transcript: TranscriptEntry[], event: AgentEvent): void {
   const last = transcript.at(-1);
   if (
@@ -392,5 +558,5 @@ export function recordTranscriptEvent(transcript: TranscriptEntry[], event: Agen
       return;
     }
   }
-  transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(event) });
+  transcript.push({ id: NodeCrypto.randomUUID(), role: "event", text: "", event: structuredClone(compactEventForTranscript(event)) });
 }

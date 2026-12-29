@@ -169,7 +169,7 @@ export class SessionStore {
     return this.rt.mutations.updateAsync(id, updater);
   }
 
-  saveAsync(session: StoredSession, options?: { requireExisting?: boolean; writeSummary?: boolean }): Promise<void> {
+  saveAsync(session: StoredSession, options?: { requireExisting?: boolean; writeSummary?: boolean; compactSnapshot?: boolean }): Promise<void> {
     return this.rt.mutations.saveAsync(session, options);
   }
 

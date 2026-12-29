@@ -74,7 +74,7 @@ export class SessionStoreMutations {
 
   async saveLockedAsync(
     snapshotSession: StoredSession,
-    options?: { requireExisting?: boolean; writeSummary?: boolean },
+    options?: { requireExisting?: boolean; writeSummary?: boolean; compactSnapshot?: boolean },
   ): Promise<void> {
     const id = snapshotSession.id;
     const writeSummary = options?.writeSummary !== false;
@@ -199,7 +199,8 @@ export class SessionStoreMutations {
       const shouldCompact =
         records >= this.rt.journalMaxRecords ||
         (journalStat !== undefined && journalStat.size >= this.rt.journalMaxBytes) ||
-        compactForAttachments;
+        compactForAttachments ||
+        options?.compactSnapshot === true;
       let generation = entry.generation;
       let committedRecords = records;
       let finalJournalStat: fs.Stats | null | undefined = journalStat;
@@ -271,7 +272,7 @@ export class SessionStoreMutations {
     }));
   }
 
-  async saveAsync(session: StoredSession, options?: { requireExisting?: boolean; writeSummary?: boolean }): Promise<void> {
+  async saveAsync(session: StoredSession, options?: { requireExisting?: boolean; writeSummary?: boolean; compactSnapshot?: boolean }): Promise<void> {
     if (!SESSION_ID_PATTERN.test(session.id)) {
       throw new Error(`Invalid session id: ${session.id}`);
     }

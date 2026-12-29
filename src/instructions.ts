@@ -14,8 +14,6 @@ import type { Workspace } from "./workspace.js";
 
 export const INSTRUCTION_FILENAMES = ["AGENTS.md", "CLAUDE.md"] as const;
 export const MAX_INSTRUCTION_FILE_BYTES = 512 * 1024;
-/** Generous combined expansion guard (4 MiB) so multi-file <=512 KiB imports work while fan-out bombs stay bounded. */
-export const MAX_EXPANDED_INSTRUCTION_BYTES = 4 * 1024 * 1024;
 export const MAX_AT_IMPORT_DEPTH = 5;
 export const MAX_AT_IMPORT_EXPANSIONS = 256;
 export const MAX_SUBFOLDER_INSTRUCTION_PATHS = 200;
@@ -421,7 +419,6 @@ function isInsideInlineCode(line: string, position: number): boolean {
 export interface ExpandAtImportsOptions {
   maxDepth?: number;
   maxExpansions?: number;
-  maxBytes?: number;
   homeDir?: string;
 }
 

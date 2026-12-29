@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
-import { ModelCatalog } from "../dist/catalog.js";
+import { ModelCatalog, applyModelMetadata } from "../dist/catalog.js";
 import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage, totalPromptTokens } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { toolCallsToWire } from "../dist/llm.js";
@@ -1673,6 +1673,148 @@ test("single selected model skips /models at startup while keeping model metadat
   } finally {
     Date.now = realNow;
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("single selected model fetches /models when context window is unknown, then skips once known", async () => {
+  const dataDir = tempDir("single-model-ctx");
+  let modelRequests = 0;
+  let failModels = false;
+  let omitContextLength = false;
+  const server = http.createServer((request, response) => {
+    if (request.url === "/v1/models") {
+      modelRequests += 1;
+      if (failModels) {
+        response.writeHead(503, { "Content-Type": "text/plain" });
+        response.end("unavailable");
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(
+        JSON.stringify({
+          data: [
+            omitContextLength
+              ? { id: "only-model" }
+              : { id: "only-model", context_length: 32000 },
+            { id: "other-model", context_length: 200000 },
+          ],
+        }),
+      );
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const realNow = Date.now;
+  try {
+    // 1. Global contextWindow override already determines the limit -> skips /models.
+    const withGlobalWindow = new ModelCatalog(
+      makeConfig(baseUrl, dataDir, {
+        model: "only-model",
+        availableModels: ["only-model"],
+        contextWindow: 65536,
+      }),
+    );
+    const globalModels = await withGlobalWindow.ensureLoaded();
+    assert.equal(modelRequests, 0);
+    assert.equal(globalModels.length, 1);
+
+    // 2. Single model with saved non-limit metadata only (no contextLength, no contextWindow) -> fetches /models,
+    // learns context_length: 32000, merges saved name, applies to session instead of 128k default, and caches to disk.
+    const cfgMissingCtx = makeConfig(baseUrl, dataDir, {
+      model: "only-model",
+      availableModels: ["only-model"],
+      modelCatalog: {
+        "only-model": { name: "Small Local Model", supportsImages: false },
+      },
+    });
+    const catalog = new ModelCatalog(cfgMissingCtx);
+    const fetched = await catalog.ensureLoaded();
+    assert.equal(modelRequests, 1);
+    assert.equal(catalog.hasLiveModels(), true);
+    assert.equal(fetched.length, 1);
+    assert.equal(fetched[0].id, "only-model");
+    assert.equal(fetched[0].name, "Small Local Model");
+    assert.equal(fetched[0].contextLength, 32000);
+    assert.equal(fetched[0].supportsImages, false);
+
+    const sessionTarget = { model: "only-model" };
+    applyModelMetadata(sessionTarget, cfgMissingCtx, fetched);
+    assert.equal(sessionTarget.contextWindow, 32000);
+
+    // Subsequent calls do not refetch.
+    await catalog.ensureLoaded();
+    assert.equal(modelRequests, 1);
+
+    // 3. A fresh catalog with the same dataDir now finds contextLength in disk cache and skips /models.
+    const fromCache = new ModelCatalog(
+      makeConfig(baseUrl, dataDir, {
+        model: "only-model",
+        availableModels: ["only-model"],
+      }),
+    );
+    const cachedModels = await fromCache.ensureLoaded();
+    assert.equal(modelRequests, 1);
+    assert.equal(fromCache.hasLiveModels(), false);
+    assert.equal(cachedModels[0].contextLength, 32000);
+
+    // 4. Temporary /models failure retries after cooldown and learns contextLength on recovery.
+    const emptyDataDir = tempDir("single-model-retry");
+    try {
+      failModels = true;
+      const retryCatalog = new ModelCatalog(
+        makeConfig(baseUrl, emptyDataDir, {
+          model: "only-model",
+          availableModels: ["only-model"],
+        }),
+      );
+      const firstAttempt = await retryCatalog.ensureLoaded();
+      assert.equal(modelRequests, 2);
+      assert.equal(firstAttempt[0].contextLength, undefined);
+
+      failModels = false;
+      let refreshed;
+      retryCatalog.setUpdatedListener((models) => { refreshed = models; });
+      const nowValue = realNow();
+      Date.now = () => nowValue + 60_000;
+      await retryCatalog.ensureLoaded();
+      const deadline = realNow() + 2000;
+      while (refreshed === undefined && realNow() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(modelRequests, 3);
+      assert.equal(refreshed?.[0]?.contextLength, 32000);
+      retryCatalog.dispose();
+
+      // 5. If /models succeeds without reporting context_length, do not spam /models on subsequent calls.
+      const noCtxDataDir = tempDir("single-model-no-ctx");
+      try {
+        omitContextLength = true;
+        Date.now = realNow;
+        const noCtxCatalog = new ModelCatalog(
+          makeConfig(baseUrl, noCtxDataDir, {
+            model: "only-model",
+            availableModels: ["only-model"],
+          }),
+        );
+        const firstNoCtx = await noCtxCatalog.ensureLoaded();
+        assert.equal(modelRequests, 4);
+        assert.equal(noCtxCatalog.hasLiveModels(), true);
+        assert.equal(firstNoCtx[0].contextLength, undefined);
+        await noCtxCatalog.ensureLoaded();
+        assert.equal(modelRequests, 4);
+      } finally {
+        removeDir(noCtxDataDir);
+      }
+    } finally {
+      removeDir(emptyDataDir);
+    }
+  } finally {
+    Date.now = realNow;
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(dataDir);
   }
 });
 

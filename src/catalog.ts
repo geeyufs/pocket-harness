@@ -265,6 +265,7 @@ export class ModelCatalog implements CatalogLookup {
   private pending: Promise<CatalogModel[]> | undefined;
   private fetchController: AbortController | undefined;
   private live = false;
+  private singleModelSkipped = false;
   private servedBeforeLive = false;
   private lastFailureAt = 0;
   private retryTimer: NodeJS.Timeout | undefined;
@@ -283,6 +284,7 @@ export class ModelCatalog implements CatalogLookup {
     this.diskCachedRawModels = undefined;
     this.pending = undefined;
     this.live = false;
+    this.singleModelSkipped = false;
     this.servedBeforeLive = false;
     this.lastFailureAt = 0;
     if (this.retryTimer !== undefined) {
@@ -621,17 +623,33 @@ export class ModelCatalog implements CatalogLookup {
     return ids.length === 1 ? ids[0] : undefined;
   }
 
+  private hasKnownContextWindow(model: CatalogModel): boolean {
+    if (
+      typeof this.config.contextWindow === "number" &&
+      Number.isFinite(this.config.contextWindow) &&
+      this.config.contextWindow > 0
+    ) {
+      return true;
+    }
+    return model.contextLength !== undefined && model.contextLength > 0;
+  }
+
   async ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]> {
     const singleModelId = this.singleSelectedModelId();
-    if (singleModelId !== undefined) {
-      if (this.models === undefined) {
-        const cachedBase = this.readDiskCache()?.find((model) => model.id === singleModelId);
-        this.models = [this.applySavedMetadata(cachedBase ?? { id: singleModelId, name: singleModelId })];
+    if (singleModelId !== undefined && this.models === undefined) {
+      const cachedBase = this.readDiskCache()?.find((model) => model.id === singleModelId);
+      const resolved = this.applySavedMetadata(cachedBase ?? { id: singleModelId, name: singleModelId });
+      if (this.hasKnownContextWindow(resolved)) {
+        this.models = [resolved];
         this.live = false;
+        this.singleModelSkipped = true;
         this.log?.(
           `Performance: model catalog fetch skipped source=single_model model=${singleModelId}`,
         );
+        return this.models;
       }
+    }
+    if (this.singleModelSkipped && this.models !== undefined) {
       return this.models;
     }
     if (this.models !== undefined) {

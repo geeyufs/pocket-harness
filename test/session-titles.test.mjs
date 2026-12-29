@@ -122,13 +122,13 @@ test("first terminal turn keeps a saved placeholder while a bare title request t
   assert.ok(primary.body.tools.length > 0);
   assert.match(primary.body.messages[0].content, /WORKSPACE_INSTRUCTIONS_MARKER/u);
   assert.deepEqual(h.calls.filter((call) => call.isTitle).map((call) => call.body.model), ["unavailable", "titler"]);
-  assert.deepEqual(Object.keys(request.body).sort(), ["max_tokens", "messages", "model", "provider", "reasoning_effort", "stream"]);
+  assert.deepEqual(Object.keys(request.body).sort(), ["messages", "model", "provider", "reasoning_effort", "stream"]);
   assert.equal(request.body.reasoning_effort, "low");
   assert.deepEqual(request.body.provider, { order: ["titler-route"], allow_fallbacks: false });
   assert.equal(request.headers["x-provider-key"], "gateway-token");
   assert.equal(request.headers["x-request-model"], "titler");
   assert.equal(request.headers["x-request-session"], session.id);
-  assert.equal(request.headers["x-session-id"], undefined);
+  assert.equal(request.headers["x-session-id"], session.id);
   assert.deepEqual(request.body.messages.map(({ role }) => role), ["system", "user"]);
   assert.match(request.body.messages[0].content, titleInstruction);
   assert.doesNotMatch(request.body.messages[0].content, /WORKSPACE_INSTRUCTIONS_MARKER|operator mode/iu);
@@ -164,7 +164,7 @@ test("attachment-only Responses prompt sends a brief first reply and operator mo
   primary.send(reply);
   assert.equal(await turn, "end_turn");
   const { body } = await waitFor(() => h.calls.find((call) => call.isTitle));
-  assert.deepEqual(Object.keys(body).sort(), ["input", "instructions", "max_output_tokens", "model", "store", "stream"]);
+  assert.deepEqual(Object.keys(body).sort(), ["input", "instructions", "model", "store", "stream"]);
   assert.ok(body.instructions.startsWith(`${OPERATOR_MODE_INSTRUCTION}\n`));
   assert.doesNotMatch(JSON.stringify(body), /CLIENT_SYSTEM_MARKER|secret\.pdf|JVBERi|HIDDEN_TAIL/u);
   assert.deepEqual(body.input, [{ role: "user", content: reply.slice(0, 500).trimEnd() }]);
@@ -336,4 +336,36 @@ test("one-shot prints its main answer before waiting for a slow automatic title"
   title.send("A Delayed Session Title");
   assert.match((await cliRun).stderr, /\[title\] A Delayed Session Title/u);
   assert.equal((await h.store.listAsync())[0].title, "A Delayed Session Title");
+});
+
+test("title generation sends configured sessionIdHeaders, omits max_tokens, and rejects runaway overlong output", { timeout: 10_000 }, async (t) => {
+  const h = await harness(t, (call) => {
+    if (!call.isTitle) {
+      call.send("Main answer.");
+      return;
+    }
+    if (!call.headers["commandcode-session-id"]) {
+      call.fail(400);
+      return;
+    }
+    if (call.body.model === "runaway") {
+      // Runaway output (> 512 chars) must be aborted and rejected so the next candidate runs.
+      call.send(`Runaway Title\n${"extra ".repeat(120)}`);
+      return;
+    }
+    call.send("Fix Title Header Bug");
+  }, {
+    titleModel: ["runaway", "good-titler"],
+    sessionIdHeaders: ["CommandCode-Session-Id"],
+    titleEffort: "low",
+  });
+  const session = await h.core.newSession(h.dir);
+  assert.equal(await h.prompt(session, { text: "Fix the broken title request" }), "end_turn");
+  assert.equal(await waitFor(() => h.updates[0]), "Fix Title Header Bug");
+  const titleCalls = h.calls.filter((call) => call.isTitle);
+  assert.deepEqual(titleCalls.map((call) => call.body.model), ["runaway", "good-titler"]);
+  for (const titleCall of titleCalls) {
+    assert.equal(titleCall.headers["commandcode-session-id"], session.id);
+    assert.equal(titleCall.body.max_tokens, undefined);
+  }
 });

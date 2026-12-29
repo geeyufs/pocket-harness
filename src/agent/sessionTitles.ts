@@ -136,17 +136,25 @@ export class SessionTitleManager {
         const supportedEfforts = modelReasoningEfforts(modelConfig, model);
         const setting = active.titleEffort ?? DEFAULT_TITLE_EFFORT;
         const effort = clampCompactionEffort(setting === "inherit" ? (active.reasoningEffort ?? "off") : setting, supportedEfforts);
-        const maxTokens = Math.min(effort === "off" || supportedEfforts?.length === 0 ? 128 : 1_024, active.modelCatalog?.[model]?.maxOutputTokens ?? Infinity);
         let title: string | undefined;
+        const streamController = new AbortController();
+        const onAbort = () => streamController.abort();
+        if (signal.aborted) {
+          streamController.abort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        let streamedTitleText = "";
+        let stoppedForLength = false;
         try {
           const result = await streamChatCompletion({
             ...modelConfig,
             bareRequest: true,
             requestRetries: 0,
             reasoningEffort: supportedEfforts?.length === 0 ? undefined : effort,
-            maxTokens,
+            maxTokens: undefined,
             temperature: undefined,
-            sessionIdHeaders: [],
+            sessionId: session.id,
             sendPromptCacheKey: false,
             logSessionId: session.id,
             previousResponseId: undefined,
@@ -155,13 +163,22 @@ export class SessionTitleManager {
             includeStreamUsage: false,
             extraBody: {},
             serviceTier: undefined,
-          }, messages, [], signal, () => {});
-          if (result.toolCalls.length === 0 && !result.refusal &&
+          }, messages, [], streamController.signal, (delta) => {
+            if (delta.type !== "text") return;
+            streamedTitleText += delta.text;
+            if (streamedTitleText.length > 512) {
+              stoppedForLength = true;
+              streamController.abort();
+            }
+          });
+          if (!stoppedForLength && result.toolCalls.length === 0 && !result.refusal &&
               result.finishReason !== "content_filter" && result.finishReason !== "length") {
             title = cleanTitle(result.content);
           }
         } catch {
-          // A failed candidate leaves the placeholder available while trying the next one.
+          // A failed, aborted, or runaway candidate leaves the placeholder available while trying the next one.
+        } finally {
+          signal.removeEventListener("abort", onAbort);
         }
         if (title === undefined) continue;
         if (signal.aborted) return failureOutcome();

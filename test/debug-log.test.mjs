@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { CliHost } from "../dist/cliHost.js";
 import { makeAcpHost } from "../dist/acp.js";
+import { writeSessionsLog } from "../dist/debugLog.js";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 
@@ -152,6 +153,49 @@ test("ACP notification timing records local write latency and failures", async (
     const permission = /ACP permission request session=session finished status=completed duration_ms=(\d+)/u.exec(log);
     assert.ok(permission && Number(permission[1]) >= 20);
     assert.doesNotMatch(log, /private/u);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("log files rotate into a single .1 backup at maxBytes and recover if the directory is recreated", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-log-rotate-"));
+  const logPath = path.join(dir, "sessions.log");
+  const backupPath = `${logPath}.1`;
+  try {
+    // Write several lines with a small 220-byte rotation cap so rotation triggers twice.
+    writeSessionsLog(dir, "first-" + "a".repeat(80), "session", 220);
+    writeSessionsLog(dir, "second-" + "b".repeat(80), "session", 220);
+    writeSessionsLog(dir, "third-" + "c".repeat(80), "session", 220);
+    assert.ok(fs.existsSync(logPath), "active log file should exist");
+    assert.ok(fs.existsSync(backupPath), "rotated .1 backup should exist");
+    const active = fs.readFileSync(logPath, "utf8");
+    const backup = fs.readFileSync(backupPath, "utf8");
+    assert.match(active, /third-/u);
+    assert.doesNotMatch(active, /first-/u);
+    assert.match(backup, /first-|second-/u);
+    assert.ok(Buffer.byteLength(active, "utf8") <= 220);
+
+    // External writes from another process are observed immediately on the next write.
+    fs.appendFileSync(logPath, "external-" + "x".repeat(180) + "\n", "utf8");
+    writeSessionsLog(dir, "after-external", "session", 220);
+    assert.match(fs.readFileSync(logPath, "utf8"), /after-external/u);
+    assert.match(fs.readFileSync(backupPath, "utf8"), /external-/u);
+
+    // An active rotate lock prevents a second process from double-rotating and clobbering .1.
+    const lockPath = `${logPath}.rotate.lock`;
+    const backupBefore = fs.readFileSync(backupPath, "utf8");
+    fs.writeFileSync(lockPath, "", "utf8");
+    fs.appendFileSync(logPath, "locked-" + "y".repeat(200) + "\n", "utf8");
+    writeSessionsLog(dir, "while-locked", "session", 220);
+    assert.equal(fs.readFileSync(backupPath, "utf8"), backupBefore);
+    assert.match(fs.readFileSync(logPath, "utf8"), /while-locked/u);
+    fs.rmSync(lockPath, { force: true });
+
+    // Deleting the dataDir mid-run recovers transparently on the next write.
+    fs.rmSync(dir, { recursive: true, force: true });
+    writeSessionsLog(dir, "after-delete", "session", 220);
+    assert.match(fs.readFileSync(logPath, "utf8"), /after-delete/u);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

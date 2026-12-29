@@ -336,7 +336,7 @@ test("ACP _session/cancel_command cancels one foreground shell call while keepin
 
   const clientToServer = new PassThrough();
   const serverToClient = new PassThrough();
-  const config = makeConfig(dataDir, { baseUrl });
+  const config = makeConfig(dataDir, { baseUrl, automaticSessionTitles: false });
   const { app, close } = createAcpApp(config);
   const stream = acp.ndJsonStream(Writable.toWeb(serverToClient), Readable.toWeb(clientToServer));
   const connection = app.connect(stream);

@@ -586,8 +586,8 @@ test("catalog parses, caches, and applies per-model inputLimit with global overr
 test("separate input limit avoids double-reserving output headroom while honoring both caps", () => {
   // 150k total / 100k input -> 50k dedicated output room. 40k output fits inside dedicated room.
   const splitReserve = resolveCompactionReserve(100_000, undefined, 40_000, 150_000);
-  assert.equal(splitReserve, 16_384);
-  assert.equal(compactionThreshold(100_000, splitReserve), 83_616);
+  assert.equal(splitReserve, 15_000);
+  assert.equal(compactionThreshold(100_000, splitReserve), 85_000);
 
   // GPT-5 shape: 400k total / 272k input -> 128k dedicated output room.
   const gpt5Reserve = resolveCompactionReserve(272_000, undefined, 128_000, 400_000);
@@ -905,7 +905,7 @@ test("automatic compaction enforces combined keep+summary ceiling and counts act
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
   try {
-    // Combined keepRecentTokens (60k) + summaryMaxTokens (25k) exceeds threshold (83,616) on a 100k window.
+    // Combined keepRecentTokens (60k) + summaryMaxTokens (25k) plus overhead exceeds the 85k threshold.
     const config = {
       baseUrl,
       apiKey: "test-key",
@@ -924,7 +924,7 @@ test("automatic compaction enforces combined keep+summary ceiling and counts act
     };
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(workspace);
-    // 4 completed turns of ~20k tokens each + current turn (~10k tokens) = ~90k > 83,616 threshold.
+    // Four completed turns plus the current turn use about 90k tokens, above the 85k threshold.
     session.messages = [
       { role: "user", content: "turn-1 " + "a".repeat(40_000) },
       { role: "assistant", content: "resp-1 " + "b".repeat(40_000) },
@@ -949,15 +949,15 @@ test("automatic compaction enforces combined keep+summary ceiling and counts act
     // Enforced compactionKeepRecentTokens must fold older turns so the compacted session fits below threshold.
     const postTokens = core.rt.context.estimatedContextTokens(session, []);
     assert.ok(
-      postTokens <= 83_616,
-      `expected post-compaction tokens (${postTokens}) to stay within 83616 threshold`,
+      postTokens <= 85_000,
+      `expected post-compaction tokens (${postTokens}) to stay within the 85000-token threshold`,
     );
     assert.ok(
       events.some((e) => e.type === "warning" && /capping kept recent history/i.test(e.message)),
       "expected visible warning when kept recent history is capped to enforce combined budget",
     );
 
-    // Large active prompt (~65k tokens on 100k window, threshold 83,616) must shrink the summary ceiling inside
+    // Large active prompt (~65k tokens on 100k window, threshold 85k) must shrink the summary ceiling inside
     // runCompaction AND reject reusing a larger precomputed summary.
     capturedSummaryPrompts.length = 0;
     const promptSizedSession = await core.newSession(workspace, [], undefined, {

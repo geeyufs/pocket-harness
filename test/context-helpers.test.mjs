@@ -50,6 +50,15 @@ test("compaction defaults scale from a 1,048,576 token window", async () => {
   assert.equal(resolvePrecomputeTrigger(1_048_576, 891_290), 838_862);
 });
 
+test("small windows use the percentage reserve unless the reply needs more room", () => {
+  const windowSize = 16_384;
+  const reserve = resolveCompactionReserve(windowSize, undefined, 2_048);
+  assert.equal(reserve, 2_457);
+  assert.equal(compactionThreshold(windowSize, reserve), 13_927);
+  assert.equal(compactionThreshold(windowSize, resolveCompactionReserve(windowSize, undefined, 4_096)), 12_288);
+  assert.equal(resolveCompactionReserve(windowSize, "25%", 2_048), 4_096);
+});
+
 test("summaryMaxTokens and keepRecentTokens are independently resolved and handle impossible budgets transparently", () => {
   const windowSize = 128_000;
   const reserve = resolveCompactionReserve(windowSize, undefined, undefined); // 19,200 (15%)

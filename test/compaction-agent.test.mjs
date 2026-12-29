@@ -380,6 +380,39 @@ async function prepareSession(core, overrides = {}) {
   return session;
 }
 
+test("automatic compaction on a small window waits until the conversation approaches the limit", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-small-window-"));
+  const gateway = await startCompactionAwareModel();
+  t.after(async () => {
+    await gateway.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const dataDir = path.join(dir, "data");
+  const config = makeConfig({
+    baseUrl: gateway.baseUrl,
+    dataDir,
+    contextWindow: 16_384,
+    maxTokens: 2_048,
+    keepRecentTokens: 0,
+    compactionModel: ["compactor/model"],
+    precomputeCompaction: false,
+    automaticSessionTitles: false,
+  });
+  const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+  const session = await core.newSession(dir);
+  const host = makeHost([]);
+  session.messages.push({ role: "user", content: "Earlier task" }, { role: "assistant", content: "x".repeat(8_000) });
+  assert.equal(await core.prompt(session, { text: "Short follow-up" }, host, AbortSignal.timeout(5_000)), "end_turn");
+  assert.equal(gateway.summarizerCalls.length, 0);
+  assert.equal(session.historySummary, undefined);
+
+  const longSession = await core.newSession(dir);
+  longSession.messages.push({ role: "user", content: "More work" }, { role: "assistant", content: "y".repeat(60_000) });
+  assert.equal(await core.prompt(longSession, { text: "Continue after the long reply" }, host, AbortSignal.timeout(5_000)), "end_turn");
+  assert.equal(gateway.summarizerCalls.length, 1);
+  assert.equal(longSession.historySummary, gateway.state.summary);
+});
+
 test("compaction uses per-model compactionModel and session effort without changing the session model", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cagent-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cagent-data-"));
@@ -756,7 +789,7 @@ test("review fixes: extraBody output caps, unknown fallback shared budget, and c
     const session = await core.newSession(workspace);
     const signal = new AbortController().signal;
 
-    // 1. extraBody.max_tokens: 70_000 on 150k total / 100k input sets threshold to 80_000 (not 83_616),
+    // 1. extraBody.max_tokens: 70_000 on 150k total / 100k input sets threshold to 80_000,
     // and summarizer strips extraBody.max_tokens while keeping unrelated extraBody keys.
     assert.equal(core.rt.context.compactionSettings(session).threshold, 80_000);
     session.messages = [
@@ -882,7 +915,7 @@ test("per-model inputLimit triggers compaction before input cap, honors global o
     assert.equal(session.totalContextWindow, 150_000);
     assert.deepEqual(core.usageWindow(session), { size: 150_000, inputLimit: 100_000 });
 
-    // Turn 1: stays well below 83,616 threshold -> no compaction, usage gauge reports 150,000 total context and 100,000 input limit.
+    // Turn 1 stays below the 85k threshold. The usage gauge reports 150k total context and a 100k input limit.
     reportedPromptTokens = 40_000;
     assert.equal(await core.prompt(session, { text: "Turn 1 task" }, makeHost(events), signal), "end_turn");
     assert.equal(events.some((event) => event.type === "compaction_started"), false);
@@ -890,13 +923,12 @@ test("per-model inputLimit triggers compaction before input cap, honors global o
     assert.equal(usage1.size, 150_000);
     assert.equal(usage1.inputLimit, 100_000);
 
-    // Turn 2: ~66k still fits (< 83,616), so no unnecessary compaction pass.
-    // Provider reports 65,000 prompt tokens on Turn 2; adding the reply crosses 83,616 (still < 100k and << 150k).
+    // Turn 2 still fits. The provider's reported usage raises the estimate for the next turn.
     reportedPromptTokens = 65_000;
     assert.equal(await core.prompt(session, { text: "Turn 2 task" }, makeHost(events), signal), "end_turn");
     assert.equal(events.some((event) => event.type === "compaction_started"), false);
 
-    // Turn 3: crosses 83,616 threshold -> triggers existing compaction pipeline BEFORE hitting 100k,
+    // Turn 3 crosses the 85k threshold and triggers compaction before hitting 100k,
     // preserving system prompt, tools, and current user prompt.
     reportedPromptTokens = 12_000;
     assert.equal(await core.prompt(session, { text: "Turn 3 current prompt" }, makeHost(events), signal), "end_turn");
@@ -945,7 +977,7 @@ test("per-model inputLimit triggers compaction before input cap, honors global o
       await overrideCore.prompt(overrideSession, { text: "Override turn 2" }, makeHost(overrideEvents), signal),
       "end_turn",
     );
-    // At ~91k (> 83,616 model inputLimit threshold, < 140k - 40k = 100k override threshold),
+    // At ~91k (> 85k model inputLimit threshold, < 140k - 40k = 100k override threshold),
     // global override must NOT trigger compaction at the 100k model inputLimit.
     assert.equal(overrideEvents.some((event) => event.type === "compaction_started"), false);
     const overrideUsage = [...overrideEvents].reverse().find((event) => event.type === "usage_update");

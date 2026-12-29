@@ -22,8 +22,6 @@ export function wireContentImages(content: WireContent): WireImage[] {
 
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 
-export const DEFAULT_RESERVE_MIN_TOKENS = 16_384;
-
 export const DEFAULT_RESERVE_SHARE = 0.15;
 
 export const DEFAULT_KEEP_SHARE = 1 / 16;
@@ -210,11 +208,7 @@ export function resolveCompactionReserve(
     const percent = Number(compactBuffer.replace(/%$/u, ""));
     reserve = Math.max(Math.floor((contextWindow * percent) / 100), uncoveredOutputRoom);
   } else {
-    reserve = Math.max(
-      Math.floor(contextWindow * DEFAULT_RESERVE_SHARE),
-      DEFAULT_RESERVE_MIN_TOKENS,
-      uncoveredOutputRoom,
-    );
+    reserve = Math.max(Math.floor(contextWindow * DEFAULT_RESERVE_SHARE), uncoveredOutputRoom);
   }
   return Math.min(Math.max(1, reserve), Math.max(1, contextWindow - 1));
 }

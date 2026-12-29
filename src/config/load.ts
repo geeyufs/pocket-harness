@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { validateCompactionBudgetConfig } from "../context.js";
+import { DEFAULT_RESERVE_SHARE, validateCompactionBudgetConfig } from "../context.js";
 import {
   DEFAULT_GIT_BACKUP_INTERVAL_MINUTES,
   DEFAULT_GIT_BACKUP_MAX_MB,
@@ -266,7 +266,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `contextWindow:      ${config.contextWindow ?? "(from model catalog when available)"}`,
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,
-    `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
+    `compactBuffer:      ${config.compactBuffer ?? `(${DEFAULT_RESERVE_SHARE * 100}% of window, more if needed for output)`}`,
     `maxRequestBytes:    ${config.maxRequestBytes ?? `(automatic, inline image pruning above ${DEFAULT_INLINE_IMAGE_TRIGGER_BYTES} bytes, HTTP 413 recovery enabled)`}`,
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,

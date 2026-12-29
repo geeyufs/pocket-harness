@@ -910,7 +910,9 @@ test("a long active turn preserves an early finding and the latest tool exchange
 test("active-turn compaction summarizes later text after an attachment or oversized exchange", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-active-compact-barrier-"));
   try {
-    const config = makeConfig("http://127.0.0.1:9/v1", workspace, { contextWindow: 32_000, keepRecentTokens: 2_000 });
+    const config = makeConfig("http://127.0.0.1:9/v1", workspace, {
+      contextWindow: 32_000, compactBuffer: 16_384, keepRecentTokens: 2_000,
+    });
     const core = new HarnessCore(config, new SessionStore(workspace));
     const exchange = (id, content = `${id} ${"line ".repeat(1_800)}`) => [
       { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }] },
@@ -1078,7 +1080,7 @@ test("background summary precompute runs below the threshold and is applied with
   const model = await startPrecomputeModel();
   try {
     fs.writeFileSync(path.join(workspace, "big.txt"), `${"a".repeat(4_000)}\n`);
-    const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0 });
+    const config = makeConfig(model.baseUrl, dataDir, { compactBuffer: 16_384, keepRecentTokens: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir));
     const session = await core.newSession(workspace);
     const events = [];
@@ -1140,7 +1142,7 @@ test("background and foreground share a retry limit for an unchanged truncated s
   const model = await startPrecomputeModel({ truncateSummaries: true, toolSteps: 5 });
   try {
     fs.writeFileSync(path.join(workspace, "big.txt"), "a".repeat(4_000));
-    const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0, requestRetries: 0 });
+    const config = makeConfig(model.baseUrl, dataDir, { compactBuffer: 16_384, keepRecentTokens: 0, requestRetries: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir));
     const session = await core.newSession(workspace);
     const events = [];
@@ -1176,7 +1178,7 @@ test("the shared retry limit stops repeating a media summary and preserves its a
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-media-retry-data-"));
   const model = await startPrecomputeModel({ truncateSummaries: true });
   try {
-    const config = makeConfig(model.baseUrl, dataDir, { keepRecentTokens: 0, requestRetries: 0 });
+    const config = makeConfig(model.baseUrl, dataDir, { compactBuffer: 16_384, keepRecentTokens: 0, requestRetries: 0 });
     const core = new HarnessCore(config, new SessionStore(dataDir));
     const session = await core.newSession(workspace);
     session.messages.push(

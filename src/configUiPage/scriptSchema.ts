@@ -5,6 +5,7 @@ import {
   DEFAULT_TITLE_EFFORT,
   MAX_GIT_BACKUP_INTERVAL_MINUTES,
 } from "../config/types.js";
+import { DEFAULT_RESERVE_SHARE } from "../context/compactionPolicy.js";
 
 // Browser script part 1/6: field & section schema definitions, shared mutable UI state, and DOM element references.
 // Concatenated inside the settings page IIFE in src/configUiPage.ts.
@@ -162,7 +163,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
           key: "compactBuffer",
           label: "Compaction Reserve Buffer",
           type: "combo",
-          defaultLabel: "Default (15%, at least 16,384 tokens)",
+          defaultLabel: "Default (${DEFAULT_RESERVE_SHARE * 100}% of context window)",
           options: [
             ["10%", "10% of context window"],
             ["15%", "15% of context window"],
@@ -172,7 +173,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
             ["32768", "32,768 tokens"],
           ],
           placeholder: "e.g. 15% or 24000",
-          help: "Free room kept below the window before compacting. Pick a preset or enter a custom token count or percentage.",
+          help: "Free room kept below the window before compacting. The reserve grows if the reply needs more room. Pick a preset or enter a token count or percentage.",
         },
         {
           key: "keepRecentTokens",

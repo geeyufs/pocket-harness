@@ -8,7 +8,7 @@ import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
 import { ModelCatalog } from "../dist/catalog.js";
-import { LlmError, extractMaxOutputLimit, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage } from "../dist/llm.js";
+import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage, totalPromptTokens } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { toolCallsToWire } from "../dist/llm.js";
 
@@ -388,6 +388,74 @@ test("per-call token usage includes measured cache and reasoning details", async
   });
   assert.deepEqual(toTokenUsage({ totalTokens: 42, cachedPromptTokens: -1 }), { totalTokens: 42 });
   assert.equal(toTokenUsage({ promptTokens: 2 }), undefined);
+
+  // Anthropic-style usage where promptTokens excludes cached read/write tokens.
+  const anthropicWarm = {
+    promptTokens: 100,
+    completionTokens: 50,
+    totalTokens: 150,
+    cachedPromptTokens: 80_000,
+    cacheCreationTokens: 500,
+    cachedTokensExcludedFromPrompt: true,
+  };
+  assert.equal(totalPromptTokens(anthropicWarm), 80_600);
+  assert.deepEqual(toTokenUsage(anthropicWarm), {
+    totalTokens: 80_650,
+    inputTokens: 80_600,
+    outputTokens: 50,
+    cachedReadTokens: 80_000,
+    cachedWriteTokens: 500,
+  });
+  assert.match(
+    formatModelUsageLog({ sessionId: "s1", scope: "main", model: "claude", usage: anthropicWarm }),
+    /^hit=99\.3% in=80600 cached=80000 uncached=600 out=50 \|.*total_tokens=80650$/u,
+  );
+
+  // Provider-supplied undercounted total_tokens with omitted completionTokens must stay >= corrected input.
+  const anthropicMissingOutput = {
+    promptTokens: 100,
+    cachedPromptTokens: 80_000,
+    totalTokens: 100,
+    cachedTokensExcludedFromPrompt: true,
+  };
+  assert.deepEqual(toTokenUsage(anthropicMissingOutput), {
+    totalTokens: 80_100,
+    inputTokens: 80_100,
+    cachedReadTokens: 80_000,
+  });
+  assert.match(
+    formatModelUsageLog({ sessionId: "s1", scope: "main", model: "claude", usage: anthropicMissingOutput }),
+    /^hit=99\.9% in=80100 cached=80000 uncached=100 out=unknown \|.*total_tokens=80100$/u,
+  );
+
+  // Omitted cacheCreationTokens on a warm cache read must still compute total input and hit rate.
+  const anthropicNoCreation = {
+    promptTokens: 100,
+    completionTokens: 50,
+    cachedPromptTokens: 80_000,
+    cachedTokensExcludedFromPrompt: true,
+  };
+  assert.equal(totalPromptTokens(anthropicNoCreation), 80_100);
+  assert.deepEqual(toTokenUsage(anthropicNoCreation), {
+    totalTokens: 80_150,
+    inputTokens: 80_100,
+    outputTokens: 50,
+    cachedReadTokens: 80_000,
+  });
+  assert.match(
+    formatModelUsageLog({ sessionId: "s1", scope: "main", model: "claude", usage: anthropicNoCreation }),
+    /^hit=99\.9% in=80100 cached=80000 uncached=100 out=50 \|/u,
+  );
+
+  // Hostile / boundary inputs: negative components ignored, missing prompt returns undefined, overflow rejected.
+  assert.equal(totalPromptTokens({ promptTokens: 10, cachedPromptTokens: -5, cacheCreationTokens: -3, cachedTokensExcludedFromPrompt: true }), 10);
+  assert.equal(totalPromptTokens({ cachedPromptTokens: 500, cachedTokensExcludedFromPrompt: true }), undefined);
+  assert.equal(toTokenUsage({
+    promptTokens: Number.MAX_SAFE_INTEGER,
+    cachedPromptTokens: 100,
+    completionTokens: 5,
+    cachedTokensExcludedFromPrompt: true,
+  }), undefined);
 });
 
 test("provider requests encode audio and file attachments for each API style", async () => {
@@ -1141,6 +1209,143 @@ test("agent usage events and debug output include cache hit fields", async () =>
     const sessionsLog = fs.readFileSync(path.join(dataDir, "sessions.log"), "utf8");
     assert.match(sessionsLog, /\[TOKENS\].*cached_prompt_tokens=64/u);
     assert.equal(debug.some((message) => message.includes("Model cache usage")), false);
+  } finally {
+    await server.close();
+    removeDir(workspace);
+    removeDir(dataDir);
+  }
+});
+
+test("Anthropic-style cached token usage tracks full context and triggers automatic compaction", async () => {
+  const workspace = tempDir("anthropic-cache-compact-ws");
+  const dataDir = tempDir("anthropic-cache-compact-data");
+  let mainCalls = 0;
+  let summaryCalls = 0;
+  const handler = async (record, response) => {
+    const messages = record.body?.messages ?? [];
+    const firstSystem = messages[0]?.content ?? "";
+    const lastUser = messages.at(-1)?.content ?? "";
+    const isSummaryRequest =
+      (typeof firstSystem === "string" && firstSystem.includes("concise but complete working summary")) ||
+      (typeof lastUser === "string" && lastUser.includes("## User requests, follow-ups, goals, constraints"));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (isSummaryRequest) {
+      summaryCalls += 1;
+      response.write(sse({ choices: [{ index: 0, delta: { content: "## User requests, follow-ups, goals, constraints\n- Keep tracking cached context." } }] }));
+      response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { input_tokens: 400, output_tokens: 30 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    mainCalls += 1;
+    response.write(sse({ choices: [{ index: 0, delta: { content: `reply ${mainCalls} ${"detail ".repeat(80)}` } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    if (mainCalls === 1) {
+      // Cold cache write using prompt_tokens > cache_creation_input_tokens and no cache_read_input_tokens.
+      response.write(
+        sse({
+          choices: [],
+          usage: {
+            prompt_tokens: 25_000,
+            cache_creation_input_tokens: 15_000,
+            completion_tokens: 20,
+            total_tokens: 25_020,
+          },
+        }),
+      );
+    } else if (mainCalls === 2) {
+      // High cache-hit turn over the 80,000-token compaction threshold (contextWindow 100k - compactBuffer 20k)
+      // with an undercounted proxy total_tokens.
+      response.write(
+        sse({
+          choices: [],
+          usage: {
+            input_tokens: 120,
+            cache_read_input_tokens: 84_500,
+            cache_creation_input_tokens: 380,
+            output_tokens: 50,
+            total_tokens: 170,
+          },
+        }),
+      );
+    } else {
+      // Missing completion count with an undercounted total_tokens.
+      response.write(
+        sse({
+          choices: [],
+          usage: {
+            input_tokens: 200,
+            cache_read_input_tokens: 4_800,
+            total_tokens: 200,
+          },
+        }),
+      );
+    }
+    response.end("data: [DONE]\n\n");
+  };
+  const server = await startRecordingServer(handler);
+  try {
+    const config = makeConfig(server.baseUrl, dataDir, {
+      apiStyle: "chat",
+      contextWindow: 100_000,
+      compactBuffer: 20_000,
+      keepRecentTokens: 100,
+      autoCompact: true,
+      precomputeCompaction: false,
+      sessionsLog: true,
+    });
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    const events = [];
+    const host = {
+      async emit(event) {
+        events.push(event);
+      },
+      async requestPermission() {
+        return "allow";
+      },
+    };
+
+    // Turn 1: cold cache write reports 40,000 total input tokens.
+    await core.prompt(session, { text: `First turn ${"context ".repeat(120)}` }, host, new AbortController().signal);
+    assert.equal(session.providerPromptTokens, 40_000);
+    assert.equal(session.tokenUsage.inputTokens, 40_000);
+    assert.equal(session.tokenUsage.totalTokens, 40_020);
+    assert.equal(summaryCalls, 0);
+
+    // Turn 2: warm cache read reports 85,000 total input tokens without slamming tokenEstimateRatio to 0.25.
+    await core.prompt(session, { text: "Second turn" }, host, new AbortController().signal);
+    assert.equal(session.providerPromptTokens, 85_000);
+    assert.ok(session.tokenEstimateRatio > 0.25, `expected healthy ratio, got ${session.tokenEstimateRatio}`);
+    const turn2Usage = events.filter((event) => event.type === "usage_update").at(-1);
+    assert.ok(turn2Usage.used >= 85_000, `expected used >= 85000, got ${turn2Usage.used}`);
+    const turn2TokenEvent = events.filter((event) => event.type === "token_usage").at(-1);
+    assert.deepEqual(turn2TokenEvent.usage, {
+      totalTokens: 85_050,
+      inputTokens: 85_000,
+      outputTokens: 50,
+      cachedReadTokens: 84_500,
+      cachedWriteTokens: 380,
+    });
+
+    // Turn 3: because full cached context (85,000+) exceeded the 80,000 threshold, auto-compaction triggers.
+    await core.prompt(session, { text: "Third turn" }, host, new AbortController().signal);
+    assert.equal(summaryCalls, 1, "automatic compaction must trigger once cached+uncached prompt exceeds threshold");
+    assert.ok(events.some((event) => event.type === "compaction_started"));
+    assert.ok(events.some((event) => event.type === "compaction_completed"));
+    assert.ok(session.historySummary && session.historySummary.includes("Keep tracking cached context"));
+
+    const turn3TokenEvent = events.filter((event) => event.type === "token_usage").at(-1);
+    assert.deepEqual(turn3TokenEvent.usage, {
+      totalTokens: 5_000,
+      inputTokens: 5_000,
+      cachedReadTokens: 4_800,
+    });
+
+    const sessionsLog = fs.readFileSync(path.join(dataDir, "sessions.log"), "utf8");
+    assert.match(sessionsLog, /\[TOKENS\] hit=unknown in=40000 cached=unknown uncached=40000 out=20 \|.*total_tokens=40020$/mu);
+    assert.match(sessionsLog, /\[TOKENS\] hit=99\.4% in=85000 cached=84500 uncached=500 out=50 \|.*total_tokens=85050$/mu);
+    assert.match(sessionsLog, /\[TOKENS\] hit=96\.0% in=5000 cached=4800 uncached=200 out=unknown \|.*total_tokens=5000$/mu);
   } finally {
     await server.close();
     removeDir(workspace);

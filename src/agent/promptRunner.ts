@@ -12,7 +12,7 @@ import {
   renderInstructionUpdate,
   type InstructionFile,
 } from "../instructions.js";
-import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, type LlmResult } from "../llm.js";
+import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
 import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
@@ -754,7 +754,7 @@ export class PromptRunner {
             session.providerResponseState = undefined;
           }
         }
-        const providerPromptTokens = result.usage?.promptTokens;
+        const providerPromptTokens = totalPromptTokens(result.usage);
         if (providerPromptTokens !== undefined) {
           if (localRequestTokens > 0) {
             const rawRatio = providerPromptTokens / localRequestTokens;

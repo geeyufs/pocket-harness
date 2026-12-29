@@ -5,7 +5,7 @@ import { writeSessionsLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { ToolDefinition, WireContentPart, WireMessage, WireToolCall } from "../types.js";
 import { LlmError } from "./errors.js";
-import { delay, isRetryableError, type LlmDelta, type LlmResult, type LlmToolCall, type LlmUsage, type RetryGuard } from "./stream.js";
+import { delay, isRetryableError, totalPromptTokens, totalUsageTokens, type LlmDelta, type LlmResult, type LlmToolCall, type LlmUsage, type RetryGuard } from "./stream.js";
 import { type ModelRequestTrace, sentRequestModel } from "./request.js";
 import { MAX_RETRY_AFTER_MS } from "./sse.js";
 import { runChatOnce } from "./chat.js";
@@ -70,20 +70,15 @@ export function formatModelUsageLog(params: {
   const { sessionId, scope, model, step, usage } = params;
   const promptTokens = usage.promptTokens;
   const cachedTokens = usage.cachedPromptTokens;
-  let displayInputTokens: number | undefined = promptTokens;
+  const displayInputTokens: number | undefined = totalPromptTokens(usage);
   let uncachedTokens: number | undefined;
   let cacheHitPct = "unknown";
   if (usage.cachedTokensExcludedFromPrompt === true) {
-    displayInputTokens = undefined;
-    if (
-      promptTokens !== undefined &&
-      cachedTokens !== undefined &&
-      usage.cacheCreationTokens !== undefined
-    ) {
-      uncachedTokens = promptTokens + usage.cacheCreationTokens;
-      const totalInput = uncachedTokens + cachedTokens;
-      displayInputTokens = totalInput;
-      cacheHitPct = totalInput > 0 ? ((cachedTokens / totalInput) * 100).toFixed(1) : "unknown";
+    if (promptTokens !== undefined) {
+      uncachedTokens = promptTokens + (usage.cacheCreationTokens ?? 0);
+      if (displayInputTokens !== undefined && cachedTokens !== undefined) {
+        cacheHitPct = displayInputTokens > 0 ? ((cachedTokens / displayInputTokens) * 100).toFixed(1) : "unknown";
+      }
     }
   } else if (usage.promptCacheHitTokens !== undefined && usage.promptCacheMissTokens !== undefined) {
     uncachedTokens = usage.promptCacheMissTokens;
@@ -115,7 +110,7 @@ export function formatModelUsageLog(params: {
     ...(usage.promptCacheMissTokens === undefined ? [] : [`prompt_cache_miss_tokens=${usage.promptCacheMissTokens}`]),
     `completion_tokens=${usage.completionTokens ?? "unknown"}`,
     `reasoning_tokens=${usage.reasoningTokens ?? "unknown"}`,
-    `total_tokens=${usage.totalTokens ?? "unknown"}`,
+    `total_tokens=${totalUsageTokens(usage) ?? "unknown"}`,
   ].join(" ");
 }
 

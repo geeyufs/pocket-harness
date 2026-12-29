@@ -151,11 +151,7 @@ export function parseUsage(raw: unknown): LlmUsage | undefined {
   const record = raw as Record<string, unknown>;
   const promptTokens = readNumber(record, "prompt_tokens", "input_tokens");
   const completionTokens = readNumber(record, "completion_tokens", "output_tokens");
-  const totalTokens =
-    readNumber(record, "total_tokens") ??
-    (promptTokens !== undefined && completionTokens !== undefined
-      ? promptTokens + completionTokens
-      : undefined);
+  const rawTotalTokens = readNumber(record, "total_tokens");
   const promptDetails = readDetails(record, "prompt_tokens_details");
   const inputDetails = readDetails(record, "input_tokens_details");
   const completionDetails = readDetails(record, "completion_tokens_details");
@@ -172,18 +168,35 @@ export function parseUsage(raw: unknown): LlmUsage | undefined {
   const cacheReadInputTokens = readNumber(record, "cache_read_input_tokens");
   const cacheReadTokens = cacheReadInputTokens ?? readNumber(record, "cached_input_tokens");
   const cachedPromptTokens = cachedFromDetails ?? deepSeekHit ?? cacheReadTokens;
-  const cachedTokensExcludedFromPrompt =
-    cachedFromDetails === undefined &&
-    deepSeekHit === undefined &&
-    cacheReadInputTokens !== undefined;
+  const topLevelCacheCreationInputTokens = readNumber(record, "cache_creation_input_tokens");
   const cacheCreationTokens =
-    readNumber(record, "cache_creation_input_tokens", "cache_creation_tokens", "cache_write_tokens") ??
+    topLevelCacheCreationInputTokens ??
+    readNumber(record, "cache_creation_tokens", "cache_write_tokens") ??
     (promptDetails === undefined
       ? undefined
       : readNumber(promptDetails, "cache_creation_tokens", "cache_creation_input_tokens")) ??
     (inputDetails === undefined
       ? undefined
       : readNumber(inputDetails, "cache_creation_tokens", "cache_creation_input_tokens"));
+  const cachedTokensExcludedFromPrompt =
+    cachedFromDetails === undefined &&
+    deepSeekHit === undefined &&
+    (cacheReadInputTokens !== undefined ||
+      (topLevelCacheCreationInputTokens !== undefined &&
+        promptDetails === undefined &&
+        inputDetails === undefined));
+  const baseUsage: LlmUsage = {
+    ...(promptTokens === undefined ? {} : { promptTokens }),
+    ...(completionTokens === undefined ? {} : { completionTokens }),
+    ...(rawTotalTokens === undefined ? {} : { totalTokens: rawTotalTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+    ...(cachedPromptTokens === undefined ? {} : { cachedPromptTokens }),
+    ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
+    ...(deepSeekHit === undefined ? {} : { promptCacheHitTokens: deepSeekHit }),
+    ...(promptCacheMissTokens === undefined ? {} : { promptCacheMissTokens }),
+    ...(cachedTokensExcludedFromPrompt ? { cachedTokensExcludedFromPrompt: true } : {}),
+  };
+  const totalTokens = totalUsageTokens(baseUsage);
   if (
     promptTokens === undefined &&
     completionTokens === undefined &&
@@ -197,16 +210,66 @@ export function parseUsage(raw: unknown): LlmUsage | undefined {
     return undefined;
   }
   return {
-    ...(promptTokens === undefined ? {} : { promptTokens }),
-    ...(completionTokens === undefined ? {} : { completionTokens }),
+    ...baseUsage,
     ...(totalTokens === undefined ? {} : { totalTokens }),
-    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
-    ...(cachedPromptTokens === undefined ? {} : { cachedPromptTokens }),
-    ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
-    ...(deepSeekHit === undefined ? {} : { promptCacheHitTokens: deepSeekHit }),
-    ...(promptCacheMissTokens === undefined ? {} : { promptCacheMissTokens }),
-    ...(cachedTokensExcludedFromPrompt ? { cachedTokensExcludedFromPrompt: true } : {}),
   };
+}
+
+export function totalPromptTokens(usage: LlmUsage | undefined): number | undefined {
+  const prompt = usage?.promptTokens;
+  if (typeof prompt !== "number" || !Number.isFinite(prompt) || prompt < 0) return undefined;
+  if (usage?.cachedTokensExcludedFromPrompt !== true) return prompt;
+  const cached =
+    typeof usage.cachedPromptTokens === "number" &&
+    Number.isFinite(usage.cachedPromptTokens) &&
+    usage.cachedPromptTokens >= 0
+      ? usage.cachedPromptTokens
+      : 0;
+  const created =
+    typeof usage.cacheCreationTokens === "number" &&
+    Number.isFinite(usage.cacheCreationTokens) &&
+    usage.cacheCreationTokens >= 0
+      ? usage.cacheCreationTokens
+      : 0;
+  const total = prompt + cached + created;
+  return Number.isFinite(total) ? total : undefined;
+}
+
+export function totalUsageTokens(usage: LlmUsage | undefined): number | undefined {
+  if (usage === undefined) return undefined;
+  const input = totalPromptTokens(usage);
+  const output =
+    typeof usage.completionTokens === "number" &&
+    Number.isFinite(usage.completionTokens) &&
+    usage.completionTokens >= 0
+      ? usage.completionTokens
+      : undefined;
+  const rawTotal =
+    typeof usage.totalTokens === "number" &&
+    Number.isFinite(usage.totalTokens) &&
+    usage.totalTokens >= 0
+      ? usage.totalTokens
+      : undefined;
+  if (usage.cachedTokensExcludedFromPrompt === true && input !== undefined) {
+    if (output !== undefined) {
+      const derived = input + output;
+      const total = rawTotal !== undefined && rawTotal > derived ? rawTotal : derived;
+      return Number.isFinite(total) ? total : undefined;
+    }
+    if (rawTotal === undefined) return undefined;
+    if (rawTotal < input) {
+      const rawPrompt =
+        typeof usage.promptTokens === "number" &&
+        Number.isFinite(usage.promptTokens) &&
+        usage.promptTokens >= 0
+          ? usage.promptTokens
+          : 0;
+      const adjusted = input + Math.max(0, rawTotal - rawPrompt);
+      return Number.isFinite(adjusted) ? adjusted : undefined;
+    }
+    return rawTotal;
+  }
+  return rawTotal ?? (input !== undefined && output !== undefined ? input + output : undefined);
 }
 
 /** Map measured provider counts to the ACP token-usage draft. */
@@ -214,11 +277,11 @@ export function toTokenUsage(usage: LlmUsage | undefined): TokenUsage | undefine
   if (usage === undefined) return undefined;
   const count = (value: number | undefined): number | undefined =>
     value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  const inputTokens = count(usage.promptTokens);
+  const inputTokens = count(totalPromptTokens(usage));
   const outputTokens = count(usage.completionTokens);
   const totalTokens = inputTokens !== undefined && outputTokens !== undefined
     ? inputTokens + outputTokens
-    : count(usage.totalTokens);
+    : count(totalUsageTokens(usage));
   if (totalTokens === undefined || !Number.isSafeInteger(totalTokens)) return undefined;
   const cachedReadTokens = count(usage.cachedPromptTokens);
   const cachedWriteTokens = count(usage.cacheCreationTokens);

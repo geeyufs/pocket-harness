@@ -1,5 +1,5 @@
 export { LlmError, isContextOverflowError, isOutputLimitError, isExplicitPreviousResponseIdError, isExplicitTrailingSystemRejectionError, isTrailingSystemRejectionError, isExplicitPromptCacheKeyRejectionError, isPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isReasoningIncludeRejectionError, isPreviousResponseIdError, isModelUnavailableError, extractMaxOutputLimit } from "./llm/errors.js";
-export { toTokenUsage, addTokenUsage } from "./llm/stream.js";
+export { toTokenUsage, addTokenUsage, totalPromptTokens } from "./llm/stream.js";
 export type { LlmToolCall, LlmUsage, LlmResult, LlmDelta } from "./llm/stream.js";
 export { providerUrl, providerRequestHeaders } from "./llm/request.js";
 export { hasVisibleWireContent, normalizeMimeType, normalizeAudioMime } from "./llm/chat.js";

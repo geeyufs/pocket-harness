@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { throwIfAborted } from "../../abort.js";
+import { IMAGE_HEADER_PEEK_BYTES } from "../../imageDecoders.js";
 import { languageForFile } from "../../outline.js";
 import type { ToolResult } from "../../types.js";
 import { decodeTextBuffer, formatT3FileExcerptText, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, tryDecodeTextBuffer } from "../common.js";
@@ -286,6 +287,28 @@ export async function readWholeDecodedFile(
   };
 }
 
+export const MAX_IMAGE_HEADER_PEEK_BYTES = 512;
+
+export function requiredImageHeaderBytes(head: Buffer): number {
+  if (head.length >= 8 && head.subarray(4, 8).toString("ascii") === "ftyp") {
+    const size = head.readUInt32BE(0);
+    if (size === 1) {
+      if (head.length < 16) return Math.max(IMAGE_HEADER_PEEK_BYTES, 24);
+      const largeSize = head.readBigUInt64BE(8);
+      if (largeSize >= 24n) {
+        const clamped =
+          largeSize > BigInt(MAX_IMAGE_HEADER_PEEK_BYTES)
+            ? MAX_IMAGE_HEADER_PEEK_BYTES
+            : Number(largeSize);
+        return Math.max(IMAGE_HEADER_PEEK_BYTES, clamped);
+      }
+    } else if (size >= 16) {
+      return Math.max(IMAGE_HEADER_PEEK_BYTES, Math.min(size, MAX_IMAGE_HEADER_PEEK_BYTES));
+    }
+  }
+  return IMAGE_HEADER_PEEK_BYTES;
+}
+
 export function detectImageMimeType(head: Buffer): string | undefined {
   if (
     head.length >= 8 &&
@@ -349,9 +372,26 @@ export function detectImageMimeType(head: Buffer): string | undefined {
     return "image/tiff";
   }
   if (head.length >= 16 && head.subarray(4, 8).toString("ascii") === "ftyp") {
-    const brand = head.subarray(8, 12).toString("ascii");
+    const boxSize = head.readUInt32BE(0);
+    const maxScan = Math.min(head.length, MAX_IMAGE_HEADER_PEEK_BYTES);
+    let majorOffset = 8;
+    let compatOffset = 16;
+    let scanEnd = maxScan;
+    if (boxSize === 1) {
+      if (head.length < 24) return undefined;
+      const largeSize = head.readBigUInt64BE(8);
+      if (largeSize < 24n) return undefined;
+      majorOffset = 16;
+      compatOffset = 24;
+      scanEnd = largeSize < BigInt(maxScan) ? Number(largeSize) : maxScan;
+    } else if (boxSize >= 16) {
+      scanEnd = Math.min(maxScan, boxSize);
+    } else if (boxSize !== 0) {
+      return undefined;
+    }
+    const brand = head.subarray(majorOffset, majorOffset + 4).toString("ascii");
     if (brand === "avif" || brand === "avis") return "image/avif";
-    for (let off = 16; off + 4 <= head.length; off += 4) {
+    for (let off = compatOffset; off + 4 <= scanEnd; off += 4) {
       const compat = head.subarray(off, off + 4).toString("ascii");
       if (compat === "avif" || compat === "avis") return "image/avif";
     }

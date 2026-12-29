@@ -7,7 +7,7 @@ import { sentRequestModel } from "../llm.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { StoredCursor } from "../sessionStore.js";
 import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.js";
-import { detectImageMimeType, readBoundedFileBuffer } from "../tools/read/common.js";
+import { detectImageMimeType, readBoundedFileBuffer, requiredImageHeaderBytes } from "../tools/read/common.js";
 import { TurnFileRecorder } from "../turnFiles.js";
 import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
 import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction, startTimedGitBackup } from "./gitBackupFlow.js";
@@ -118,7 +118,7 @@ export async function preparePromptTurn(
       } else if (bytes <= MAX_READ_RAW_IMAGE_BYTES) {
         buffer = Buffer.from(image.data, "base64");
       }
-      const mimeType = (buffer === undefined ? undefined : detectImageMimeType(buffer.subarray(0, 32))) ??
+      const mimeType = (buffer === undefined ? undefined : detectImageMimeType(buffer.subarray(0, requiredImageHeaderBytes(buffer)))) ??
         image.mimeType;
       if (buffer === undefined) {
         return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };

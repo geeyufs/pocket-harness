@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { compressImageBufferAsync } from "../../imageCompress.js";
+import { isProviderNativeImageMime } from "../../imageDecoders.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, errorMessage, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES } from "../common.js";
 import { deleteCachedWebPage, getCachedWebPage, setCachedWebPage, WEB_CACHE_TTL_MS, type CachedWebPage } from "./cache.js";
@@ -493,6 +494,21 @@ export async function toolWebFetch(
     const compressed = await compressImageBufferAsync(page.bytes, page.mimeType, {
       signal: context.signal,
     });
+    if (compressed.exceedsResolutionLimit) {
+      throw new Error(
+        `Fetched image (${page.mimeType}) exceeds supported resolution limits for automatic resizing. Use the shell tool to download and crop or resize it before viewing.`,
+      );
+    }
+    if (!compressed.converted && !isProviderNativeImageMime(compressed.mimeType)) {
+      throw new Error(
+        `Fetched image (${page.mimeType}) could not be decoded or converted to a model-supported format. Use the shell tool (for example with ffmpeg, python/Pillow, or ImageMagick) to download and convert it to PNG or JPEG first.`,
+      );
+    }
+    if (compressed.rawBytes > MAX_READ_IMAGE_BYTES) {
+      throw new Error(
+        `Fetched image (${compressed.mimeType}) remains larger than the ${maxLimitMb} MB limit after compression (${formatByteSize(compressed.rawBytes)}).`,
+      );
+    }
     const sizeLine = compressed.converted
       ? `Size: ${formatByteSize(compressed.rawBytes)} (${compressed.rawBytes} bytes; original ${page.mimeType}, ${formatByteSize(page.bytes.byteLength)})`
       : `Size: ${formatByteSize(page.bytes.byteLength)} (${page.bytes.byteLength} bytes)`;

@@ -19,6 +19,16 @@ export interface DecodedRgbaImage {
   animated?: boolean;
 }
 
+export const IMAGE_HEADER_PEEK_BYTES = 64;
+
+export const PROVIDER_NATIVE_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+]);
+
 export const SUPPORTED_SYNC_COMPRESS_MIMES = new Set([
   "image/png",
   "image/jpeg",
@@ -47,6 +57,14 @@ export const ALWAYS_CONVERT_TO_JPEG_MIMES = new Set([
 
 export function normalizeImageBaseMime(mimeType: string): string {
   return mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+}
+
+export function isProviderNativeImageMime(mimeType: string): boolean {
+  return PROVIDER_NATIVE_IMAGE_MIMES.has(normalizeImageBaseMime(mimeType));
+}
+
+export function mustConvertImageMime(mimeType: string): boolean {
+  return ALWAYS_CONVERT_TO_JPEG_MIMES.has(normalizeImageBaseMime(mimeType));
 }
 
 export function isCompressibleImageMime(mimeType: string): boolean {

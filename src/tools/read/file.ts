@@ -4,10 +4,11 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { throwIfAborted } from "../../abort.js";
 import { compressImageBufferAsync } from "../../imageCompress.js";
+import { isProviderNativeImageMime } from "../../imageDecoders.js";
 import { languageForFile } from "../../outline.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { booleanArg, DEFAULT_READ_LINES, detectUtf16Bom, formatT3FileExcerptText, integerArg, isChunkValidUtf8, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES, MAX_READ_LINES, MAX_READ_RAW_IMAGE_BYTES, MAX_READ_SCAN_BYTES, stringArg, ToolInputError } from "../common.js";
-import { detectImageMimeType, incompleteUtf8SuffixLength, readBoundedFileBuffer, readWholeDecodedFile, utf8PrefixWithinChars } from "./common.js";
+import { detectImageMimeType, incompleteUtf8SuffixLength, MAX_IMAGE_HEADER_PEEK_BYTES, readBoundedFileBuffer, readWholeDecodedFile, utf8PrefixWithinChars } from "./common.js";
 import { buildFileOutlineResult, buildFileSymbolResult } from "./outline.js";
 import { buildFileMetadataResult } from "./metadata.js";
 import { parseReadSlicesArg, toolReadFileBatch, toolReadFileSlices } from "./slices.js";
@@ -107,11 +108,11 @@ export async function toolReadFile(
 
   let headSlice: Buffer | undefined;
   if (stat.isFile() && stat.size >= 2) {
-    const head = Buffer.alloc(32);
+    const head = Buffer.alloc(MAX_IMAGE_HEADER_PEEK_BYTES);
     const peekHandle = await fs.promises.open(filePath, "r");
     let headBytes = 0;
     try {
-      const readRes = await peekHandle.read(head, 0, Math.min(32, stat.size), 0);
+      const readRes = await peekHandle.read(head, 0, Math.min(MAX_IMAGE_HEADER_PEEK_BYTES, stat.size), 0);
       headBytes = readRes.bytesRead;
     } finally {
       await peekHandle.close();
@@ -180,6 +181,16 @@ export async function toolReadFile(
       }
       const bytes = Buffer.concat(chunks, totalBytes);
       const compressed = await compressImageBufferAsync(bytes, imageMime, { signal: context.signal });
+      if (compressed.exceedsResolutionLimit) {
+        throw new Error(
+          `${display} is an image (${imageMime}) whose dimensions exceed the supported resolution limit for automatic resizing. Use the shell tool to crop or resize it before viewing.`,
+        );
+      }
+      if (!compressed.converted && !isProviderNativeImageMime(compressed.mimeType)) {
+        throw new Error(
+          `${display} is an image (${imageMime}) that could not be decoded or converted to a model-supported format. Use the shell tool (for example with ffmpeg, python/Pillow, or ImageMagick) to convert it to PNG or JPEG first.`,
+        );
+      }
       if (compressed.rawBytes > MAX_READ_IMAGE_BYTES) {
         throw new Error(
           `${display} is an image (${compressed.mimeType}) that remains larger than the ${Math.round(MAX_READ_IMAGE_BYTES / (1024 * 1024))} MB limit after compression (${compressed.rawBytes} bytes).`,

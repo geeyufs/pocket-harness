@@ -24,8 +24,10 @@ import {
   targetScaledDimensions,
 } from "../dist/imageCompress.js";
 import { extractJpegMetadata, injectJpegMetadataSegments, readTiffOrientation } from "../dist/imageMetadata.js";
-import { convertMcpCallResult } from "../dist/mcp/convert.js";
+import { convertMcpCallResult, convertPromptResult, convertResourceReadResult } from "../dist/mcp/convert.js";
+import { MAX_MCP_MESSAGE_CHARS, MAX_MCP_RAW_IMAGE_BYTES } from "../dist/mcp/types.js";
 import { SessionStore } from "../dist/sessionStore.js";
+import { detectImageMimeType } from "../dist/tools/read/common.js";
 import { toolReadFile } from "../dist/tools/read/file.js";
 import { toolWebFetch } from "../dist/tools/web/fetch.js";
 import { Workspace } from "../dist/workspace.js";
@@ -1946,5 +1948,354 @@ test("Round-2 fixes: tiny-image 413 handoff replaces without compacting, proacti
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("unified image formats, 64-byte sniffing, MCP compression/SVG/sniffing, and safe decode-failure fallbacks", async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ph-img-unified-ws-"));
+  const workspace = new Workspace(ws);
+  const sockets = new Set();
+
+  // Build valid BMP and TIFF fixtures + corrupt TIFF fixture (valid magic header, broken body).
+  const rgba40 = new Uint8Array(40 * 40 * 4);
+  for (let i = 0; i < 40 * 40; i++) {
+    rgba40[i * 4] = (i * 7) & 0xff;
+    rgba40[i * 4 + 1] = (i * 13) & 0xff;
+    rgba40[i * 4 + 2] = (i * 19) & 0xff;
+    rgba40[i * 4 + 3] = 255;
+  }
+  const bmpBuf = Buffer.from(bmp.encode({ width: 40, height: 40, data: Buffer.from(rgba40), bitPP: 24 }).data);
+  const tiffBuf = Buffer.from(UTIF.encodeImage(rgba40, 40, 40));
+  const corruptTiffBuf = Buffer.concat([Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]), Buffer.alloc(64, 0xff)]);
+
+  // Build an ISO-BMFF ftyp box with major brand "mif1" and compatible brand "avif" at byte offset 36 (past 32 bytes).
+  const avifMultiBrandHeader = Buffer.alloc(44);
+  avifMultiBrandHeader.writeUInt32BE(44, 0);
+  avifMultiBrandHeader.write("ftyp", 4, "ascii");
+  avifMultiBrandHeader.write("mif1", 8, "ascii");
+  avifMultiBrandHeader.writeUInt32BE(0, 12);
+  avifMultiBrandHeader.write("miaf", 16, "ascii");
+  avifMultiBrandHeader.write("MA1B", 20, "ascii");
+  avifMultiBrandHeader.write("heic", 24, "ascii");
+  avifMultiBrandHeader.write("heix", 28, "ascii");
+  avifMultiBrandHeader.write("msf1", 32, "ascii");
+  avifMultiBrandHeader.write("avif", 36, "ascii");
+  avifMultiBrandHeader.write("avis", 40, "ascii");
+
+  // 1. 64-byte AVIF compatible-brand detection + normal and 64-bit extended ftyp box boundary checks.
+  assert.equal(detectImageMimeType(avifMultiBrandHeader), "image/avif");
+  const nonAvifTrailingAvif = Buffer.alloc(44);
+  nonAvifTrailingAvif.writeUInt32BE(24, 0); // ftyp box ends at byte 24
+  nonAvifTrailingAvif.write("ftyp", 4, "ascii");
+  nonAvifTrailingAvif.write("isom", 8, "ascii");
+  nonAvifTrailingAvif.write("mp41", 16, "ascii");
+  nonAvifTrailingAvif.write("iso2", 20, "ascii");
+  nonAvifTrailingAvif.write("avif", 28, "ascii"); // outside ftyp box
+  assert.equal(detectImageMimeType(nonAvifTrailingAvif), undefined);
+
+  // Extended 64-bit ftyp box (size === 1): must honor largesize boundary and not read into following box.
+  const extNonAvif = Buffer.alloc(44);
+  extNonAvif.writeUInt32BE(1, 0);
+  extNonAvif.write("ftyp", 4, "ascii");
+  extNonAvif.writeBigUInt64BE(32n, 8); // ftyp ends at byte 32
+  extNonAvif.write("isom", 16, "ascii");
+  extNonAvif.write("mp41", 24, "ascii");
+  extNonAvif.write("iso2", 28, "ascii");
+  extNonAvif.write("avif", 36, "ascii"); // outside ftyp box
+  assert.equal(detectImageMimeType(extNonAvif), undefined);
+
+  const extValidAvif = Buffer.alloc(40);
+  extValidAvif.writeUInt32BE(1, 0);
+  extValidAvif.write("ftyp", 4, "ascii");
+  extValidAvif.writeBigUInt64BE(36n, 8);
+  extValidAvif.write("mif1", 16, "ascii");
+  extValidAvif.write("miaf", 24, "ascii");
+  extValidAvif.write("avif", 28, "ascii");
+  assert.equal(detectImageMimeType(extValidAvif), "image/avif");
+
+  // Build a real AVIF whose ftyp box places "avif" at byte offset 68 (past 64 bytes) to test chunked HTTP sniffing.
+  const avifEncWasm = fs.readFileSync(path.resolve("node_modules/@jsquash/avif/codec/enc/avif_enc.wasm"));
+  await avifEnc.init(await WebAssembly.compile(new Uint8Array(avifEncWasm)));
+  const rawAvif = Buffer.from(
+    await avifEnc.default({ data: new Uint8ClampedArray(rgba40), width: 40, height: 40 }),
+  );
+  const origFtypSize = rawAvif.readUInt32BE(0);
+  const paddedFtypSize = 76;
+  const delta = paddedFtypSize - origFtypSize;
+  const paddedFtyp = Buffer.alloc(paddedFtypSize);
+  paddedFtyp.writeUInt32BE(paddedFtypSize, 0);
+  paddedFtyp.write("ftyp", 4, "ascii");
+  paddedFtyp.write("mif1", 8, "ascii");
+  paddedFtyp.writeUInt32BE(0, 12);
+  paddedFtyp.write("mif1", 16, "ascii");
+  for (let off = 20; off < 64; off += 4) paddedFtyp.write("miaf", off, "ascii");
+  paddedFtyp.write("MA1B", 64, "ascii");
+  paddedFtyp.write("avif", 68, "ascii");
+  paddedFtyp.write("miaf", 72, "ascii");
+  const rest = Buffer.from(rawAvif.subarray(origFtypSize));
+  // Shift iloc extent_offset inside meta so libavif decodes the padded-ftyp AVIF cleanly.
+  const ilocIdx = rest.indexOf("iloc", 0, "ascii");
+  if (ilocIdx >= 4 && delta !== 0) {
+    const ilocStart = ilocIdx - 4;
+    const ilocEnd = ilocStart + rest.readUInt32BE(ilocStart);
+    const version = rest[ilocStart + 8];
+    const sizeByte1 = rest[ilocStart + 12];
+    const sizeByte2 = rest[ilocStart + 13];
+    const offsetSize = (sizeByte1 >> 4) & 0xf;
+    const lengthSize = sizeByte1 & 0xf;
+    const baseOffsetSize = (sizeByte2 >> 4) & 0xf;
+    const indexSize = version >= 1 ? sizeByte2 & 0xf : 0;
+    let pos = ilocStart + 14;
+    const itemCount = version < 2 ? rest.readUInt16BE(pos) : rest.readUInt32BE(pos);
+    pos += version < 2 ? 2 : 4;
+    for (let item = 0; item < itemCount && pos < ilocEnd; item++) {
+      pos += version < 2 ? 2 : 4; // item_ID
+      if (version >= 1) pos += 2; // construction_method
+      pos += 2; // data_reference_index
+      if (baseOffsetSize === 4) {
+        rest.writeUInt32BE(rest.readUInt32BE(pos) + delta, pos);
+      } else if (baseOffsetSize === 8) {
+        rest.writeBigUInt64BE(rest.readBigUInt64BE(pos) + BigInt(delta), pos);
+      }
+      pos += baseOffsetSize;
+      const extentCount = rest.readUInt16BE(pos);
+      pos += 2;
+      for (let ext = 0; ext < extentCount && pos < ilocEnd; ext++) {
+        pos += indexSize;
+        if (baseOffsetSize === 0) {
+          if (offsetSize === 4) rest.writeUInt32BE(rest.readUInt32BE(pos) + delta, pos);
+          else if (offsetSize === 8) rest.writeBigUInt64BE(rest.readBigUInt64BE(pos) + BigInt(delta), pos);
+        }
+        pos += offsetSize + lengthSize;
+      }
+    }
+  }
+  const longHeaderAvifBuf = Buffer.concat([paddedFtyp, rest]);
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/valid.bmp") {
+      res.writeHead(200, { "Content-Type": "image/bmp" });
+      res.end(bmpBuf);
+      return;
+    }
+    if (req.url === "/chunked.bmp") {
+      // Generic Content-Type + 16-byte first chunk to verify streaming sniff waits for full BMP header (18 bytes).
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.write(bmpBuf.subarray(0, 16));
+      setTimeout(() => res.end(bmpBuf.subarray(16)), 10);
+      return;
+    }
+    if (req.url === "/chunked-long-header.avif") {
+      // Split right at byte 64 (before "avif" at byte 68) to prove chunk-boundary-independent AVIF detection.
+      res.writeHead(200, { "Content-Type": "image/avif" });
+      res.write(longHeaderAvifBuf.subarray(0, 64));
+      setTimeout(() => res.end(longHeaderAvifBuf.subarray(64)), 10);
+      return;
+    }
+    if (req.url === "/valid.tiff") {
+      res.writeHead(200, { "Content-Type": "image/tiff" });
+      res.end(tiffBuf);
+      return;
+    }
+    if (req.url === "/corrupt.tiff") {
+      res.writeHead(200, { "Content-Type": "image/tiff" });
+      res.end(corruptTiffBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const fetchCtx = {
+      workspace,
+      config: { allowLocalWebRequests: true },
+      signal: new AbortController().signal,
+      supportsImages: true,
+    };
+
+    // 2. web_fetch accepts BMP (direct & 16-byte chunked) and TIFF and converts them to JPEG.
+    const webBmp = await toolWebFetch({ url: `${baseUrl}/valid.bmp` }, fetchCtx);
+    assert.equal(webBmp.isError, false);
+    assert.equal(webBmp.images?.length, 1);
+    assert.equal(webBmp.images[0].mimeType, "image/jpeg");
+
+    const webChunkedBmp = await toolWebFetch({ url: `${baseUrl}/chunked.bmp` }, fetchCtx);
+    assert.equal(webChunkedBmp.isError, false);
+    assert.equal(webChunkedBmp.images?.length, 1);
+    assert.equal(webChunkedBmp.images[0].mimeType, "image/jpeg");
+
+    const webChunkedAvif = await toolWebFetch({ url: `${baseUrl}/chunked-long-header.avif` }, fetchCtx);
+    assert.equal(webChunkedAvif.isError, false);
+    assert.equal(webChunkedAvif.images?.length, 1);
+    assert.equal(webChunkedAvif.images[0].mimeType, "image/jpeg");
+
+    const webTiff = await toolWebFetch({ url: `${baseUrl}/valid.tiff` }, fetchCtx);
+    assert.equal(webTiff.isError, false);
+    assert.equal(webTiff.images?.length, 1);
+    assert.equal(webTiff.images[0].mimeType, "image/jpeg");
+
+    // 3. Corrupt must-convert TIFF throws cleanly in both web_fetch and read_file instead of passing raw TIFF to the model.
+    await assert.rejects(
+      () => toolWebFetch({ url: `${baseUrl}/corrupt.tiff` }, fetchCtx),
+      /could not be decoded or converted/i,
+    );
+    const corruptTiffPath = path.join(ws, "corrupt.tiff");
+    fs.writeFileSync(corruptTiffPath, corruptTiffBuf);
+    await assert.rejects(
+      () =>
+        toolReadFile(
+          { path: "corrupt.tiff" },
+          { workspace, config: {}, signal: new AbortController().signal, supportsImages: true },
+        ),
+      /could not be decoded or converted/i,
+    );
+
+    // 4. MCP sniffs mislabeled image bytes, reads SVG as text, omits unsupported/corrupt images, and compresses >20 MB BMPs.
+    const jpegBuf = makeJpegBuffer(80, 60);
+    const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>';
+    const heicBytes = Buffer.from([0x00, 0x00, 0x00, 0x18, ...Buffer.from("ftypheic"), 0, 0, 0, 0, ...Buffer.from("mif1heic")]);
+
+    const mcpMislabeled = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/png", data: jpegBuf.toString("base64") }] },
+      "screenshot",
+    );
+    assert.equal(mcpMislabeled.images?.length, 1);
+    assert.equal(mcpMislabeled.images[0].mimeType, "image/jpeg");
+
+    const mcpSvg = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/svg+xml", data: Buffer.from(svgText, "utf8").toString("base64") }] },
+      "diagram",
+    );
+    assert.equal(mcpSvg.images, undefined, "SVG should be returned as text, not binary image");
+    assert.ok(mcpSvg.text.includes("<rect width=\"10\" height=\"10\"/>"));
+
+    const mcpHeic = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/heic", data: heicBytes.toString("base64") }] },
+      "photo",
+    );
+    assert.equal(mcpHeic.images, undefined);
+    assert.match(mcpHeic.text, /unsupported image format/i);
+
+    const mcpCorruptTiff = await convertResourceReadResult(
+      { contents: [{ uri: "file:///bad.tiff", mimeType: "image/tiff", blob: corruptTiffBuf.toString("base64") }] },
+      "file:///bad.tiff",
+    );
+    assert.equal(mcpCorruptTiff.images, undefined);
+    assert.match(mcpCorruptTiff.text, /could not decode or convert/i);
+
+    // Non-image bytes declared as image/png must be omitted rather than forwarded as a PNG attachment.
+    const mcpPlainTextAsPng = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/png", data: Buffer.from("not actually a png", "utf8").toString("base64") }] },
+      "fake-png",
+    );
+    assert.equal(mcpPlainTextAsPng.images, undefined);
+    assert.match(mcpPlainTextAsPng.text, /not a valid supported image/i);
+
+    // MCP resource blobs with generic/missing MIME sniff valid images (e.g. JPEG labeled application/octet-stream).
+    const mcpOctetJpegCall = await convertMcpCallResult(
+      {
+        content: [
+          {
+            type: "resource",
+            resource: {
+              uri: "file:///photo.bin",
+              mimeType: "application/octet-stream",
+              blob: jpegBuf.toString("base64"),
+            },
+          },
+        ],
+      },
+      "fetch-blob",
+    );
+    assert.equal(mcpOctetJpegCall.images?.length, 1);
+    assert.equal(mcpOctetJpegCall.images[0].mimeType, "image/jpeg");
+
+    const mcpMissingMimeResource = await convertResourceReadResult(
+      { contents: [{ uri: "file:///no-mime", blob: jpegBuf.toString("base64") }] },
+      "file:///no-mime",
+    );
+    assert.equal(mcpMissingMimeResource.images?.length, 1);
+    assert.equal(mcpMissingMimeResource.images[0].mimeType, "image/jpeg");
+
+    // UTF-16LE BOM and BOM-less charset-declared SVGs decode as readable text, and large SVGs keep an accurate omission count.
+    const utf16SvgBuf = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(svgText, "utf16le")]);
+    const mcpUtf16Svg = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/svg+xml", data: utf16SvgBuf.toString("base64") }] },
+      "utf16-svg",
+    );
+    assert.equal(mcpUtf16Svg.images, undefined);
+    assert.ok(mcpUtf16Svg.text.includes("<rect width=\"10\" height=\"10\"/>"));
+
+    const mcpBomlessUtf16Svg = await convertMcpCallResult(
+      {
+        content: [
+          {
+            type: "image",
+            mimeType: "image/svg+xml; charset=utf-16le",
+            data: Buffer.from(svgText, "utf16le").toString("base64"),
+          },
+        ],
+      },
+      "bomless-utf16-svg",
+    );
+    assert.equal(mcpBomlessUtf16Svg.images, undefined);
+    assert.ok(mcpBomlessUtf16Svg.text.includes("<rect width=\"10\" height=\"10\"/>"));
+
+    const hugeSvgBuf = Buffer.from(`<svg>${"<g/>".repeat(150_000)}</svg>`, "utf8");
+    const mcpHugeSvg = await convertMcpCallResult(
+      { content: [{ type: "image", mimeType: "image/svg+xml", data: hugeSvgBuf.toString("base64") }] },
+      "huge-svg",
+    );
+    assert.equal(mcpHugeSvg.images, undefined);
+    assert.ok(mcpHugeSvg.text.length <= 48_000, `expected bounded SVG text <= 48000, got ${mcpHugeSvg.text.length} chars`);
+    assert.ok(mcpHugeSvg.text.includes("<svg>") && mcpHugeSvg.text.includes("</svg>"));
+    assert.match(mcpHugeSvg.text, /55\d{4} bytes omitted from 600011-byte SVG/);
+
+    // Leading whitespace in MCP resource MIME routes identically to normalized image processing.
+    const mcpLeadingSpaceMime = await convertResourceReadResult(
+      { contents: [{ uri: "file:///spaced.jpg", mimeType: " image/jpeg", blob: jpegBuf.toString("base64") }] },
+      "file:///spaced.jpg",
+    );
+    assert.equal(mcpLeadingSpaceMime.images?.length, 1);
+    assert.equal(mcpLeadingSpaceMime.images[0].mimeType, "image/jpeg");
+
+    // Effective MCP raw image limit fits well inside the 128 Mi-char JSON-RPC transport cap after 4/3 base64 expansion.
+    assert.ok(Math.ceil(MAX_MCP_RAW_IMAGE_BYTES / 3) * 4 < MAX_MCP_MESSAGE_CHARS);
+
+    // >20 MB compressible 24-bit BMP (~21 MB) compresses cleanly in MCP instead of failing pre-compression 20 MB gate.
+    const hugeBmpW = 2660;
+    const hugeBmpH = 2660;
+    const rowStride = Math.ceil((hugeBmpW * 3) / 4) * 4;
+    const hugeBmp = Buffer.alloc(54 + rowStride * hugeBmpH, 0x7f);
+    hugeBmp.fill(0, 0, 54);
+    hugeBmp.write("BM", 0, "ascii");
+    hugeBmp.writeUInt32LE(hugeBmp.length, 2);
+    hugeBmp.writeUInt32LE(54, 10);
+    hugeBmp.writeUInt32LE(40, 14);
+    hugeBmp.writeInt32LE(hugeBmpW, 18);
+    hugeBmp.writeInt32LE(hugeBmpH, 22);
+    hugeBmp.writeUInt16LE(1, 26);
+    hugeBmp.writeUInt16LE(24, 28);
+    hugeBmp.writeUInt32LE(rowStride * hugeBmpH, 34);
+    assert.ok(hugeBmp.length > 20 * 1024 * 1024);
+
+    const mcpHugeBmp = await convertPromptResult(
+      { messages: [{ role: "user", content: { type: "image", mimeType: "image/bmp", data: hugeBmp.toString("base64") } }] },
+      "huge-bmp",
+    );
+    assert.equal(mcpHugeBmp.images?.length, 1, "21 MB compressible BMP should compress to JPEG and succeed in MCP");
+    assert.equal(mcpHugeBmp.images[0].mimeType, "image/jpeg");
+    assert.ok(Buffer.from(mcpHugeBmp.images[0].data, "base64").length < 500 * 1024);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

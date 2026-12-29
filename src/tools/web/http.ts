@@ -4,8 +4,9 @@ import https from "node:https";
 import * as net from "node:net";
 import * as zlib from "node:zlib";
 import { abortError } from "../../abort.js";
+import { isCompressibleImageMime } from "../../imageDecoders.js";
 import { detectUtf16Bom, errorMessage, isBinary, MAX_READ_IMAGE_BYTES } from "../common.js";
-import { detectImageMimeType } from "../read/common.js";
+import { detectImageMimeType, requiredImageHeaderBytes } from "../read/common.js";
 import { WEB_CACHE_TTL_MS } from "./cache.js";
 import { stripHtmlText, validateWebUrl, webFetchSiteKey } from "./html.js";
 
@@ -376,13 +377,7 @@ function isTextMimeType(mimeType: string): boolean {
 }
 
 function isSupportedImageMime(mimeType: string): boolean {
-  return (
-    mimeType === "image/png" ||
-    mimeType === "image/jpeg" ||
-    mimeType === "image/jpg" ||
-    mimeType === "image/gif" ||
-    mimeType === "image/webp"
-  );
+  return isCompressibleImageMime(mimeType);
 }
 
 function isPdfMime(mimeType: string): boolean {
@@ -654,7 +649,7 @@ async function readIncomingBytes(
 
       if (detectedKind === undefined) {
         const preview = chunks.length === 0 ? buf : Buffer.concat([...chunks, buf]);
-        if (preview.length >= 16) {
+        if (preview.length >= requiredImageHeaderBytes(preview)) {
           const detected = detectBinaryKind(preview, headerMime, headerCharset);
           detectedKind = detected.kind;
           if (detected.kind !== "text") detectedMime = detected.mimeType;

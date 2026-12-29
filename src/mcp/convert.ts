@@ -1,7 +1,152 @@
-import { compressImageBase64Async } from "../imageCompress.js";
+import { compressImageBufferAsync } from "../imageCompress.js";
+import { isCompressibleImageMime, isProviderNativeImageMime, normalizeImageBaseMime } from "../imageDecoders.js";
 import { truncateMiddle } from "../tools.js";
+import { detectUtf16Bom, isBinary } from "../tools/common.js";
+import { detectImageMimeType, MAX_IMAGE_HEADER_PEEK_BYTES, requiredImageHeaderBytes } from "../tools/read/common.js";
 import type { McpCallOutcome, ToolContent, ToolKind, WireImage } from "../types.js";
-import { checkMcpImage, isRecord, MAX_ACP_TEXT, MAX_MCP_ACP_BLOCKS, MAX_MCP_ACP_TEXT_CHARS, MAX_MCP_RAW_OUTPUT_CHARS, MAX_MCP_RESULT_IMAGE_CHARS, MAX_MODEL_TOOL_TEXT, type McpRemoteTool } from "./types.js";
+import { checkMcpImage, isRecord, MAX_ACP_TEXT, MAX_MCP_ACP_BLOCKS, MAX_MCP_ACP_TEXT_CHARS, MAX_MCP_IMAGE_BYTES, MAX_MCP_RAW_OUTPUT_CHARS, MAX_MCP_RESULT_IMAGE_CHARS, MAX_MODEL_TOOL_TEXT, type McpRemoteTool } from "./types.js";
+
+const MAX_BLOB_PREFIX_BASE64_CHARS = Math.ceil(MAX_IMAGE_HEADER_PEEK_BYTES / 3) * 4;
+
+function isDeclaredImageMime(mimeType: string | undefined): boolean {
+  return mimeType !== undefined && normalizeImageBaseMime(mimeType).startsWith("image/");
+}
+
+function isSniffableResourceMime(mimeType: string | undefined): boolean {
+  if (mimeType === undefined) return true;
+  const base = normalizeImageBaseMime(mimeType);
+  return base.length === 0 || base === "application/octet-stream" || base === "binary";
+}
+
+function extractMimeCharset(mimeType: string): string | undefined {
+  const parts = mimeType.split(";").slice(1);
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    if (key !== "charset") continue;
+    const value = part.slice(eq + 1).trim().replace(/^["']|["']$/gu, "").trim().toLowerCase();
+    if (value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function isExplicitWideTextCharset(charset: string | undefined): boolean {
+  return (
+    charset === "utf-16" ||
+    charset === "utf-16le" ||
+    charset === "utf-16be" ||
+    charset === "utf16" ||
+    charset === "utf16le" ||
+    charset === "utf16be" ||
+    charset === "ucs-2"
+  );
+}
+
+function makeTextDecoder(encoding: string): TextDecoder {
+  try {
+    return new TextDecoder(encoding, { fatal: false });
+  } catch {
+    return new TextDecoder("utf-8", { fatal: false });
+  }
+}
+
+function sniffBlobImageMime(base64Data: string): string | undefined {
+  if (base64Data.length === 0) return undefined;
+  const cleanPrefix = base64Data.slice(0, MAX_BLOB_PREFIX_BASE64_CHARS).replace(/\s+/gu, "");
+  const alignedLen = cleanPrefix.length - (cleanPrefix.length % 4);
+  if (alignedLen < 4) return undefined;
+  const prefixBuf = Buffer.from(cleanPrefix.slice(0, alignedLen), "base64");
+  return detectImageMimeType(prefixBuf);
+}
+
+function decodeBoundedSvgText(
+  buffer: Buffer,
+  encoding: string,
+): string {
+  const decoder = makeTextDecoder(encoding);
+  const maxPreviewChars = Math.max(1_024, MAX_MODEL_TOOL_TEXT - 512);
+  const headChars = Math.floor(maxPreviewChars * 0.6);
+  const tailChars = maxPreviewChars - headChars;
+  const maxDecodeBytes = MAX_MODEL_TOOL_TEXT * 4;
+  if (buffer.length <= maxDecodeBytes) {
+    const decoded = decoder.decode(buffer);
+    if (decoded.length <= maxPreviewChars) return decoded;
+    const omittedChars = decoded.length - headChars - tailChars;
+    return `${decoded.slice(0, headChars)}\n... (${omittedChars} chars omitted) ...\n${decoded.slice(-tailChars)}`;
+  }
+  const halfBytes = Math.floor(maxDecodeBytes / 2) & ~1;
+  const headText = decoder.decode(buffer.subarray(0, halfBytes));
+  const tailStart = (buffer.length - halfBytes) & ~1;
+  const tailText = makeTextDecoder(decoder.encoding).decode(buffer.subarray(tailStart));
+  const keptHead = headText.slice(0, headChars);
+  const keptTail = tailText.slice(-tailChars);
+  const bytesPerCodeUnit = decoder.encoding.startsWith("utf-16") ? 2 : 1;
+  const approxKeptBytes =
+    bytesPerCodeUnit === 2
+      ? (keptHead.length + keptTail.length) * 2
+      : Buffer.byteLength(keptHead, "utf8") + Buffer.byteLength(keptTail, "utf8");
+  const omittedBytes = Math.max(1, buffer.length - approxKeptBytes);
+  return `${keptHead}\n... (${omittedBytes} bytes omitted from ${buffer.length}-byte SVG) ...\n${keptTail}`;
+}
+
+type ProcessedMcpImage =
+  | { kind: "omitted"; text: string }
+  | { kind: "svg_text"; text: string }
+  | { kind: "image"; mimeType: string; data: string; converted: boolean; note?: string };
+
+async function processMcpImage(
+  data: string,
+  declaredMimeType: string,
+  signal?: AbortSignal,
+): Promise<ProcessedMcpImage> {
+  const omitted = checkMcpImage(data, declaredMimeType);
+  if (omitted !== undefined) return { kind: "omitted", text: omitted };
+  const buffer = Buffer.from(data, "base64");
+  const sniffedMime = detectImageMimeType(buffer.subarray(0, requiredImageHeaderBytes(buffer)));
+  const normalizedDeclared = normalizeImageBaseMime(declaredMimeType);
+  if (sniffedMime === undefined) {
+    if (normalizedDeclared === "image/svg+xml") {
+      const bomEncoding = detectUtf16Bom(buffer);
+      const headerCharset = extractMimeCharset(declaredMimeType);
+      const isWideCharset = bomEncoding !== undefined || isExplicitWideTextCharset(headerCharset);
+      if (!isWideCharset && isBinary(buffer.subarray(0, Math.min(buffer.length, 8_192)))) {
+        return { kind: "omitted", text: `[image omitted: invalid binary SVG data (${declaredMimeType})]` };
+      }
+      return { kind: "svg_text", text: decodeBoundedSvgText(buffer, bomEncoding ?? headerCharset ?? "utf-8") };
+    }
+    if (!isCompressibleImageMime(normalizedDeclared)) {
+      return { kind: "omitted", text: `[image omitted: unsupported image format (${normalizedDeclared || declaredMimeType})]` };
+    }
+    return { kind: "omitted", text: `[image omitted: data is not a valid supported image (${declaredMimeType})]` };
+  }
+  if (!isCompressibleImageMime(sniffedMime)) {
+    return { kind: "omitted", text: `[image omitted: unsupported image format (${sniffedMime})]` };
+  }
+  const compressed = await compressImageBufferAsync(buffer, sniffedMime, {
+    precomputedBase64: data,
+    signal,
+  });
+  if (compressed.exceedsResolutionLimit) {
+    return { kind: "omitted", text: `[image omitted: ${sniffedMime} exceeds supported resolution limits]` };
+  }
+  if (!compressed.converted && !isProviderNativeImageMime(compressed.mimeType)) {
+    return { kind: "omitted", text: `[image omitted: could not decode or convert ${sniffedMime} image]` };
+  }
+  if (compressed.rawBytes > MAX_MCP_IMAGE_BYTES) {
+    return {
+      kind: "omitted",
+      text: `[image omitted: ${compressed.mimeType} exceeds the ${MAX_MCP_IMAGE_BYTES} byte limit after compression (${compressed.rawBytes} bytes)]`,
+    };
+  }
+  return {
+    kind: "image",
+    mimeType: compressed.mimeType,
+    data: compressed.data,
+    converted: compressed.converted || normalizeImageBaseMime(compressed.mimeType) !== normalizedDeclared,
+    ...(compressed.note === undefined ? {} : { note: compressed.note }),
+  };
+}
 
 function boundMcpRawOutput(value: unknown): unknown {
   let budget = MAX_MCP_RAW_OUTPUT_CHARS;
@@ -117,21 +262,24 @@ export async function convertMcpCallResult(
       });
     } else if (block.type === "image" && typeof block.data === "string") {
       const mimeType = typeof block.mimeType === "string" ? block.mimeType : "image/png";
-      const omitted = checkMcpImage(block.data, mimeType);
-      if (omitted !== undefined) {
-        textParts.push(omitted);
-        acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+      const processed = await processMcpImage(block.data, mimeType, signal);
+      if (processed.kind === "omitted") {
+        textParts.push(processed.text);
+        acpContent.push({ type: "content", content: { type: "text", text: processed.text } });
+      } else if (processed.kind === "svg_text") {
+        const svgBlock = `[SVG image (${mimeType})]\n${processed.text}`;
+        textParts.push(svgBlock);
+        acpContent.push({ type: "content", content: { type: "text", text: truncateMiddle(svgBlock, MAX_ACP_TEXT) } });
       } else {
-        const compressed = await compressImageBase64Async(block.data, mimeType, { signal });
         textParts.push(
-          compressed.note === undefined
-            ? `[image returned: ${compressed.mimeType}]`
-            : `[image returned: ${compressed.mimeType}] ${compressed.note}`,
+          processed.note === undefined
+            ? `[image returned: ${processed.mimeType}]`
+            : `[image returned: ${processed.mimeType}] ${processed.note}`,
         );
-        images.push({ mimeType: compressed.mimeType, data: compressed.data });
+        images.push({ mimeType: processed.mimeType, data: processed.data });
         acpContent.push({
           type: "content",
-          content: { type: "image", data: compressed.data, mimeType: compressed.mimeType },
+          content: { type: "image", data: processed.data, mimeType: processed.mimeType },
         });
       }
     } else if (block.type === "audio") {
@@ -149,22 +297,28 @@ export async function convertMcpCallResult(
         });
       } else if (typeof resource.blob === "string") {
         const mimeType = typeof resource.mimeType === "string" ? resource.mimeType : "binary";
-        if (mimeType.toLowerCase().startsWith("image/")) {
-          const omitted = checkMcpImage(resource.blob, mimeType);
-          if (omitted !== undefined) {
-            textParts.push(omitted);
-            acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+        const treatAsImage =
+          isDeclaredImageMime(mimeType) ||
+          (isSniffableResourceMime(mimeType) && sniffBlobImageMime(resource.blob) !== undefined);
+        if (treatAsImage) {
+          const processed = await processMcpImage(resource.blob, mimeType, signal);
+          if (processed.kind === "omitted") {
+            textParts.push(processed.text);
+            acpContent.push({ type: "content", content: { type: "text", text: processed.text } });
+          } else if (processed.kind === "svg_text") {
+            const svgBlock = `[Image resource: ${uri} (${mimeType})]\n${processed.text}`;
+            textParts.push(svgBlock);
+            acpContent.push({ type: "content", content: { type: "text", text: truncateMiddle(svgBlock, MAX_ACP_TEXT) } });
           } else {
-            const compressed = await compressImageBase64Async(resource.blob, mimeType, { signal });
             textParts.push(
-              compressed.note === undefined
-                ? `[Image resource: ${uri} (${compressed.mimeType})]`
-                : `[Image resource: ${uri} (${compressed.mimeType})] ${compressed.note}`,
+              processed.note === undefined
+                ? `[Image resource: ${uri} (${processed.mimeType})]`
+                : `[Image resource: ${uri} (${processed.mimeType})] ${processed.note}`,
             );
-            images.push({ mimeType: compressed.mimeType, data: compressed.data });
+            images.push({ mimeType: processed.mimeType, data: processed.data });
             acpContent.push({
               type: "content",
-              content: { type: "image", mimeType: compressed.mimeType, data: compressed.data },
+              content: { type: "image", mimeType: processed.mimeType, data: processed.data },
             });
           }
         } else {
@@ -254,30 +408,39 @@ export async function convertResourceReadResult(
         content: { type: "text", text: truncateMiddle(text, MAX_ACP_TEXT) },
       });
     } else if (typeof block.blob === "string") {
-      if (mimeType !== undefined && mimeType.toLowerCase().startsWith("image/")) {
-        const omitted = checkMcpImage(block.blob, mimeType);
-        if (omitted !== undefined) {
+      const treatAsImage =
+        isDeclaredImageMime(mimeType) ||
+        (isSniffableResourceMime(mimeType) && sniffBlobImageMime(block.blob) !== undefined);
+      if (treatAsImage) {
+        const effectiveDeclared = mimeType ?? "application/octet-stream";
+        const processed = await processMcpImage(block.blob, effectiveDeclared, signal);
+        if (processed.kind === "omitted") {
           sanitized = true;
-          sanitizedContents.push({ uri: blockUri, mimeType, text: omitted });
-          textParts.push(omitted);
-          acpContent.push({ type: "content", content: { type: "text", text: omitted } });
+          sanitizedContents.push({ uri: blockUri, mimeType: effectiveDeclared, text: processed.text });
+          textParts.push(processed.text);
+          acpContent.push({ type: "content", content: { type: "text", text: processed.text } });
+        } else if (processed.kind === "svg_text") {
+          sanitized = true;
+          const svgBlock = `[Image resource: ${blockUri} (${effectiveDeclared})]\n${processed.text}`;
+          sanitizedContents.push({ uri: blockUri, mimeType: effectiveDeclared, text: truncateMiddle(processed.text, MAX_MODEL_TOOL_TEXT) });
+          textParts.push(svgBlock);
+          acpContent.push({ type: "content", content: { type: "text", text: truncateMiddle(svgBlock, MAX_ACP_TEXT) } });
         } else {
-          const compressed = await compressImageBase64Async(block.blob, mimeType, { signal });
-          if (compressed.converted) {
+          if (processed.converted) {
             sanitized = true;
-            sanitizedContents.push({ ...block, mimeType: compressed.mimeType, blob: compressed.data });
+            sanitizedContents.push({ ...block, mimeType: processed.mimeType, blob: processed.data });
           } else {
             sanitizedContents.push(block);
           }
-          images.push({ mimeType: compressed.mimeType, data: compressed.data });
+          images.push({ mimeType: processed.mimeType, data: processed.data });
           const note =
-            compressed.note === undefined
-              ? `[Image resource: ${blockUri} (${compressed.mimeType})]`
-              : `[Image resource: ${blockUri} (${compressed.mimeType})] ${compressed.note}`;
+            processed.note === undefined
+              ? `[Image resource: ${blockUri} (${processed.mimeType})]`
+              : `[Image resource: ${blockUri} (${processed.mimeType})] ${processed.note}`;
           textParts.push(note);
           acpContent.push({
             type: "content",
-            content: { type: "image", mimeType: compressed.mimeType, data: compressed.data },
+            content: { type: "image", mimeType: processed.mimeType, data: processed.data },
           });
         }
       } else {
@@ -340,27 +503,31 @@ export async function convertPromptResult(
       parts.push(`${role}:\n${content.text}`);
     } else if (content.type === "image" && typeof content.data === "string") {
       const mimeType = typeof content.mimeType === "string" ? content.mimeType : "image/png";
-      const omitted = checkMcpImage(content.data, mimeType);
-      if (omitted !== undefined) {
+      const processed = await processMcpImage(content.data, mimeType, signal);
+      if (processed.kind === "omitted") {
         sanitized = true;
-        sanitizedMessages.push({ ...message, content: { type: "text", text: omitted } });
-        parts.push(`${role}:\n${omitted}`);
+        sanitizedMessages.push({ ...message, content: { type: "text", text: processed.text } });
+        parts.push(`${role}:\n${processed.text}`);
+      } else if (processed.kind === "svg_text") {
+        sanitized = true;
+        const svgBlock = `[SVG image (${mimeType})]\n${processed.text}`;
+        sanitizedMessages.push({ ...message, content: { type: "text", text: truncateMiddle(svgBlock, MAX_MODEL_TOOL_TEXT) } });
+        parts.push(`${role}:\n${svgBlock}`);
       } else {
-        const compressed = await compressImageBase64Async(content.data, mimeType, { signal });
-        if (compressed.converted) {
+        if (processed.converted) {
           sanitized = true;
           sanitizedMessages.push({
             ...message,
-            content: { ...content, mimeType: compressed.mimeType, data: compressed.data },
+            content: { ...content, mimeType: processed.mimeType, data: processed.data },
           });
         } else {
           sanitizedMessages.push(message);
         }
-        images.push({ mimeType: compressed.mimeType, data: compressed.data });
+        images.push({ mimeType: processed.mimeType, data: processed.data });
         parts.push(
-          compressed.note === undefined
-            ? `${role}:\n[image: ${compressed.mimeType}]`
-            : `${role}:\n[image: ${compressed.mimeType}] ${compressed.note}`,
+          processed.note === undefined
+            ? `${role}:\n[image: ${processed.mimeType}]`
+            : `${role}:\n[image: ${processed.mimeType}] ${processed.note}`,
         );
       }
     } else if (content.type === "resource" && isRecord(content.resource)) {
@@ -371,39 +538,51 @@ export async function convertPromptResult(
         parts.push(`${role}:\n[Resource: ${uri}]\n${resource.text}`);
       } else if (
         typeof resource.blob === "string" &&
-        typeof resource.mimeType === "string" &&
-        resource.mimeType.toLowerCase().startsWith("image/")
+        (isDeclaredImageMime(typeof resource.mimeType === "string" ? resource.mimeType : undefined) ||
+          (isSniffableResourceMime(typeof resource.mimeType === "string" ? resource.mimeType : undefined) &&
+            sniffBlobImageMime(resource.blob) !== undefined))
       ) {
-        const omitted = checkMcpImage(resource.blob, resource.mimeType);
-        if (omitted !== undefined) {
+        const effectiveDeclared = typeof resource.mimeType === "string" ? resource.mimeType : "application/octet-stream";
+        const processed = await processMcpImage(resource.blob, effectiveDeclared, signal);
+        if (processed.kind === "omitted") {
           sanitized = true;
           sanitizedMessages.push({
             ...message,
             content: {
               type: "resource",
-              resource: { uri, mimeType: resource.mimeType, text: omitted },
+              resource: { uri, mimeType: effectiveDeclared, text: processed.text },
             },
           });
-          parts.push(`${role}:\n${omitted}`);
+          parts.push(`${role}:\n${processed.text}`);
+        } else if (processed.kind === "svg_text") {
+          sanitized = true;
+          const svgBlock = `[Image resource: ${uri} (${effectiveDeclared})]\n${processed.text}`;
+          sanitizedMessages.push({
+            ...message,
+            content: {
+              type: "resource",
+              resource: { uri, mimeType: effectiveDeclared, text: truncateMiddle(processed.text, MAX_MODEL_TOOL_TEXT) },
+            },
+          });
+          parts.push(`${role}:\n${svgBlock}`);
         } else {
-          const compressed = await compressImageBase64Async(resource.blob, resource.mimeType, { signal });
-          if (compressed.converted) {
+          if (processed.converted) {
             sanitized = true;
             sanitizedMessages.push({
               ...message,
               content: {
                 ...content,
-                resource: { ...resource, mimeType: compressed.mimeType, blob: compressed.data },
+                resource: { ...resource, mimeType: processed.mimeType, blob: processed.data },
               },
             });
           } else {
             sanitizedMessages.push(message);
           }
-          images.push({ mimeType: compressed.mimeType, data: compressed.data });
+          images.push({ mimeType: processed.mimeType, data: processed.data });
           parts.push(
-            compressed.note === undefined
-              ? `${role}:\n[image: ${compressed.mimeType}]`
-              : `${role}:\n[image: ${compressed.mimeType}] ${compressed.note}`,
+            processed.note === undefined
+              ? `${role}:\n[image: ${processed.mimeType}]`
+              : `${role}:\n[image: ${processed.mimeType}] ${processed.note}`,
           );
         }
       } else {

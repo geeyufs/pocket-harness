@@ -11,7 +11,10 @@ export const MAX_MODEL_TOOL_TEXT = 48_000;
 
 export const MAX_ACP_TEXT = 24_000;
 
-const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
+
+// Fits comfortably inside MAX_MCP_MESSAGE_CHARS (128 Mi chars) after 4/3 base64 expansion and JSON framing.
+export const MAX_MCP_RAW_IMAGE_BYTES = 64 * 1024 * 1024;
 
 // Leave room for several maximum-sized images while bounding a single message.
 export const MAX_MCP_MESSAGE_CHARS = 128 * 1024 * 1024;
@@ -30,8 +33,8 @@ export function checkMcpImage(data: string, mimeType: string): string | undefine
   }
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
   const bytes = Math.max(0, Math.floor((data.length * 3) / 4) - padding);
-  if (bytes > MAX_MCP_IMAGE_BYTES) {
-    return `[image omitted: ${mimeType} exceeds the ${MAX_MCP_IMAGE_BYTES} byte limit (${bytes} bytes)]`;
+  if (bytes > MAX_MCP_RAW_IMAGE_BYTES) {
+    return `[image omitted: ${mimeType} exceeds the ${MAX_MCP_RAW_IMAGE_BYTES} byte raw limit (${bytes} bytes)]`;
   }
   return undefined;
 }

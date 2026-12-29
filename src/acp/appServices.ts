@@ -30,6 +30,8 @@ export interface SuggestionServiceDeps {
   clientSupportsTokenUsage: () => boolean;
 }
 
+const MAX_SUGGESTION_TEXT_CHARS = 4_096;
+
 export function createSuggestionService(deps: SuggestionServiceDeps) {
   const suggestionJobs = new Map<string, AbortController>();
   const visibleSuggestions = new Set<string>();
@@ -64,7 +66,7 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
       sendPromptCacheKey: false,
       model: session.model,
       reasoningEffort: "off",
-      maxTokens: Math.min(sessionCfg.maxTokens ?? 160, 160),
+      maxTokens: sessionCfg.maxTokens,
       previousResponseId: undefined,
       responsesPreviousResponseId: false,
       extraBody: baseExtraBody,
@@ -90,17 +92,54 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
               : supportedEfforts.includes("low")
                 ? { ...baseRequestConfig, reasoningEffort: "low" }
                 : baseRequestConfig;
-          let result;
+          const runSuggestionRequest = async (requestConfig: HarnessConfig) => {
+            const streamController = new AbortController();
+            const onParentAbort = () => streamController.abort();
+            if (controller.signal.aborted) {
+              streamController.abort();
+            } else {
+              controller.signal.addEventListener("abort", onParentAbort, { once: true });
+            }
+            let streamedText = "";
+            let stoppedForLength = false;
+            try {
+              const res = await streamChatCompletion(
+                requestConfig,
+                messages,
+                [],
+                streamController.signal,
+                (delta) => {
+                  if (delta.type !== "text") return;
+                  streamedText += delta.text;
+                  if (streamedText.length > MAX_SUGGESTION_TEXT_CHARS) {
+                    stoppedForLength = true;
+                    streamController.abort();
+                  }
+                },
+              );
+              return { result: res, stoppedForLength };
+            } catch (error) {
+              if (stoppedForLength && !controller.signal.aborted) {
+                return { result: undefined, stoppedForLength: true };
+              }
+              throw error;
+            } finally {
+              controller.signal.removeEventListener("abort", onParentAbort);
+            }
+          };
+          let outcome;
           try {
-            result = await streamChatCompletion(primaryConfig, messages, [], controller.signal, () => {});
+            outcome = await runSuggestionRequest(primaryConfig);
           } catch (error) {
             if (controller.signal.aborted || primaryConfig === baseRequestConfig || !isReasoningParamRejection(error)) {
               throw error;
             }
             if (sessionCfg.sessionsLog) writeSessionsLog(sessionCfg.dataDir, `Prompt suggestion request rejected explicit reasoning setting; retrying without it: ${errorMessage(error)}`);
-            result = await streamChatCompletion(baseRequestConfig, messages, [], controller.signal, () => {});
+            outcome = await runSuggestionRequest(baseRequestConfig);
           }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || deps.sessions.get(session.id) !== session) return;
+          if (outcome.result === undefined) return;
+          const result = outcome.result;
           const usage = toTokenUsage(result.usage);
           if (sessionCfg.sessionsLog && result.usage !== undefined) {
             writeTokenLog(
@@ -131,6 +170,17 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
             });
           }
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || deps.sessions.get(session.id) !== session) return;
+          if (
+            outcome.stoppedForLength ||
+            result.toolCalls.length > 0 ||
+            result.refusal !== undefined ||
+            result.finishReason === "tool_calls" ||
+            result.finishReason === "function_call" ||
+            result.finishReason === "content_filter" ||
+            result.finishReason === "length"
+          ) {
+            return;
+          }
           let parsed: unknown;
           try { parsed = JSON.parse(result.content.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "")); }
           catch { return; }

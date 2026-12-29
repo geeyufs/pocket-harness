@@ -3220,10 +3220,12 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
     assert.equal(suggestionHeaders[1]["commandcode-session-id"], sessionId);
     assert.equal(suggestionCalls[0].prompt_cache_key, undefined);
     assert.equal(suggestionCalls[1].prompt_cache_key, undefined);
+    assert.equal(suggestionCalls[0].max_tokens, undefined);
     assert.equal(suggestionCalls[0].reasoning_effort, "none");
     assert.equal(suggestionCalls[0].reasoning, undefined);
     assert.equal(suggestionCalls[0].thinking, undefined);
     assert.equal(suggestionCalls[0].custom_field, "keep");
+    assert.equal(suggestionCalls[1].max_tokens, undefined);
     assert.equal(suggestionCalls[1].reasoning_effort, undefined);
     assert.equal(suggestionCalls[1].reasoning, undefined);
     assert.equal(suggestionCalls[1].thinking, undefined);
@@ -3240,6 +3242,114 @@ test("prompt suggestions strip reasoning overrides and fall back when none is re
     assert.equal(afterCalls[3].reasoning_effort, undefined);
   } finally {
     await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("prompt suggestions omit hardcoded output cap for thinking-only models and abort runaway text", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-think-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-sug-think-data-"));
+  const suggestionCalls = [];
+  let suggestionMode = "thinking";
+  let runawayAbortedResolve;
+  let runawayChunksSent = 0;
+  const runawayAborted = new Promise((resolve) => { runawayAbortedResolve = resolve; });
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        data: [{
+          id: "thinking-only-model",
+          name: "Thinking Only",
+          context_length: 65536,
+          supported_endpoints: ["/chat/completions"],
+          supported_reasoning_efforts: ["low", "medium", "high"],
+        }],
+      }));
+      return;
+    }
+    const body = await readRequestBody(request);
+    if (typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Predict up to three short")) {
+      suggestionCalls.push(body);
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (suggestionMode === "thinking") {
+        // Stream substantial reasoning (well above the visible-text guard) before returning JSON suggestions.
+        response.write(sse({ choices: [{ index: 0, delta: { reasoning_content: "think ".repeat(1_000) } }] }));
+        response.write(sse({ choices: [{ index: 0, delta: { content: '["Inspect metrics", "Add tests"]' } }] }));
+        response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+        finishStream(response);
+        return;
+      }
+      response.on("close", () => {
+        if (!response.writableFinished) runawayAbortedResolve();
+      });
+      for (let i = 0; i < 20; i++) {
+        if (response.destroyed || response.writableEnded) break;
+        runawayChunksSent += 1;
+        response.write(sse({ choices: [{ index: 0, delta: { content: "x".repeat(1_000) } }] }));
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      if (!response.destroyed && !response.writableEnded) {
+        response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+        finishStream(response);
+      }
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: "Done." } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    finishStream(response);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const client = connectInProcessAcp({
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: "sk-test",
+    model: "thinking-only-model",
+    apiStyle: "chat",
+    reasoningEffort: "high",
+    requestRetries: 0,
+    requestRetryDelayMs: 1,
+    requestTimeoutMs: 5000,
+    shellTimeoutMs: 5000,
+    maxSteps: 4,
+    dataDir,
+    extraBody: {},
+    chatExtraBody: {},
+    responsesExtraBody: {},
+  });
+  try {
+    const params = t3InitializeParams();
+    params.clientCapabilities.session.promptSuggestions = {};
+    await client.request("initialize", params);
+    const { sessionId } = await client.request("session/new", { cwd: workspace, mcpServers: [] });
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Hi" }] });
+    const update = await client.waitForNotification((entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0);
+    assert.deepEqual(update.params.update.suggestions.map((item) => item.prompt[0].text), ["Inspect metrics", "Add tests"]);
+    assert.equal(suggestionCalls.length, 1);
+    assert.equal(suggestionCalls[0].max_tokens, undefined);
+    assert.equal(suggestionCalls[0].reasoning_effort, "low");
+
+    suggestionMode = "runaway";
+    const startIdx = client.notifications.length;
+    await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Trigger runaway" }] });
+    await Promise.race([
+      runawayAborted,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Expected runaway suggestion stream to abort")), 3000)),
+    ]);
+    assert.ok(runawayChunksSent < 20, `expected early abort, sent ${runawayChunksSent} chunks`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(suggestionCalls.length, 2);
+    assert.equal(
+      client.notifications.slice(startIdx).some(
+        (entry) => entry.params?.update?.sessionUpdate === "prompt_suggestions_update" && entry.params.update.suggestions.length > 0,
+      ),
+      false,
+    );
+  } finally {
+    await client.close();
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

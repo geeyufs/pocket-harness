@@ -530,15 +530,12 @@ export class AutoCompactionManager {
     }
     let pruned = false;
     if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
-      const protectTokens = Math.min(
-        PRUNE_PROTECT_TOKENS,
-        Math.max(1_000, Math.floor(policy.windowSize * 0.05)),
-      );
+      const protectTokens = Math.max(1_000, policy.keepRecentTokens);
       const pruneHeadroom = Math.min(
         Math.max(PRUNE_HEADROOM_MIN_TOKENS, Math.floor(policy.windowSize * PRUNE_HEADROOM_SHARE)),
         Math.floor(policy.threshold * 0.25),
       );
-      const pruneTarget = Math.max(protectTokens, policy.threshold - pruneHeadroom);
+      const pruneTarget = Math.max(1_000, policy.threshold - pruneHeadroom);
       pruned = this.rt.compaction.pruneOldToolOutputs(session, pruneTarget, tools, {
         protectTokens,
         minSavingsTokens: PRUNE_MIN_SAVING_TOKENS,

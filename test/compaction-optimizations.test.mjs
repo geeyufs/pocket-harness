@@ -1755,6 +1755,39 @@ test("autoCompactIfNeeded fallback pruning clears a headroom chunk instead of st
       (m) => m.role === "tool" && typeof m.content === "string" && m.content.startsWith("[Earlier tool output omitted"),
     ).length;
     assert.ok(prunedCount >= 3, `expected a multi-output headroom sweep, pruned ${prunedCount}`);
+
+    // On a 1M window, fallback pruning protects the full 62,500-token keepRecentTokens window (not capped at 40k).
+    const largeConfig = { ...config, contextWindow: 1_000_000 };
+    const largeCore = new HarnessCore(largeConfig, new SessionStore(dataDir, { snapshotFsync: false }));
+    const largeSession = await largeCore.newSession(workspace, [], undefined, { persist: false, config: largeConfig });
+    // 20 exchanges * ~45k tokens each = ~900k tokens (> 850k threshold).
+    // The last 2 tool outputs total ~90k tokens (first ~45k < 62.5k, second crosses 62.5k), so BOTH must stay protected!
+    largeSession.messages = [
+      { role: "user", content: "Huge turn" },
+      ...Array.from({ length: 20 }, (_, i) => exchange(`m${i}`, 180_000)).flat(),
+    ];
+    largeCore.rt.autoCompaction.compactActiveTurn = async () => false;
+    await largeCore.rt.autoCompaction.autoCompactIfNeeded(largeSession, host, new AbortController().signal, largeConfig, []);
+    const largeTools = largeSession.messages.filter((m) => m.role === "tool");
+    assert.ok(!largeTools.at(-1).content.startsWith("[Earlier tool output omitted"), "newest tool output must stay protected");
+    assert.ok(!largeTools.at(-2).content.startsWith("[Earlier tool output omitted"), "second newest output (inside 62.5k keepRecentTokens) must stay protected");
+    assert.ok(largeTools.at(-3).content.startsWith("[Earlier tool output omitted"), "older output outside 62.5k should be pruned");
+
+    // Even when keepRecentTokens exceeds policy.threshold (e.g. 90% on 1M window vs 850k threshold),
+    // fallback pruning still respects keepRecentTokens instead of capping protection at threshold.
+    const highKeepConfig = { ...largeConfig, keepRecentTokens: "90%" };
+    const highKeepCore = new HarnessCore(highKeepConfig, new SessionStore(dataDir, { snapshotFsync: false }));
+    const highKeepSession = await highKeepCore.newSession(workspace, [], undefined, { persist: false, config: highKeepConfig });
+    highKeepSession.messages = [
+      { role: "user", content: "Huge turn" },
+      ...Array.from({ length: 20 }, (_, i) => exchange(`h${i}`, 180_000)).flat(),
+    ];
+    highKeepCore.rt.autoCompaction.compactActiveTurn = async () => false;
+    await highKeepCore.rt.autoCompaction.autoCompactIfNeeded(highKeepSession, host, new AbortController().signal, highKeepConfig, []);
+    const highKeepPruned = highKeepSession.messages.filter(
+      (m) => m.role === "tool" && typeof m.content === "string" && m.content.startsWith("[Earlier tool output omitted"),
+    ).length;
+    assert.equal(highKeepPruned, 0, "all outputs inside 900k keepRecentTokens must stay protected");
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

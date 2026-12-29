@@ -693,7 +693,222 @@ test("aborting a prompt with an attached image returns cancelled instead of thro
   }
 });
 
-test("cancelling 413 recompression rolls back tool image pruning in memory and storage", async (t) => {
+test("failed 413 retries preserve the original image for a later prompt", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-failed-413-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-failed-413-data-"));
+  const store = new SessionStore(dataDir, { snapshotFsync: false });
+  const attempts = [];
+  let outcome;
+  let sessionId;
+  const server = http.createServer(async (request, response) => {
+    const { body } = await readRawRequest(request);
+    const image = body.messages.flatMap((message) =>
+      Array.isArray(message.content) ? message.content : [],
+    ).find((part) => part.type === "image_url")?.image_url.url;
+    const attempt = { image };
+    attempts.push(attempt);
+    if (outcome === "success" || (outcome === "stop during usage reporting" && image === undefined)) {
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.write(sse({ choices: [{ delta: { content: "Got it." }, finish_reason: "stop" }] }));
+      response.write(sse({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 3, total_tokens: 43 } }));
+      response.end("data: [DONE]\n\n");
+      return;
+    }
+    if (image === undefined) {
+      attempt.saved = await store.loadAsync(sessionId);
+      if (outcome === "interrupted stream") {
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.end(sse({ choices: [{ delta: { content: "Partial reply." } }] }));
+        return;
+      }
+    }
+    response.writeHead(413, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "Payload too large" } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat" });
+  const core = new HarnessCore(config, store);
+  const host = { emit: async () => {}, requestPermission: async () => "allow" };
+  const uploadedImage = makePngBuffer(1, 1, () => [255, 255, 255, 255]).toString("base64");
+  for (const failure of ["terminal 413", "interrupted stream"]) {
+    outcome = failure;
+    attempts.length = 0;
+    const session = await core.newSession(workspace);
+    sessionId = session.id;
+    await assert.rejects(core.prompt(session, {
+      text: "Explain this screenshot",
+      images: [{ mimeType: "image/png", data: uploadedImage }],
+    }, host, AbortSignal.timeout(5000)), failure === "terminal 413" ? /413/ : /ended|incomplete/i);
+    const originalUrl = attempts[0].image;
+    assert.match(originalUrl, /^data:image\//);
+    const reduced = attempts.at(-1);
+    assert.equal(reduced.image, undefined, "the provider must have received a retry without the image");
+    const saved = await store.loadAsync(sessionId);
+    for (const state of [reduced.saved, session, saved]) {
+      const image = state.messages[0].content.find((part) => part.type === "image");
+      assert.ok(image, "the original image must stay in active history");
+      assert.equal(`data:${image.mimeType};base64,${image.data}`, originalUrl);
+      assert.equal(state.learnedRequestByteLimit, undefined);
+      assert.deepEqual(state.archivedMessages ?? [], []);
+    }
+    if (failure === "interrupted stream") {
+      assert.equal(saved.messages.at(-1).content, "Partial reply.");
+    }
+    outcome = "success";
+    const reloaded = await core.loadSessionAsync(sessionId);
+    assert.equal(await core.prompt(reloaded, { text: "Try again" }, host, AbortSignal.timeout(5000)), "end_turn");
+    assert.equal(attempts.at(-1).image, originalUrl);
+  }
+
+  await t.test("stopping after a completed 413 retry clears the previous prompt measurement", async () => {
+    outcome = "success";
+    const session = await core.newSession(workspace);
+    sessionId = session.id;
+    assert.equal(await core.prompt(session, { text: "Hello" }, host, AbortSignal.timeout(5000)), "end_turn");
+    assert.equal(session.providerPromptTokens, 40);
+    assert.equal(session.providerPromptMessageCount, 1);
+
+    outcome = "stop during usage reporting";
+    attempts.length = 0;
+    const controller = new AbortController();
+    const result = await core.prompt(session, {
+      text: "Explain this screenshot",
+      images: [{ mimeType: "image/png", data: uploadedImage }],
+    }, {
+      ...host,
+      async emit(event) {
+        if (event.type === "token_usage") controller.abort();
+      },
+    }, AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+    assert.equal(result, "cancelled");
+    assert.match(attempts[0].image, /^data:image\//);
+    assert.equal(attempts.at(-1).image, undefined);
+    const saved = await store.loadAsync(sessionId);
+    assert.ok(saved.archivedMessages.some((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === "image"),
+    ));
+    assert.equal(saved.providerPromptTokens, undefined);
+    assert.equal(saved.providerPromptMessageCount, undefined);
+  });
+});
+
+test("413 followed by context overflow only saves compaction after a completed reply", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-413-overflow-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-413-overflow-data-"));
+  const store = new SessionStore(dataDir, { snapshotFsync: false });
+  const summary = "The user shared a screenshot during the first turn.";
+  const mainCalls = [];
+  let stateDuringFinalRequest;
+  let sessionId;
+  let finalOutcome;
+  let controller;
+  const server = http.createServer(async (request, response) => {
+    const { body } = await readRawRequest(request);
+    let reply = "First turn complete.";
+    if (body.tools === undefined) {
+      reply = summary;
+    } else {
+      mainCalls.push(body);
+      if (mainCalls.length === 2) {
+        response.writeHead(413, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { message: "Payload too large" } }));
+        return;
+      }
+      if (mainCalls.length === 3) {
+        response.writeHead(400, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { code: "context_length_exceeded", message: "maximum context length exceeded" } }));
+        return;
+      }
+      if (mainCalls.length === 4) {
+        stateDuringFinalRequest = await store.loadAsync(sessionId);
+        if (finalOutcome === "cancelled") {
+          controller.abort();
+          return;
+        }
+        if (finalOutcome === "failed") {
+          response.writeHead(500, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: { message: "Final request failed" } }));
+          return;
+        }
+        reply = "Recovered reply.";
+      }
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: reply }, finish_reason: "stop" }] }));
+    response.write(sse({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, { apiStyle: "chat" });
+  const core = new HarnessCore(config, store);
+  const image = { mimeType: "image/png", data: makePngBuffer(1, 1, () => [255, 255, 255, 255]).toString("base64") };
+  const imageParts = (messages) => messages.flatMap((message) =>
+    Array.isArray(message.content) ? message.content.filter((part) => part.type === "image") : [],
+  );
+  for (const outcome of ["failed", "cancelled", "end_turn"]) {
+    await t.test(outcome, async () => {
+      mainCalls.length = 0;
+      stateDuringFinalRequest = undefined;
+      finalOutcome = outcome;
+      controller = new AbortController();
+      const session = await core.newSession(workspace);
+      sessionId = session.id;
+      const events = [];
+      const host = { emit: async (event) => events.push(event), requestPermission: async () => "allow" };
+      await core.prompt(session, { text: "Here is a screenshot", images: [image] }, host, AbortSignal.timeout(5000));
+      const originalImage = imageParts(session.messages)[0];
+      assert.ok(originalImage);
+      const prompt = core.prompt(session, { text: "Describe what happened" }, host,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]));
+      if (outcome === "failed") await assert.rejects(prompt, /Final request failed/);
+      else assert.equal(await prompt, outcome);
+
+      assert.equal(mainCalls.length, 4);
+      assert.match(mainCalls[3].messages[0].content, new RegExp(summary));
+      assert.deepEqual(imageParts(stateDuringFinalRequest.messages), [originalImage]);
+      assert.equal(stateDuringFinalRequest.historySummary, undefined);
+      assert.deepEqual(stateDuringFinalRequest.archivedMessages ?? [], []);
+      const saved = await store.loadAsync(sessionId);
+      assert.equal(saved.tokenUsage.totalTokens, outcome === "end_turn" ? 36 : 24);
+      const completedCompactions = events.filter((event) => event.type === "compaction_completed");
+      if (outcome === "end_turn") {
+        assert.equal(completedCompactions.length, 1);
+        assert.equal(saved.historySummary, summary);
+        assert.equal(saved.lastCompaction.trigger, "overflow");
+        assert.ok(saved.learnedRequestByteLimit > 0);
+        assert.ok(imageParts(saved.archivedMessages).some((part) =>
+          part.data === originalImage.data && part.mimeType === originalImage.mimeType,
+        ));
+        assert.deepEqual(saved.messages, [
+          { role: "user", content: "Describe what happened" },
+          { role: "assistant", content: "Recovered reply." },
+        ]);
+      } else {
+        assert.equal(completedCompactions.length, 0);
+        for (const state of [session, saved]) {
+          assert.equal(state.historySummary, undefined);
+          assert.equal(state.learnedRequestByteLimit, undefined);
+          assert.deepEqual(state.archivedMessages ?? [], []);
+          assert.deepEqual(imageParts(state.messages), [originalImage]);
+        }
+      }
+    });
+  }
+});
+
+test("cancelling 413 recompression leaves tool images intact in memory and storage", async (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-abort-413-ws-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-abort-413-data-"));
   const server = http.createServer(async (request, response) => {
@@ -719,10 +934,11 @@ test("cancelling 413 recompression rolls back tool image pruning in memory and s
     session.messages.push({ role: "user", content: "Take two shots" }, ...shots, { role: "assistant", content: "Captured both." });
     const controller = new AbortController();
     const recompress = core.rt.compaction.recompressImagesForPayloadLimit.bind(core.rt.compaction);
-    const mock = t.mock.method(core.rt.compaction, "recompressImagesForPayloadLimit", (...args) => {
-      assert.equal(session.messages[1].content[0].text, "[This image was dropped because of size limits.]");
+    const mock = t.mock.method(core.rt.compaction, "recompressImagesForPayloadLimit", (retrySession, ...args) => {
+      assert.equal(retrySession.messages[1].content[0].text, "[This image was dropped because of size limits.]");
+      assert.deepEqual(session.messages.slice(1, 3), shots);
       controller.abort();
-      return recompress(...args);
+      return recompress(retrySession, ...args);
     });
     const host = { emit: async () => {}, requestPermission: async () => "allow" };
 

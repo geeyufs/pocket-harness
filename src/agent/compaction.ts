@@ -510,13 +510,13 @@ export class CompactionManager {
                   code: "compaction_transcript_unavailable",
                 });
               }
-              if (attachments.length > 0 && attachment === undefined && transcript.level === "omitted") {
+              if (
+                attachment === undefined &&
+                (transcript.level === "omitted" || (transcript.level === "user_only" && transcript.text.length === 0))
+              ) {
                 throw new LlmError("The conversation is too large to summarize safely with this model.", {
                   code: "compaction_transcript_unavailable",
                 });
-              }
-              if (attachments.length === 0 && transcript.level === "omitted" && transcriptOverflow !== undefined) {
-                throw transcriptOverflow;
               }
               const compactionConfig: HarnessConfig = {
                 ...requestConfig,
@@ -693,9 +693,12 @@ export class CompactionManager {
                   continue;
                 }
               }
-              if (isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError) ||
-                  (activeRequest !== undefined && error instanceof LlmError && error.code === "compaction_transcript_unavailable")) {
-                lastError = error;
+              const transcriptUnavailable =
+                error instanceof LlmError && error.code === "compaction_transcript_unavailable";
+              if (transcriptUnavailable || isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
+                lastError = transcriptUnavailable && attachments.length === 0
+                  ? (transcriptOverflow ?? error)
+                  : error;
                 host.debug?.(
                   `Compaction model "${candidate}" could not process the request; trying the next candidate.`,
                 );

@@ -15,8 +15,8 @@ import {
 import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
 import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
-import type { AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
-import { attachTrailingLiveStateFallback, beginCompactionTransaction, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import type { AgentEvent, AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
+import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
 import type { AgentSession } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -143,6 +143,9 @@ export class PromptRunner {
         const stepId = newId("msg");
         const thoughtId = newId("thought");
         let result: LlmResult | undefined;
+        let payloadRetry: AgentSession | undefined;
+        let payloadRetryOriginalMessageCount = 0;
+        const deferredCompactionEvents: AgentEvent[] = [];
         let payloadSizeRecoveries = 0;
         let userImageOmissions = 0;
         let overflowRecoveries = 0;
@@ -160,12 +163,14 @@ export class PromptRunner {
         let committedLiveState: string | undefined;
         let partialReply: { messageIndex: number; transcriptIndex: number } | undefined;
         while (result === undefined) {
-          this.rt.context.repairSessionHistory(session);
-          const preparationStarted = performance.now();
-          await this.rt.autoCompaction.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
-          if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
+          if (payloadRetry === undefined) {
+            this.rt.context.repairSessionHistory(session);
+            const preparationStarted = performance.now();
+            await this.rt.autoCompaction.autoCompactIfNeeded(session, host, signal, requestConfig, tools);
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: context preparation session=${session.id} duration_ms=${Math.round(performance.now() - preparationStarted)}`);
+          }
           throwIfAborted(signal);
-          if (requestConfig.liveInstructionUpdates === true) {
+          if (payloadRetry === undefined && requestConfig.liveInstructionUpdates === true) {
             const remoteUrls = (requestConfig.instructions ?? [])
               .map((entry) => entry.trim())
               .filter(isInstructionUrl);
@@ -281,15 +286,19 @@ export class PromptRunner {
               }
             }
           }
-          const summaryCtx = this.rt.context.summaryContext(session);
-          localRequestTokens = this.rt.context.localContextTokens(session, tools, summaryCtx);
+          const requestSession = payloadRetry ?? session;
+          const summaryCtx = this.rt.context.summaryContext(requestSession);
+          localRequestTokens = this.rt.context.localContextTokens(requestSession, tools, summaryCtx);
+          const providerResponseState = session.providerResponseState === undefined
+            ? undefined
+            : requestSession.providerResponseState;
           const useResponsesChain =
             shouldUseResponsesChaining(requestConfig) &&
             session.responsesChainingDisabled !== true &&
-            session.providerResponseState !== undefined;
+            providerResponseState !== undefined;
           const messagesForRequest = useResponsesChain
-            ? session.messages.slice(session.providerResponseState!.nextInputIndex)
-            : session.messages;
+            ? requestSession.messages.slice(providerResponseState.nextInputIndex)
+            : requestSession.messages;
           const hasExplicitInclude = Object.hasOwn(requestConfig.extraBody ?? {}, "include");
           const sendAutoReasoningInclude =
             (requestConfig.apiStyle ?? "chat") === "responses" &&
@@ -307,7 +316,7 @@ export class PromptRunner {
           const baseCallConfig: HarnessConfig = useResponsesChain
             ? {
                 ...requestConfig,
-                previousResponseId: session.providerResponseState!.responseId,
+                previousResponseId: providerResponseState.responseId,
               }
             : session.responsesChainingDisabled === true || chainFallbackUsed
               ? {
@@ -323,7 +332,7 @@ export class PromptRunner {
             sendAutoPromptCacheKey || hasExplicitPromptCacheKey
               ? includeCallConfig
               : { ...includeCallConfig, sendPromptCacheKey: false };
-          const compactionLiveState = formatPostCompactionLiveState(session.historySummary, summaryCtx);
+          const compactionLiveState = formatPostCompactionLiveState(requestSession.historySummary, summaryCtx);
           const unreadNotices = [
             this.rt.subagentState.formatUnreadSubagentNotice(session, summaryCtx.subagents),
             this.rt.subagentState.formatUnreadJobNotice(summaryCtx.jobs),
@@ -336,7 +345,7 @@ export class PromptRunner {
               ? `${baseLiveState}\n\n${accessModeLiveState}`
               : baseLiveState ?? accessModeLiveState;
           const previousLiveState = useResponsesChain
-            ? session.providerResponseState?.lastSentLiveState
+            ? providerResponseState.lastSentLiveState
             : undefined;
           const needLiveState =
             liveState !== undefined && (!useResponsesChain || liveState !== previousLiveState);
@@ -345,8 +354,8 @@ export class PromptRunner {
           const attachLiveStateToTail =
             needLiveState && session.trailingSystemDisabled === true;
           const openingSystem = withConversationSummary(
-            session.systemPrompt,
-            session.historySummary,
+            requestSession.systemPrompt,
+            requestSession.historySummary,
             summaryCtx.compaction,
           );
           const requestMessages = attachLiveStateToTail
@@ -394,6 +403,29 @@ export class PromptRunner {
               firstTitle = undefined;
             }
             result = await completion;
+            if (payloadRetry !== undefined) {
+              // Overflow recovery can shorten the history. Rebase the live reply onto the new prefix.
+              session.messages = [
+                ...payloadRetry.messages,
+                ...session.messages.slice(payloadRetryOriginalMessageCount),
+              ];
+              if (partialReply !== undefined) {
+                partialReply.messageIndex += payloadRetry.messages.length - payloadRetryOriginalMessageCount;
+              }
+              session.archivedMessages = payloadRetry.archivedMessages;
+              session.learnedRequestByteLimit = payloadRetry.learnedRequestByteLimit;
+              session.historySummary = payloadRetry.historySummary;
+              session.lastCompaction = payloadRetry.lastCompaction;
+              session.compactionOutputCap = payloadRetry.compactionOutputCap;
+              session.ambientInstructions = payloadRetry.ambientInstructions;
+              session.instructionPaths = payloadRetry.instructionPaths;
+              session.loadedNestedInstructions = payloadRetry.loadedNestedInstructions;
+              session.discoveredSkills = payloadRetry.discoveredSkills;
+              this.rt.context.clearProviderMeasurement(session, {
+                preserveResponseChain: providerResponseState !== undefined,
+              });
+              this.rt.compaction.resetPrecompute(session, true);
+            }
             committedLiveState =
               sendTrailingLiveState || attachLiveStateToTail ? liveState : previousLiveState;
             if (chainFallbackWasGeneric) {
@@ -557,13 +589,24 @@ export class PromptRunner {
               partialReply === undefined &&
               (payloadSizeRecoveries < 3 || userImageOmissions < 3)
             ) {
+              // Keep tentative reductions away from the live session and any concurrent saves.
+              const reducedSession: AgentSession = payloadRetry ?? {
+                ...session,
+                messages: [...session.messages],
+                archivedMessages: [...session.archivedMessages],
+                automaticCompactionAttempts: session.automaticCompactionAttempts && new Map(
+                  [...session.automaticCompactionAttempts].map(([length, attempt]) => [length, { ...attempt }]),
+                ),
+                precomputedCompaction: undefined,
+                precomputeInFlight: undefined,
+              };
               const chainSliceOptions = {
-                minMessageIndex: useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
+                minMessageIndex: useResponsesChain ? providerResponseState.nextInputIndex : 0,
                 requestConfig,
                 respectChaining: useResponsesChain,
               };
               const estimateActiveBytes = () =>
-                this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+                this.rt.context.estimatedRequestBytes(reducedSession, tools, undefined, {
                   requestConfig,
                   respectChaining: useResponsesChain,
                 });
@@ -571,7 +614,7 @@ export class PromptRunner {
               const learnedLimit = Math.max(
                 MIN_LEARNED_REQUEST_BYTES,
                 Math.min(
-                  session.learnedRequestByteLimit ?? Number.POSITIVE_INFINITY,
+                  reducedSession.learnedRequestByteLimit ?? Number.POSITIVE_INFINITY,
                   Math.floor(currentBytes * 0.85),
                 ),
               );
@@ -579,76 +622,61 @@ export class PromptRunner {
                 1,
                 Math.floor(Math.min(currentBytes, learnedLimit) * REQUEST_BYTES_HYSTERESIS_RATIO),
               );
-              const transaction = beginCompactionTransaction(session, host);
               const sendsImages = modelSupportsImages(modelCallConfig, sentRequestModel(modelCallConfig)) !== false;
-              let usedAfterPrune: number | undefined;
-              try {
-                let prunedForSize = false;
-                let recompressedForSize = false;
-                if (payloadSizeRecoveries < 3) {
-                  if (sendsImages) {
-                    const prunedOldImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
-                      protectLatestToolImageMessages: 1,
-                      ...chainSliceOptions,
-                    });
-                    prunedForSize = prunedOldImages.changed;
-                    if (estimateActiveBytes() > learnedLimit) {
-                      const recompressed = await this.rt.compaction.recompressImagesForPayloadLimit(
-                        session,
-                        targetBytes,
-                        tools,
-                        signal,
-                        chainSliceOptions,
-                      );
-                      recompressedForSize = recompressed.changed;
-                      if (recompressedForSize) prunedForSize = true;
-                    }
-                  }
-                  if (estimateActiveBytes() > learnedLimit) {
-                    const prunedOutputs = this.rt.compaction.pruneOldToolOutputsByBytes(session, targetBytes, tools, chainSliceOptions);
-                    if (prunedOutputs.changed) prunedForSize = true;
-                  }
-                  if (sendsImages && !recompressedForSize && estimateActiveBytes() > learnedLimit) {
-                    const prunedLatestImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
-                      protectLatestToolImageMessages: 0,
-                      ...chainSliceOptions,
-                    });
-                    if (prunedLatestImages.changed) prunedForSize = true;
-                  }
-                }
-                if (
-                  sendsImages &&
-                  userImageOmissions < 3 &&
-                  !recompressedForSize &&
-                  (!prunedForSize || estimateActiveBytes() > learnedLimit || payloadSizeRecoveries >= 3) &&
-                  this.rt.compaction.pruneOldestUserImageMessageForPayloadLimit(session, targetBytes, tools, chainSliceOptions)
-                ) {
-                  userImageOmissions += 1;
-                  prunedForSize = true;
-                }
-                throwIfAborted(signal);
-                if (prunedForSize) {
-                  session.learnedRequestByteLimit = learnedLimit;
-                  this.rt.context.clearProviderMeasurement(session, {
-                    preserveResponseChain: chainSliceOptions.minMessageIndex > 0,
+              let prunedForSize = false;
+              let recompressedForSize = false;
+              if (payloadSizeRecoveries < 3) {
+                if (sendsImages) {
+                  const prunedOldImages = this.rt.compaction.pruneOldToolImages(reducedSession, targetBytes, tools, {
+                    protectLatestToolImageMessages: 1,
+                    ...chainSliceOptions,
                   });
-                  usedAfterPrune = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
-                  session.contextUsedTokens = usedAfterPrune;
-                  await this.rt.core.persistSessionAsync(session, host);
+                  prunedForSize = prunedOldImages.changed;
+                  if (estimateActiveBytes() > learnedLimit) {
+                    const recompressed = await this.rt.compaction.recompressImagesForPayloadLimit(
+                      reducedSession,
+                      targetBytes,
+                      tools,
+                      signal,
+                      chainSliceOptions,
+                    );
+                    recompressedForSize = recompressed.changed;
+                    if (recompressedForSize) prunedForSize = true;
+                  }
                 }
-              } catch (recoveryError) {
-                await transaction.rollback(recoveryError);
-                throw recoveryError;
+                if (estimateActiveBytes() > learnedLimit) {
+                  const prunedOutputs = this.rt.compaction.pruneOldToolOutputsByBytes(reducedSession, targetBytes, tools, chainSliceOptions);
+                  if (prunedOutputs.changed) prunedForSize = true;
+                }
+                if (sendsImages && !recompressedForSize && estimateActiveBytes() > learnedLimit) {
+                  const prunedLatestImages = this.rt.compaction.pruneOldToolImages(reducedSession, targetBytes, tools, {
+                    protectLatestToolImageMessages: 0,
+                    ...chainSliceOptions,
+                  });
+                  if (prunedLatestImages.changed) prunedForSize = true;
+                }
               }
-              if (usedAfterPrune !== undefined) {
+              if (
+                sendsImages &&
+                userImageOmissions < 3 &&
+                !recompressedForSize &&
+                (!prunedForSize || estimateActiveBytes() > learnedLimit || payloadSizeRecoveries >= 3) &&
+                this.rt.compaction.pruneOldestUserImageMessageForPayloadLimit(reducedSession, targetBytes, tools, chainSliceOptions)
+              ) {
+                userImageOmissions += 1;
+                prunedForSize = true;
+              }
+              throwIfAborted(signal);
+              if (prunedForSize) {
+                reducedSession.learnedRequestByteLimit = learnedLimit;
+                if (payloadRetry === undefined) payloadRetryOriginalMessageCount = session.messages.length;
+                payloadRetry = reducedSession;
                 payloadSizeRecoveries += 1;
                 host.debug?.(
-                  `Model rejected request with HTTP 413; reduced request payload (learned byte cap ~${Math.round(learnedLimit / 1024)} KB) and retrying without compaction.`,
+                  `Model rejected request with HTTP 413; retrying with a reduced payload (target byte cap ~${Math.round(learnedLimit / 1024)} KB).`,
                 );
-                await this.rt.context.emitUsage(host, session, usedAfterPrune);
                 continue;
               }
-              await transaction.rollback(error);
             }
             // A 413 can come from a request size limit before the model sees the prompt.
             if (payloadTooLarge || partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
@@ -656,16 +684,31 @@ export class PromptRunner {
             host.debug?.(
               `Model reported context overflow; forcing compaction and retrying once: ${errorMessage(error)}`,
             );
-            this.rt.context.clearProviderMeasurement(session);
-            const policy = this.rt.context.compactionSettings(session);
+            const recoveryHost: AgentHost = payloadRetry === undefined ? host : {
+              debug: (message) => host.debug?.(message),
+              requestPermission: (request, permissionSignal) => host.requestPermission(request, permissionSignal),
+              emit: async (event) => {
+                if (event.type === "compaction_started" || event.type === "compaction_summary_delta" ||
+                    event.type === "compaction_completed" || event.type === "compaction_failed") {
+                  deferredCompactionEvents.push(event);
+                  return;
+                }
+                // The summarizer incurred usage even if the final model retry fails.
+                if (event.type === "token_usage") this.rt.context.recordTokenUsage(session, event.usage);
+                await host.emit(event);
+              },
+            };
+            this.rt.context.clearProviderMeasurement(requestSession);
+            const policy = this.rt.context.compactionSettings(requestSession);
             const target = Math.max(256, Math.floor(policy.windowSize * 0.6));
             const reduced = await this.rt.autoCompaction.forceReduceContext(
-              session,
-              host,
+              requestSession,
+              recoveryHost,
               signal,
               requestConfig,
               tools,
               target,
+              { deferCommit: payloadRetry !== undefined },
             );
             if (!reduced) throw error;
           }
@@ -673,6 +716,7 @@ export class PromptRunner {
         if (result === undefined) {
           break;
         }
+        for (const event of deferredCompactionEvents) await host.emit(event);
         stepNumber += 1;
         if (requestConfig.sessionsLog && result.usage !== undefined) {
           writeTokenLog(

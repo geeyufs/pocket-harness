@@ -627,6 +627,7 @@ export class AutoCompactionManager {
     requestConfig: HarnessConfig,
     tools: readonly ToolDefinition[],
     targetTokens: number,
+    options: { deferCommit?: boolean } = {},
   ): Promise<boolean> {
     const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: true });
     if (policy.budgetWarning !== undefined) {
@@ -771,8 +772,8 @@ export class AutoCompactionManager {
       throw error;
     }
     let usedAfterRecovery: number | undefined;
-    if (changed) {
-      this.rt.context.clearProviderMeasurement(session);
+    if (changed) this.rt.context.clearProviderMeasurement(session);
+    if (changed && options.deferCommit !== true) {
       usedAfterRecovery = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterRecovery;
       try {
@@ -783,8 +784,8 @@ export class AutoCompactionManager {
       }
     }
     await transaction.publish();
-    if (changed) {
-      await this.rt.context.emitUsage(host, session, usedAfterRecovery!);
+    if (usedAfterRecovery !== undefined) {
+      await this.rt.context.emitUsage(host, session, usedAfterRecovery);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
     return changed && this.rt.context.estimatedContextTokens(session, tools) < policy.windowSize;

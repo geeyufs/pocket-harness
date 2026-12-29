@@ -434,6 +434,17 @@ export function serializeTranscriptLevel(
         parts.push(`Tool attachment:\n${attachmentText}`);
         continue;
       }
+      if (level === "user_only") {
+        // Media labels and image compression notes cannot stand in for a user request.
+        const hasUserText = Array.isArray(message.content)
+          ? message.content.some((part) =>
+              part.type === "text" &&
+              part.text.trim().length > 0 &&
+              !(imageCount > 0 && part.text.startsWith("[Image note: ")),
+            )
+          : textContent.trim().length > 0;
+        if (!hasUserText) continue;
+      }
       const text =
         level === "user_only"
           ? truncateMiddle(withImageNote, TRANSCRIPT_CLIP_CHARS)

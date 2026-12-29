@@ -498,6 +498,82 @@ test("compaction falls back to the next candidate when a configured model is una
   }
 });
 
+test("manual compaction preserves history when no candidate can receive the transcript", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cfit-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-cfit-data-"));
+  const model = await startCompactionAwareModel();
+  t.after(async () => {
+    await model.close();
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const store = new SessionStore(dataDir);
+  const config = makeConfig({
+    baseUrl: model.baseUrl,
+    dataDir,
+    compactionModel: ["small/model"],
+    modelCatalog: { "small/model": { contextLength: 4096, maxOutputTokens: 256 } },
+    keepRecentTokens: 0,
+    summaryMaxTokens: 128,
+  });
+  const history = Array.from({ length: 24 }, (_, index) => [
+    { role: "user", content: `User constraint ${index}. ${"Keep this condition. ".repeat(160)}` },
+    { role: "assistant", content: "Understood." },
+  ]).flat();
+  const priorSummary = "Preserve the earlier user approval.";
+  const archive = [{ role: "assistant", content: "Already archived." }];
+  const core = new HarnessCore(config, store);
+
+  const imageHistory = [
+    { role: "user", content: [
+      { type: "image", mimeType: "image/jpeg", data: "AAAA" },
+      { type: "text", text: "[Image note: converted PNG to JPEG.]" },
+    ] },
+    { role: "assistant", content: `The image shows ${"many unique details. ".repeat(1000)}` },
+  ];
+  for (const source of [history, imageHistory]) {
+    const session = await prepareSession(core, { workspace });
+    session.messages = structuredClone(source);
+    session.historySummary = priorSummary;
+    session.archivedMessages = structuredClone(archive);
+    await core.persistSessionAsync(session);
+
+    const events = [];
+    await assert.rejects(
+      core.prompt(session, { text: "/compact" }, makeHost(events), AbortSignal.timeout(5000)),
+      /too large to summarize safely/,
+    );
+    assert.equal(model.summarizerCalls.length, 0);
+    assert.deepEqual(
+      events.filter((event) => event.type.startsWith("compaction_")).map((event) => event.type),
+      ["compaction_started", "compaction_failed"],
+    );
+    for (const state of [session, await store.loadAsync(session.id)]) {
+      assert.deepEqual(state.messages, source);
+      assert.deepEqual(state.archivedMessages, archive);
+      assert.equal(state.historySummary, priorSummary);
+    }
+  }
+
+  const fallbackCore = new HarnessCore({
+    ...config,
+    compactionModel: ["small/model", "larger/model"],
+    modelCatalog: { ...config.modelCatalog, "larger/model": { contextLength: 100_000 } },
+  }, store);
+  const fallbackSession = await prepareSession(fallbackCore, { workspace });
+  fallbackSession.messages = structuredClone(history);
+  const stop = await fallbackCore.prompt(
+    fallbackSession, { text: "/compact" }, makeHost([]), AbortSignal.timeout(5000),
+  );
+  assert.equal(stop, "end_turn");
+  assert.deepEqual(model.summarizerCalls.map((call) => call.model), ["larger/model"]);
+  const submittedTranscript = model.summarizerCalls[0].messages.at(-1).content;
+  assert.match(submittedTranscript, /User constraint 0[.]/);
+  assert.match(submittedTranscript, /User constraint 23[.]/);
+  assert.equal(fallbackSession.historySummary, "COMPACT SUMMARY");
+  assert.deepEqual(fallbackSession.archivedMessages, history);
+});
+
 test("compaction output cap is remembered per compaction model and cleared on active model switch", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-ccap-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-ccap-data-"));

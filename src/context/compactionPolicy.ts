@@ -28,6 +28,10 @@ export const DEFAULT_RESERVE_SHARE = 0.15;
 
 export const DEFAULT_KEEP_SHARE = 1 / 16;
 
+export const DEFAULT_SUMMARY_SHARE = 1 / 32;
+
+export const SUMMARY_LENGTH_TOLERANCE = 1.15;
+
 export const PRUNE_PROTECT_TOKENS = 40_000;
 
 export const PRUNE_MIN_SAVING_TOKENS = 200;
@@ -227,37 +231,212 @@ export function resolvePrecomputeTrigger(contextWindow: number, threshold: numbe
   return Math.max(1, threshold - margin);
 }
 
-export function resolveKeepRecentTokens(
+export function requestedKeepRecentTokens(
   contextWindow: number,
   configured: CompactBuffer | undefined,
 ): number {
   let requested: number;
   if (typeof configured === "number") {
-    requested = configured;
+    requested = Math.floor(configured);
   } else if (typeof configured === "string") {
     const percent = Number(configured.replace(/%$/u, ""));
     requested = Math.floor((contextWindow * percent) / 100);
   } else {
     requested = Math.floor(contextWindow * DEFAULT_KEEP_SHARE);
   }
-  return Math.max(0, Math.min(requested, Math.max(0, contextWindow - 1)));
+  return Math.max(0, requested);
+}
+
+export function resolveKeepRecentTokens(
+  contextWindow: number,
+  configured: CompactBuffer | undefined,
+): number {
+  return Math.max(0, Math.min(requestedKeepRecentTokens(contextWindow, configured), Math.max(0, contextWindow - 1)));
+}
+
+export function requestedSummaryMaxTokens(
+  contextWindow: number,
+  configured: CompactBuffer | undefined,
+): number {
+  const defaultTokens = Math.max(1, Math.floor(contextWindow * DEFAULT_SUMMARY_SHARE));
+  if (configured === undefined) return defaultTokens;
+  if (typeof configured === "string") {
+    return Math.max(1, Math.floor((contextWindow * Number(configured.replace(/%$/u, ""))) / 100));
+  }
+  return Math.max(1, Math.floor(configured));
 }
 
 export function resolveSummaryMaxTokens(
   contextWindow: number,
-  keepRecentTokens: number,
   configured: CompactBuffer | undefined,
+  maxBudgetTokens?: number,
 ): number {
-  const cap =
-    keepRecentTokens > 0
-      ? Math.max(1, Math.floor(keepRecentTokens / 2))
-      : Math.max(1, Math.floor(contextWindow / 32));
-  if (configured === undefined) return cap;
-  const requested =
-    typeof configured === "string"
-      ? Math.max(1, Math.floor((contextWindow * Number(configured.replace(/%$/u, ""))) / 100))
-      : configured;
-  return Math.max(1, Math.min(requested, cap));
+  const requested = requestedSummaryMaxTokens(contextWindow, configured);
+  const ceiling =
+    maxBudgetTokens !== undefined && Number.isFinite(maxBudgetTokens)
+      ? Math.max(1, Math.floor(maxBudgetTokens))
+      : Math.max(1, Math.floor(contextWindow) - 1);
+  return Math.max(1, Math.min(requested, ceiling));
+}
+
+function maxSummaryTargetForRoom(room: number): number {
+  if (room <= 1) return 1;
+  let target = Math.max(1, Math.floor(room / SUMMARY_LENGTH_TOLERANCE));
+  while (target > 1 && Math.ceil(target * SUMMARY_LENGTH_TOLERANCE) > room) {
+    target -= 1;
+  }
+  return target;
+}
+
+export interface AssessedCompactionBudgets {
+  keepRecentTokens: number;
+  summaryMaxTokens: number;
+  usableHistoryBudget: number;
+  warning?: string;
+}
+
+export function assessCompactionBudgets(input: {
+  windowSize: number;
+  maxInputTokens?: number;
+  threshold: number;
+  keepRecentTokens: number;
+  summaryMaxTokens: number;
+  mandatoryTokens?: number;
+}): AssessedCompactionBudgets {
+  const windowSize = Math.max(1, Math.floor(input.windowSize));
+  const inputCeiling =
+    input.maxInputTokens !== undefined && Number.isFinite(input.maxInputTokens)
+      ? Math.max(1, Math.min(windowSize, Math.floor(input.maxInputTokens)))
+      : windowSize;
+  const threshold = Math.max(1, Math.min(inputCeiling, Math.floor(input.threshold)));
+  const requestedKeep = Math.max(0, Math.floor(input.keepRecentTokens));
+  const requestedSummary = Math.max(1, Math.floor(input.summaryMaxTokens));
+  const mandatory = Math.max(0, Math.floor(input.mandatoryTokens ?? 0));
+  const defaultSummary = Math.max(1, Math.floor(windowSize * DEFAULT_SUMMARY_SHARE));
+
+  let usableHistoryBudget: number;
+  let budgetScope: "threshold" | "window" | "exceeded";
+  if (mandatory < threshold) {
+    usableHistoryBudget = Math.max(1, threshold - mandatory);
+    budgetScope = "threshold";
+  } else if (mandatory < inputCeiling) {
+    usableHistoryBudget = Math.max(1, inputCeiling - mandatory);
+    budgetScope = "window";
+  } else {
+    usableHistoryBudget = 0;
+    budgetScope = "exceeded";
+  }
+
+  // Keep a tiny synthetic window (where reserve collapses threshold down to 1) from
+  // collapsing the default summary target to 1 token, while still bounding impossible requests.
+  const maxCeilingRoom = Math.max(1, inputCeiling - 1);
+  const syntheticSmallThreshold = budgetScope === "threshold" && threshold < defaultSummary && mandatory === 0;
+  const effectiveRoom =
+    budgetScope === "exceeded"
+      ? Math.max(1, Math.min(maxCeilingRoom, Math.ceil(defaultSummary * SUMMARY_LENGTH_TOLERANCE)))
+      : syntheticSmallThreshold
+        ? Math.max(usableHistoryBudget, Math.min(maxCeilingRoom, Math.ceil(defaultSummary * SUMMARY_LENGTH_TOLERANCE)))
+        : usableHistoryBudget;
+
+  const effectiveSummaryCeiling = maxSummaryTargetForRoom(effectiveRoom);
+  const summaryMaxTokens = Math.min(requestedSummary, effectiveSummaryCeiling);
+  const acceptedSummaryTokens = Math.ceil(summaryMaxTokens * SUMMARY_LENGTH_TOLERANCE);
+  const maxKeepTokens =
+    budgetScope === "exceeded"
+      ? 0
+      : Math.max(0, effectiveRoom - acceptedSummaryTokens);
+  const keepRecentTokens = Math.min(requestedKeep, maxKeepTokens);
+
+  const summaryCapped = summaryMaxTokens < requestedSummary;
+  const keepCapped = keepRecentTokens < requestedKeep;
+  let warning: string | undefined;
+  if (summaryCapped || keepCapped || budgetScope === "exceeded") {
+    const ceilingLabel =
+      inputCeiling < windowSize
+        ? `${inputCeiling}-token input budget (after reserving output headroom)`
+        : `${windowSize}-token input limit`;
+    const scopeText =
+      budgetScope === "exceeded"
+        ? `mandatory request overhead (${mandatory} tokens) already meets or exceeds the ${ceilingLabel}`
+        : budgetScope === "window"
+          ? `only ${usableHistoryBudget} tokens remain below the ${ceilingLabel} after mandatory overhead (${mandatory} tokens)`
+          : `only ${usableHistoryBudget} tokens remain below the ${threshold}-token compaction threshold${mandatory > 0 ? ` after mandatory overhead (${mandatory} tokens)` : ""}`;
+    if (summaryCapped && keepCapped) {
+      warning = `Configured summaryMaxTokens (${requestedSummary}) and keepRecentTokens (${requestedKeep}) exceed available compaction room (${scopeText}); capping summary target to ${summaryMaxTokens} tokens and kept recent history to ${keepRecentTokens} tokens for this compaction.`;
+    } else if (summaryCapped) {
+      warning = `Configured summaryMaxTokens (${requestedSummary}) exceeds available compaction room (${scopeText}); capping summary target to ${summaryMaxTokens} tokens for this compaction.`;
+    } else if (keepCapped) {
+      warning = `Configured keepRecentTokens (${requestedKeep}) + summary budget (${summaryMaxTokens}, up to ${acceptedSummaryTokens} with tolerance) exceeds available compaction room (${scopeText}); capping kept recent history to ${keepRecentTokens} tokens for this compaction.`;
+    } else {
+      warning = `No compaction room remains (${scopeText}); using summary target ${summaryMaxTokens} tokens with 0 kept recent history.`;
+    }
+  }
+
+  return {
+    keepRecentTokens,
+    summaryMaxTokens,
+    usableHistoryBudget,
+    ...(warning === undefined ? {} : { warning }),
+  };
+}
+
+function percentShare(value: CompactBuffer | undefined): number | undefined {
+  if (typeof value !== "string" || !value.endsWith("%")) return undefined;
+  const parsed = Number(value.slice(0, -1));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+export function validateCompactionBudgetConfig(input: {
+  contextWindow?: number;
+  compactBuffer?: CompactBuffer;
+  keepRecentTokens?: CompactBuffer;
+  summaryMaxTokens?: CompactBuffer;
+  maxTokens?: number;
+}): string[] {
+  const issues: string[] = [];
+  const keepPct = percentShare(input.keepRecentTokens);
+  const summaryPct = percentShare(input.summaryMaxTokens);
+  const bufferPct = percentShare(input.compactBuffer);
+
+  if (keepPct !== undefined && summaryPct !== undefined && keepPct + summaryPct >= 100) {
+    issues.push(
+      `Keep recent history (${keepPct}%) and maximum summary size (${summaryPct}%) together must be less than 100% of the context window.`,
+    );
+  } else if (
+    bufferPct !== undefined &&
+    (keepPct !== undefined || summaryPct !== undefined) &&
+    bufferPct + (keepPct ?? 0) + (summaryPct ?? 0) >= 100
+  ) {
+    issues.push(
+      "Compaction buffer, keep recent history, and maximum summary size together must be less than 100% of the context window.",
+    );
+  }
+
+  if (
+    typeof input.contextWindow === "number" &&
+    Number.isFinite(input.contextWindow) &&
+    input.contextWindow >= 256
+  ) {
+    const windowSize = Math.floor(input.contextWindow);
+    const reserve = resolveCompactionReserve(windowSize, input.compactBuffer, input.maxTokens);
+    const threshold = compactionThreshold(windowSize, reserve);
+    const keepTokens = requestedKeepRecentTokens(windowSize, input.keepRecentTokens);
+    const summaryTokens = requestedSummaryMaxTokens(windowSize, input.summaryMaxTokens);
+    if (input.summaryMaxTokens !== undefined && summaryTokens >= threshold) {
+      issues.push(
+        `Maximum summary size (${summaryTokens} tokens) must be smaller than the available context window after the compaction buffer (${threshold} tokens).`,
+      );
+    } else if (
+      (input.keepRecentTokens !== undefined || input.summaryMaxTokens !== undefined) &&
+      keepTokens + summaryTokens >= threshold &&
+      issues.length === 0
+    ) {
+      issues.push(
+        `Keep recent history (${keepTokens} tokens) plus maximum summary size (${summaryTokens} tokens) must be smaller than the available context window after the compaction buffer (${threshold} tokens).`,
+      );
+    }
+  }
+  return issues;
 }
 
 export function estimateTokens(text: string): number {

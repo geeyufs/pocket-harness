@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, REASONING_EFFORTS, WEB_SEARCH_PROVIDER_TYPES, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
+import { validateCompactionBudgetConfig, type CompactBuffer } from "../context.js";
 import type { FieldOverrideInfo } from "./state.js";
 import {
   MAX_GIT_BACKUP_INTERVAL_MINUTES,
@@ -778,6 +779,18 @@ export function validateAndSanitizePatch(
   checkBoolean("recycleBinEnabled");
   checkNumber("recycleBinDays", { integer: true, min: 1, max: 30 });
   checkNumber("recycleBinMaxFileMb", { min: 0, max: MAX_RECYCLE_FILE_MB });
+
+  if (errors.length === 0) {
+    errors.push(
+      ...validateCompactionBudgetConfig({
+        contextWindow: typeof sanitized.contextWindow === "number" ? sanitized.contextWindow : undefined,
+        compactBuffer: sanitized.compactBuffer as CompactBuffer | undefined,
+        keepRecentTokens: sanitized.keepRecentTokens as CompactBuffer | undefined,
+        summaryMaxTokens: sanitized.summaryMaxTokens as CompactBuffer | undefined,
+        maxTokens: typeof sanitized.maxTokens === "number" ? sanitized.maxTokens : undefined,
+      }),
+    );
+  }
 
   return { sanitized, errors };
 }

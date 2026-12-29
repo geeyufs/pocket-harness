@@ -249,7 +249,8 @@ test("config UI saves settings, preserves unknown keys, and validates hostile in
     assert.equal(onDisk.summarySkillsTotalTokens, "12%");
     assert.equal(onDisk.summarySkillMaxTokens, "5%");
     assert.equal(resolveKeepRecentTokens(200000, onDisk.keepRecentTokens), 20000);
-    assert.equal(resolveSummaryMaxTokens(200000, 20000, onDisk.summaryMaxTokens), 6000);
+    assert.equal(resolveSummaryMaxTokens(200000, onDisk.summaryMaxTokens), 6000);
+    assert.equal(resolveSummaryMaxTokens(200000, "10%"), 20000);
     assert.deepEqual(
       resolveSummarySkillBudgets(200000, onDisk.summarySkillsTotalTokens, onDisk.summarySkillMaxTokens),
       { perSkillChars: 40000, totalChars: 96000 },
@@ -1958,6 +1959,90 @@ test("config UI normalizes env webSearchProviders and isolates /api/test-web-sea
     await serverNoEnv.close();
     await new Promise((resolve) => mockSearch.close(resolve));
     await new Promise((resolve) => envFallbackSearch.close(resolve));
+    dirs.cleanup();
+  }
+});
+
+test("config UI validation accepts independent 5%/10% summary presets and rejects impossible compaction budgets", async () => {
+  const dirs = makeTempDirs();
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+  try {
+    // 10% summary with 0% keepRecentTokens is accepted cleanly.
+    const validRes = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          keepRecentTokens: 0,
+          summaryMaxTokens: "10%",
+        },
+      }),
+    });
+    assert.equal(validRes.status, 200);
+
+    // Impossible percentage combination (60% keep + 40% summary) is rejected transparently.
+    const badPctRes = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          keepRecentTokens: "60%",
+          summaryMaxTokens: "40%",
+        },
+      }),
+    });
+    assert.equal(badPctRes.status, 400);
+    assert.match(String(badPctRes.body.error ?? badPctRes.body.errors?.join(" ")), /less than 100%/i);
+
+    // Impossible absolute combination against an explicit contextWindow is rejected transparently.
+    const badWindowRes = await apiFetch(server, "/api/config", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        values: {
+          contextWindow: 100_000,
+          keepRecentTokens: 60_000,
+          summaryMaxTokens: 30_000,
+        },
+      }),
+    });
+    assert.equal(badWindowRes.status, 400);
+    assert.match(
+      String(badWindowRes.body.error ?? badWindowRes.body.errors?.join(" ")),
+      /available context window after the compaction buffer/i,
+    );
+
+    // loadConfig also surfaces warnings transparently when impossible combinations arrive via env/file.
+    const prevKeep = process.env.POCKET_HARNESS_KEEP_RECENT_TOKENS;
+    const prevSummary = process.env.POCKET_HARNESS_SUMMARY_MAX_TOKENS;
+    const prevContext = process.env.POCKET_HARNESS_CONTEXT_WINDOW;
+    const prevBuffer = process.env.POCKET_HARNESS_COMPACT_BUFFER;
+    try {
+      process.env.POCKET_HARNESS_KEEP_RECENT_TOKENS = "60%";
+      process.env.POCKET_HARNESS_SUMMARY_MAX_TOKENS = "45%";
+      delete process.env.POCKET_HARNESS_CONTEXT_WINDOW;
+      delete process.env.POCKET_HARNESS_COMPACT_BUFFER;
+      const loaded = loadConfig({ noConfig: true });
+      assert.ok(
+        loaded.warnings.some((w) => /keep recent history.*maximum summary size.*less than 100%/i.test(w)),
+        `expected compaction budget warning in loadConfig, got: ${JSON.stringify(loaded.warnings)}`,
+      );
+    } finally {
+      if (prevKeep === undefined) delete process.env.POCKET_HARNESS_KEEP_RECENT_TOKENS;
+      else process.env.POCKET_HARNESS_KEEP_RECENT_TOKENS = prevKeep;
+      if (prevSummary === undefined) delete process.env.POCKET_HARNESS_SUMMARY_MAX_TOKENS;
+      else process.env.POCKET_HARNESS_SUMMARY_MAX_TOKENS = prevSummary;
+      if (prevContext === undefined) delete process.env.POCKET_HARNESS_CONTEXT_WINDOW;
+      else process.env.POCKET_HARNESS_CONTEXT_WINDOW = prevContext;
+      if (prevBuffer === undefined) delete process.env.POCKET_HARNESS_COMPACT_BUFFER;
+      else process.env.POCKET_HARNESS_COMPACT_BUFFER = prevBuffer;
+    }
+  } finally {
+    await server.close();
     dirs.cleanup();
   }
 });

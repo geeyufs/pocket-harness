@@ -365,6 +365,7 @@ export function trimArchivedMessages(messages: WireMessage[], limit: number): bo
 export function splitCompletedHistory(
   messages: readonly WireMessage[],
   keepRecentTokens: number,
+  tokenScale = 1,
 ): { older: WireMessage[]; recent: WireMessage[] } {
   if (messages.length === 0) return { older: [], recent: [] };
   const turnStarts: number[] = [];
@@ -381,7 +382,7 @@ export function splitCompletedHistory(
     const end = turn + 1 < turnStarts.length ? turnStarts[turn + 1]! : messages.length;
     let turnTokens = 0;
     for (let index = start; index < end; index++) {
-      turnTokens += estimateMessageTokens(messages[index]!);
+      turnTokens += estimateMessageTokens(messages[index]!, tokenScale);
     }
     if (tailTokens + turnTokens <= keepRecentTokens) {
       tailTokens += turnTokens;

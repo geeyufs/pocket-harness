@@ -252,6 +252,10 @@ export class CliHost implements AgentHost {
       case "compaction_failed":
         process.stderr.write(`  [compact] Failed: ${event.error}\n`);
         return;
+      case "warning":
+        this.ensureOutputLineClosed();
+        process.stderr.write(`  [warning] ${sanitizeForTerminal(event.message).replace(/\n/gu, " ")}\n`);
+        return;
       case "subagent_update": {
         this.ensureOutputLineClosed();
         if (event.title !== undefined) {

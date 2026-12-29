@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { validateCompactionBudgetConfig } from "../context.js";
 import {
   DEFAULT_GIT_BACKUP_INTERVAL_MINUTES,
   DEFAULT_GIT_BACKUP_MAX_MB,
@@ -207,6 +208,15 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
       // The URL issue is already reported above.
     }
   }
+  warnings.push(
+    ...validateCompactionBudgetConfig({
+      contextWindow: parsed.contextWindow,
+      compactBuffer: parsed.compactBuffer,
+      keepRecentTokens: parsed.keepRecentTokens,
+      summaryMaxTokens: parsed.summaryMaxTokens,
+      maxTokens: parsed.maxTokens,
+    }),
+  );
 
   return { config: parsed, sources, issues, warnings };
 }
@@ -260,7 +270,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `maxRequestBytes:    ${config.maxRequestBytes ?? `(${DEFAULT_MAX_REQUEST_BYTES} default, adapts downward on HTTP 413)`}`,
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
-    `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(50% of kept tail, or window/32 if tail is 0)"}`,
+    `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(1/32 of window, 32768 at 1048576)"}`,
     `summarySkillsTotalTokens: ${config.summarySkillsTotalTokens ?? "(8% of window)"}`,
     `summarySkillMaxTokens: ${config.summarySkillMaxTokens ?? "(4% of window)"}`,
     `maxSteps:           ${config.maxSteps ?? "(unlimited)"}`,

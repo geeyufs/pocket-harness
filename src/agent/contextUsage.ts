@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { DEFAULT_MAX_REQUEST_BYTES, MIN_MAX_REQUEST_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, compactionThreshold, countUserTurns, effectiveContextWindow, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, resolveCompactionReserve, resolveKeepRecentTokens, resolveSummaryMaxTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
+import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, assessCompactionBudgets, compactionThreshold, countUserTurns, effectiveContextWindow, effectiveInputBudget, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, requestedKeepRecentTokens, requestedSummaryMaxTokens, resolveCompactionReserve, resolveKeepRecentTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
 import { loadSkillsByPaths, mergeDiscoveredSkills, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { extractLoadedNestedInstructions } from "./sessions.js";
 import { addTokenUsage, effectiveRequestMaxOutputTokens, omitUnsupportedImages } from "../llm.js";
@@ -158,39 +158,95 @@ export class ContextUsageManager {
     });
   }
 
-  compactionSettings(session: AgentSession): {
+  compactionSettings(
+    session: AgentSession,
+    options?: {
+      tools?: readonly ToolDefinition[];
+      includeActivePrompt?: boolean;
+      includePreservedHistory?: boolean;
+    },
+  ): {
     windowSize: number;
     totalWindowSize: number;
     reserve: number;
     threshold: number;
     keepRecentTokens: number;
+    compactionKeepRecentTokens: number;
     summaryMaxTokens: number;
+    usableHistoryBudget: number;
+    budgetWarning?: string;
   } {
     const sessionCfg = this.configForSession(session);
     const windowSize = this.effectiveWindow(session);
     const totalWindowSize = this.effectiveTotalWindow(session);
+    const requiredOutputTokens = effectiveRequestMaxOutputTokens(sessionCfg);
+    const maxInputTokens = effectiveInputBudget(
+      windowSize,
+      requiredOutputTokens ?? 0,
+      totalWindowSize,
+    );
     const reserve = resolveCompactionReserve(
       windowSize,
       sessionCfg.compactBuffer,
-      effectiveRequestMaxOutputTokens(sessionCfg),
+      requiredOutputTokens,
       totalWindowSize,
     );
+    const threshold = compactionThreshold(windowSize, reserve);
     const keepRecentTokens = resolveKeepRecentTokens(
       windowSize,
       sessionCfg.keepRecentTokens,
     );
-    const summaryMaxTokens = resolveSummaryMaxTokens(
+    const rawKeepRecentTokens = requestedKeepRecentTokens(
       windowSize,
-      keepRecentTokens,
+      sessionCfg.keepRecentTokens,
+    );
+    const rawSummaryMaxTokens = requestedSummaryMaxTokens(
+      windowSize,
       sessionCfg.summaryMaxTokens,
     );
+    let mandatoryTokens: number | undefined;
+    if (options?.tools !== undefined) {
+      const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+      const lastUserIndex = session.messages.findLastIndex(
+        (message) => message.role === "user" && message.origin !== "tool",
+      );
+      const includePreserved = options.includePreservedHistory === true;
+      const activeMessages: WireMessage[] =
+        includePreserved
+          ? (lastUserIndex >= 0 ? session.messages.slice(0, lastUserIndex + 1) : [])
+          : options.includeActivePrompt !== false && lastUserIndex >= 0
+            ? [session.messages[lastUserIndex]!]
+            : [];
+      const preservedSummary = includePreserved ? session.historySummary : undefined;
+      const summaryCtx = includePreserved ? this.summaryContext(session) : undefined;
+      mandatoryTokens = Math.ceil(
+        estimateRequestTokens(
+          session.systemPrompt,
+          preservedSummary,
+          activeMessages,
+          options.tools,
+          summaryCtx,
+        ) * tokenScale,
+      );
+    }
+    const assessed = assessCompactionBudgets({
+      windowSize,
+      maxInputTokens,
+      threshold,
+      keepRecentTokens: rawKeepRecentTokens,
+      summaryMaxTokens: rawSummaryMaxTokens,
+      mandatoryTokens,
+    });
     return {
       windowSize,
       totalWindowSize,
       reserve,
-      threshold: compactionThreshold(windowSize, reserve),
+      threshold,
       keepRecentTokens,
-      summaryMaxTokens,
+      compactionKeepRecentTokens: assessed.keepRecentTokens,
+      summaryMaxTokens: assessed.summaryMaxTokens,
+      usableHistoryBudget: assessed.usableHistoryBudget,
+      ...(assessed.warning === undefined ? {} : { budgetWarning: assessed.warning }),
     };
   }
 

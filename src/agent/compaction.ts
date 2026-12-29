@@ -2,7 +2,7 @@ import { abortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsForModel } from "../compaction.js";
 import type { HarnessConfig, ReasoningEffort } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, SUMMARY_LENGTH_TOLERANCE, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
 import { compressImageBase64Async } from "../imageCompress.js";
 import { LlmError, type LlmUsage, effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion, stripExtraBodyOutputLimits } from "../llm.js";
 import {
@@ -107,6 +107,9 @@ export class CompactionManager {
       retryShorterTranscript?: boolean;
       automaticAttempt?: AutomaticCompactionAttempt;
       activeRequest?: WireMessage;
+      includeActivePrompt?: boolean;
+      includePreservedHistory?: boolean;
+      emittedBudgetWarning?: string;
       tools?: readonly ToolDefinition[];
       allowCacheReuse?: boolean;
     } = {},
@@ -116,7 +119,19 @@ export class CompactionManager {
       ? options.historySummary
       : session.historySummary;
     const compactionId = newId("compact");
-    const policy = this.rt.context.compactionSettings(session);
+    const includeActivePrompt = options.includeActivePrompt ?? (options.activeRequest !== undefined);
+    const includePreservedHistory = options.includePreservedHistory ?? (options.activeRequest !== undefined);
+    const policy = this.rt.context.compactionSettings(session, {
+      ...(options.tools === undefined ? {} : { tools: options.tools }),
+      includeActivePrompt,
+      includePreservedHistory,
+    });
+    if (policy.budgetWarning !== undefined && policy.budgetWarning !== options.emittedBudgetWarning) {
+      host.debug?.(policy.budgetWarning);
+      if (!silent) {
+        await host.emit({ type: "warning", message: policy.budgetWarning });
+      }
+    }
     const activeRequest = options.activeRequest;
     const instructionReadCalls = new Map<string, InstructionReadCallInfo>();
     for (const message of messagesToCompact) {
@@ -185,7 +200,7 @@ export class CompactionManager {
       const catalogLive = catalogStillLive && (this.rt.catalog?.hasLiveModels() ?? false);
       const sessionCfg = this.rt.context.configForSession(session);
       const summaryTargetTokens = Math.max(1, policy.summaryMaxTokens);
-      const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(summaryTargetTokens * 1.15));
+      const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(summaryTargetTokens * SUMMARY_LENGTH_TOLERANCE));
       const candidates = resolveCompactionCandidates({
         activeModel: session.model,
         config: sessionCfg,
@@ -763,7 +778,11 @@ export class CompactionManager {
   ): Promise<StopReason> {
     if (signal.aborted) return "cancelled";
     this.resetPrecompute(session, true);
-    const policy = this.rt.context.compactionSettings(session);
+    const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: false });
+    if (policy.budgetWarning !== undefined) {
+      host.debug?.(policy.budgetWarning);
+      await host.emit({ type: "warning", message: policy.budgetWarning });
+    }
     if (session.messages.length === 0) {
       const compactionId = newId("compact");
       await host.emit({ type: "compaction_started", compactionId });
@@ -788,7 +807,8 @@ export class CompactionManager {
     let committed = false;
     let commitPersistFailed = false;
     try {
-      const split = splitCompletedHistory(session.messages, policy.keepRecentTokens);
+      const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+      const split = splitCompletedHistory(session.messages, policy.compactionKeepRecentTokens, tokenScale);
       const toSummarize = split.older.length > 0 ? split.older : [...session.messages];
       const kept = split.older.length > 0 ? split.recent : [];
       const summary = await this.runCompaction(
@@ -798,7 +818,12 @@ export class CompactionManager {
         signal,
         requestConfig,
         instructions,
-        { retryShorterTranscript: true, tools },
+        {
+          retryShorterTranscript: true,
+          includeActivePrompt: false,
+          ...(policy.budgetWarning === undefined ? {} : { emittedBudgetWarning: policy.budgetWarning }),
+          tools,
+        },
       );
       throwIfAborted(signal);
       session.historySummary = summary;
@@ -1216,7 +1241,8 @@ export class CompactionManager {
     );
     if (lastUserIndex <= 0) return { older: [], recent: [], lastUserIndex };
     const completed = session.messages.slice(0, lastUserIndex);
-    const { older, recent } = splitCompletedHistory(completed, keepRecentTokens);
+    const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
+    const { older, recent } = splitCompletedHistory(completed, keepRecentTokens, tokenScale);
     return { older, recent, lastUserIndex };
   }
 

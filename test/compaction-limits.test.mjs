@@ -5,8 +5,10 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { makeAcpHost } from "../dist/acp/host.js";
 import { HarnessCore } from "../dist/agent.js";
 import { applyModelMetadata, ModelCatalog, modelInputLimit, modelTotalContextWindow } from "../dist/catalog.js";
+import { CliHost } from "../dist/cliHost.js";
 import {
   compactionThreshold,
   effectiveInputBudget,
@@ -686,4 +688,397 @@ test("separate input limit avoids double-reserving output headroom while honorin
     ),
     80_000,
   );
+});
+
+test("decoupled summaryMaxTokens succeeds with small keepRecentTokens and logs transparent warning on impossible budget", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-sum-decouple-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-sum-decouple-data-"));
+  const sockets = new Set();
+  const mediumSummary = "## Summary\n" + "detail ".repeat(1_200); // ~2,100 tokens
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // drain
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ index: 0, delta: { content: mediumSummary } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    response.write(
+      sse({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 2_100, total_tokens: 2_600 } }),
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    // Small keepRecentTokens (500) + 10% summary preset on 128k window (12,800 summary target, not crushed to 250).
+    const config = {
+      baseUrl,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      contextWindow: 128_000,
+      autoCompact: true,
+      keepRecentTokens: 500,
+      summaryMaxTokens: "10%",
+      maxSteps: 8,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    assert.equal(core.rt.context.compactionSettings(session).keepRecentTokens, 500);
+    assert.equal(core.rt.context.compactionSettings(session).summaryMaxTokens, 12_800);
+    session.messages = [
+      { role: "user", content: "Earlier work " + "x".repeat(4_000) },
+      { role: "assistant", content: "Earlier result " + "y".repeat(4_000) },
+    ];
+    const debugLogs = [];
+    const host = {
+      async emit() {},
+      async requestPermission() {
+        return "allow";
+      },
+      debug(msg) {
+        debugLogs.push(msg);
+      },
+    };
+    const stop = await core.prompt(session, { text: "/compact" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+    assert.equal(session.historySummary, mediumSummary.trim());
+
+    // Zero vs tiny (1) vs large (25%) keepRecentTokens all keep default 3.125% (4,000) summary target on 128k.
+    for (const keepCfg of [0, 1, "25%"]) {
+      const checkCore = new HarnessCore(
+        { ...config, keepRecentTokens: keepCfg, summaryMaxTokens: undefined },
+        new SessionStore(dataDir, { snapshotFsync: false }),
+      );
+      const checkSession = await checkCore.newSession(workspace, [], undefined, { persist: false });
+      assert.equal(checkCore.rt.context.compactionSettings(checkSession).summaryMaxTokens, 4_000);
+    }
+
+    // Impossible summaryMaxTokens (200k on 100k input-limited model) emits visible warning event with original 200000 value.
+    const impossibleCore = new HarnessCore(
+      {
+        ...config,
+        contextWindow: undefined,
+        model: "split-100k",
+        compactBuffer: 1,
+        keepRecentTokens: 6_250,
+        summaryMaxTokens: 200_000,
+        modelCatalog: { "split-100k": { contextLength: 150_000, inputLimit: 100_000 } },
+      },
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const impossibleSession = await impossibleCore.newSession(workspace);
+    assert.match(
+      impossibleCore.rt.context.compactionSettings(impossibleSession).budgetWarning ?? "",
+      /summaryMaxTokens \(200000\)/i,
+    );
+    impossibleSession.messages = [
+      { role: "user", content: "Old task" },
+      { role: "assistant", content: "Old result" },
+    ];
+    const impossibleEvents = [];
+    const impossibleLogs = [];
+    const impossibleStop = await impossibleCore.prompt(
+      impossibleSession,
+      { text: "/compact" },
+      {
+        async emit(event) {
+          impossibleEvents.push(event);
+        },
+        async requestPermission() {
+          return "allow";
+        },
+        debug(msg) {
+          impossibleLogs.push(msg);
+        },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(impossibleStop, "end_turn");
+    const warningEvents = impossibleEvents.filter((event) => event.type === "warning");
+    assert.equal(warningEvents.length, 1, "runtime budget warning must be emitted once visibly");
+    assert.match(warningEvents[0].message, /summaryMaxTokens \(200000\).*capping summary target/i);
+    assert.ok(
+      impossibleLogs.some((line) => /summaryMaxTokens \(200000\).*capping summary target/i.test(line)),
+      `expected transparent budget warning in debug logs, got: ${impossibleLogs.join(" | ")}`,
+    );
+
+    // Default ACP host (sessionsLog: false, debug: false) delivers runtime warnings visibly without polluting transcript.
+    const acpNotifications = [];
+    const acpHost = makeAcpHost(
+      {
+        async notify(method, params) {
+          acpNotifications.push({ method, params });
+        },
+      },
+      impossibleSession.id,
+      { ...config, sessionsLog: false, debug: false },
+      {
+        supportsCompaction: true,
+        supportsElicitationForm: false,
+        supportsElicitationUrl: false,
+        supportsSubagents: false,
+        supportsCursors: false,
+        supportsRewind: false,
+        supportsEndCursorRewind: false,
+        supportsMcpAttribution: false,
+        supportsTokenUsage: false,
+      },
+      impossibleSession,
+    );
+    const transcriptCountBefore = impossibleSession.transcript.length;
+    await acpHost.emit({ type: "warning", message: warningEvents[0].message });
+    assert.equal(impossibleSession.transcript.length, transcriptCountBefore, "warning must not pollute saved transcript");
+    assert.ok(
+      acpNotifications.some(
+        (entry) =>
+          entry.params?.update?.sessionUpdate === "agent_message_chunk" &&
+          /Warning: .*summaryMaxTokens \(200000\)/.test(entry.params?.update?.content?.text ?? ""),
+      ),
+      "ACP host must surface runtime budget warning with default logging disabled",
+    );
+
+    // Default CLI host (debug: false) writes runtime warnings to stderr.
+    const cliHost = new CliHost("split-100k", true, { isTTY: false, debug: false });
+    const stderrChunks = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = (chunk) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    };
+    try {
+      cliHost.emit({ type: "warning", message: warningEvents[0].message });
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+    assert.ok(
+      stderrChunks.some((line) => /\[warning\] .*summaryMaxTokens \(200000\)/.test(line)),
+      "CLI host must print runtime budget warning to stderr by default",
+    );
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test("automatic compaction enforces combined keep+summary ceiling and counts active prompt in summary sizing", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-sum-enforce-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-sum-enforce-data-"));
+  const sockets = new Set();
+  const capturedSummaryPrompts = [];
+  let replySummary = "## Summary\nCompact summary.";
+  const server = http.createServer(async (request, response) => {
+    const body = await readRequestBody(request);
+    const messages = body?.messages ?? [];
+    const isSummaryCall = messages.some(
+      (m) =>
+        typeof m?.content === "string" &&
+        m.content.includes("working summary of an agent conversation"),
+    );
+    if (isSummaryCall) {
+      capturedSummaryPrompts.push(messages.map((m) => String(m.content ?? "")).join("\n"));
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const text = isSummaryCall ? replySummary : "Done.";
+    response.write(sse({ choices: [{ index: 0, delta: { content: text } }] }));
+    response.write(sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }));
+    const completionTokens = Math.max(1, Math.ceil(text.length / 4));
+    response.write(
+      sse({ choices: [], usage: { prompt_tokens: 1_000, completion_tokens: completionTokens, total_tokens: 1_000 + completionTokens } }),
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    // Combined keepRecentTokens (60k) + summaryMaxTokens (25k) exceeds threshold (83,616) on a 100k window.
+    const config = {
+      baseUrl,
+      apiKey: "test-key",
+      model: "fake-model",
+      reasoningEffort: "off",
+      contextWindow: 100_000,
+      autoCompact: true,
+      precomputeCompaction: false,
+      keepRecentTokens: 60_000,
+      summaryMaxTokens: 25_000,
+      maxSteps: 4,
+      requestTimeoutMs: 5000,
+      shellTimeoutMs: 5000,
+      dataDir,
+      debug: false,
+    };
+    const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+    const session = await core.newSession(workspace);
+    // 4 completed turns of ~20k tokens each + current turn (~10k tokens) = ~90k > 83,616 threshold.
+    session.messages = [
+      { role: "user", content: "turn-1 " + "a".repeat(40_000) },
+      { role: "assistant", content: "resp-1 " + "b".repeat(40_000) },
+      { role: "user", content: "turn-2 " + "c".repeat(40_000) },
+      { role: "assistant", content: "resp-2 " + "d".repeat(40_000) },
+      { role: "user", content: "turn-3 " + "e".repeat(40_000) },
+      { role: "assistant", content: "resp-3 " + "f".repeat(40_000) },
+      { role: "user", content: "turn-4 " + "g".repeat(40_000) },
+      { role: "assistant", content: "resp-4 " + "h".repeat(40_000) },
+      { role: "user", content: "current " + "z".repeat(40_000) },
+    ];
+    const events = [];
+    const host = {
+      async emit(event) {
+        events.push(event);
+      },
+      async requestPermission() {
+        return "allow";
+      },
+    };
+    await core.rt.autoCompaction.autoCompactIfNeeded(session, host, new AbortController().signal, config, []);
+    // Enforced compactionKeepRecentTokens must fold older turns so the compacted session fits below threshold.
+    const postTokens = core.rt.context.estimatedContextTokens(session, []);
+    assert.ok(
+      postTokens <= 83_616,
+      `expected post-compaction tokens (${postTokens}) to stay within 83616 threshold`,
+    );
+    assert.ok(
+      events.some((e) => e.type === "warning" && /capping kept recent history/i.test(e.message)),
+      "expected visible warning when kept recent history is capped to enforce combined budget",
+    );
+
+    // Large active prompt (~65k tokens on 100k window, threshold 83,616) must shrink the summary ceiling inside
+    // runCompaction AND reject reusing a larger precomputed summary.
+    capturedSummaryPrompts.length = 0;
+    const promptSizedSession = await core.newSession(workspace, [], undefined, {
+      persist: false,
+      config: { ...config, keepRecentTokens: 0, summaryMaxTokens: 30_000 },
+    });
+    const olderTurn = [
+      { role: "user", content: "old " + "q".repeat(50_000) },
+      { role: "assistant", content: "ans " + "r".repeat(50_000) },
+    ];
+    promptSizedSession.messages = [
+      ...olderTurn,
+      { role: "user", content: "huge active prompt " + "p".repeat(260_000) }, // ~65k tokens -> ~16k room left
+    ];
+    // Pre-seed a precomputed summary of ~20k tokens that exceeds the active-prompt-adjusted ceiling (~16k),
+    // even though it would have fit the unadjusted 30k summaryMaxTokens.
+    promptSizedSession.precomputedCompaction = {
+      messages: [...olderTurn],
+      historySummary: undefined,
+      summary: "## Summary\n" + "stale ".repeat(14_000),
+    };
+    // First test: server returns a ~20k-token summary (smaller than unadjusted 30k, larger than active-prompt-adjusted ~16k).
+    // runCompaction must reject it rather than storing an oversized summary.
+    replySummary = "## Summary\n" + "oversized ".repeat(8_200);
+    await core.rt.autoCompaction.autoCompactIfNeeded(
+      promptSizedSession,
+      host,
+      new AbortController().signal,
+      { ...config, keepRecentTokens: 0, summaryMaxTokens: 30_000 },
+      [],
+    );
+    assert.ok(capturedSummaryPrompts.length >= 1, "oversized precomputed summary must be discarded in favor of fresh summary");
+    assert.equal(
+      promptSizedSession.historySummary,
+      undefined,
+      "summary exceeding active-prompt-adjusted ceiling must be rejected inside runCompaction",
+    );
+
+    // Second test: a compact summary that fits the active-prompt-adjusted ceiling succeeds cleanly.
+    promptSizedSession.automaticCompactionAttempts = undefined;
+    replySummary = "## Summary\nFresh compact summary sized for large active prompt.";
+    await core.rt.autoCompaction.autoCompactIfNeeded(
+      promptSizedSession,
+      host,
+      new AbortController().signal,
+      { ...config, keepRecentTokens: 0, summaryMaxTokens: 30_000 },
+      [],
+    );
+    assert.equal(promptSizedSession.historySummary, replySummary);
+
+    // 1. Shared-window output reserve (maxTokens = 20k on 100k window -> 80k max input) must not be consumed.
+    const outputReservedSession = await core.newSession(workspace, [], undefined, {
+      persist: false,
+      config: { ...config, contextWindow: 100_000, maxTokens: 20_000, keepRecentTokens: 6_250, summaryMaxTokens: 10_000 },
+    });
+    outputReservedSession.messages = [
+      { role: "user", content: "x".repeat(340_000) }, // ~85k tokens > 80k input budget (< 100k window)
+    ];
+    const outputReservedPolicy = core.rt.context.compactionSettings(outputReservedSession, {
+      tools: [],
+      includeActivePrompt: true,
+    });
+    assert.equal(outputReservedPolicy.usableHistoryBudget, 0);
+    assert.equal(outputReservedPolicy.compactionKeepRecentTokens, 0);
+    assert.match(outputReservedPolicy.budgetWarning ?? "", /80000-token input budget/i);
+
+    // 2. Active-turn compaction counts existing historySummary + retained completed turns as mandatory overhead.
+    const activeTurnSession = await core.newSession(workspace, [], undefined, {
+      persist: false,
+      config: { ...config, contextWindow: 100_000, keepRecentTokens: 6_250, summaryMaxTokens: 30_000 },
+    });
+    activeTurnSession.historySummary = "h".repeat(120_000); // ~30k tokens
+    activeTurnSession.lastCompaction = {
+      trigger: "auto",
+      compactedAt: new Date().toISOString(),
+      compactedMessageCount: 2,
+      keptMessageCount: 2,
+      keptTurnCount: 1,
+      compactionCount: 1,
+    };
+    activeTurnSession.messages = [
+      { role: "user", content: "prev " + "a".repeat(80_000) }, // ~20k tokens
+      { role: "assistant", content: "prev-ans " + "b".repeat(80_000) }, // ~20k tokens
+      { role: "user", content: "active " + "c".repeat(24_000) }, // ~6k tokens -> ~76k+ preserved before active tool steps
+    ];
+    const activeTurnPolicy = core.rt.context.compactionSettings(activeTurnSession, {
+      tools: [],
+      includeActivePrompt: true,
+      includePreservedHistory: true,
+    });
+    assert.ok(
+      activeTurnPolicy.usableHistoryBudget < 10_000,
+      `expected preserved historySummary + completed turns to shrink usableHistoryBudget (${activeTurnPolicy.usableHistoryBudget}) below 10k`,
+    );
+    assert.ok(
+      activeTurnPolicy.summaryMaxTokens < 10_000,
+      `expected active-turn summaryMaxTokens (${activeTurnPolicy.summaryMaxTokens}) to shrink below 10k`,
+    );
+    assert.equal(activeTurnPolicy.compactionKeepRecentTokens, 0);
+
+    // 3. Learned tokenEstimateRatio scales retained completed turns in olderCompletedTurns.
+    const ratioSession = await core.newSession(workspace, [], undefined, { persist: false });
+    ratioSession.messages = [
+      { role: "user", content: "turn1 " + "u".repeat(2_000) },
+      { role: "assistant", content: "ans1 " + "v".repeat(2_000) },
+      { role: "user", content: "turn2 " + "w".repeat(2_000) },
+      { role: "assistant", content: "ans2 " + "x".repeat(2_000) },
+      { role: "user", content: "active" },
+    ];
+    // Unscaled turn2 is ~1,040 tokens; with keepRecentTokens = 1,500 it is kept at ratio 1, but folded at ratio 2 (~2,080 tokens).
+    ratioSession.tokenEstimateRatio = 1;
+    const unscaledSplit = core.rt.compaction.olderCompletedTurns(ratioSession, 1_500);
+    assert.equal(unscaledSplit.recent.length, 2, "turn2 should be kept verbatim at ratio 1");
+    ratioSession.tokenEstimateRatio = 2;
+    const scaledSplit = core.rt.compaction.olderCompletedTurns(ratioSession, 1_500);
+    assert.equal(scaledSplit.recent.length, 0, "turn2 must be folded into older when learned tokenEstimateRatio doubles its size");
+    assert.equal(scaledSplit.older.length, 4);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

@@ -188,13 +188,13 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
             ["25%", "25% of context window"],
           ],
           placeholder: "e.g. 10% (or a token count)",
-          help: "Percentage of the context window kept word-for-word beside the summary.",
+          help: "Recent completed turns kept word-for-word beside the summary (counted separately from Maximum Summary Size).",
         },
         {
           key: "summaryMaxTokens",
           label: "Maximum Summary Size (%)",
           type: "combo",
-          defaultLabel: "Default (up to half of kept recent history)",
+          defaultLabel: "Default (3.125% of context window)",
           options: [
             ["1%", "1% of context window"],
             ["2%", "2% of context window"],
@@ -203,7 +203,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
             ["10%", "10% of context window"],
           ],
           placeholder: "e.g. 3% (or a token count)",
-          help: "Upper limit on summary length as a percentage of the context window (capped at half of kept recent history).",
+          help: "Independent upper limit on summary length as a percentage of the context window or token count (default 3.125%, separate from Keep Recent History).",
         },
         {
           key: "summarySkillsTotalTokens",

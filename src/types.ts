@@ -189,6 +189,7 @@ export type AgentEvent =
       promptCacheHitTokens?: number;
       promptCacheMissTokens?: number;
     }
+  | { type: "warning"; message: string }
   | { type: "plan_update"; todos: PlanItem[] };
 
 export interface PermissionRequest {

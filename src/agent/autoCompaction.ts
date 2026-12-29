@@ -2,7 +2,7 @@ import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates } from "../compaction.js";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, collectGroundingFacts, effectiveInputBudget, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, SUMMARY_LENGTH_TOLERANCE, collectGroundingFacts, effectiveInputBudget, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
 import { effectiveRequestMaxOutputTokens, sentRequestModel } from "../llm.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
@@ -114,11 +114,11 @@ export class AutoCompactionManager {
     if (sessionCfg.autoCompact === false) return;
     if (sessionCfg.precomputeCompaction === false) return;
     if (session.deleted === true) return;
-    const policy = this.rt.context.compactionSettings(session);
+    const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: true });
     const estimate = this.rt.context.currentContextTokens(session, tools);
     if (estimate > policy.threshold) return;
     if (estimate < resolvePrecomputeTrigger(policy.windowSize, policy.threshold)) return;
-    const { older } = this.rt.compaction.olderCompletedTurns(session, policy.keepRecentTokens);
+    const { older } = this.rt.compaction.olderCompletedTurns(session, policy.compactionKeepRecentTokens);
     if (older.length === 0) return;
     const historySummary = session.historySummary;
     const cached = session.precomputedCompaction;
@@ -157,7 +157,7 @@ export class AutoCompactionManager {
           controller.signal,
           requestConfig,
           undefined,
-          { silent: true, historySummary, automaticAttempt: attempt, tools },
+          { silent: true, historySummary, automaticAttempt: attempt, includeActivePrompt: true, tools },
         );
         if (session.precomputeInFlight === state && session.deleted !== true && !controller.signal.aborted) {
           session.precomputedCompaction = {
@@ -187,14 +187,21 @@ export class AutoCompactionManager {
     requestConfig: HarnessConfig,
     trigger: CompactionTrigger = "auto",
     tools?: readonly ToolDefinition[],
+    emittedBudgetWarning?: string,
   ): Promise<boolean> {
     const { older, recent, lastUserIndex } = this.rt.compaction.olderCompletedTurns(session, keepRecentTokens);
     if (older.length === 0) return false;
+    const policy = this.rt.context.compactionSettings(session, {
+      ...(tools === undefined ? {} : { tools }),
+      includeActivePrompt: true,
+    });
+    const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(policy.summaryMaxTokens * SUMMARY_LENGTH_TOLERANCE));
     let summary: string | undefined;
     const cached = session.precomputedCompaction;
     if (
       cached !== undefined &&
-      this.precomputeMatches(session, cached.messages, cached.historySummary, older)
+      this.precomputeMatches(session, cached.messages, cached.historySummary, older) &&
+      estimateTokens(cached.summary) <= maxAcceptedSummaryTokens
     ) {
       summary = cached.summary;
     } else {
@@ -204,7 +211,9 @@ export class AutoCompactionManager {
         this.precomputeMatches(session, inflight.messages, inflight.historySummary, older)
       ) {
         const precomputed = await this.awaitPrecompute(session, inflight, signal);
-        if (precomputed !== undefined) summary = precomputed;
+        if (precomputed !== undefined && estimateTokens(precomputed) <= maxAcceptedSummaryTokens) {
+          summary = precomputed;
+        }
       }
     }
     if (summary === undefined) {
@@ -215,7 +224,13 @@ export class AutoCompactionManager {
         return false;
       }
       this.rt.compaction.resetPrecompute(session, true);
-      summary = await this.rt.runCompaction(session, older, host, signal, requestConfig, undefined, { automaticAttempt: attempt, tools, allowCacheReuse: trigger !== "overflow" });
+      summary = await this.rt.runCompaction(session, older, host, signal, requestConfig, undefined, {
+        automaticAttempt: attempt,
+        includeActivePrompt: true,
+        ...(emittedBudgetWarning === undefined ? {} : { emittedBudgetWarning }),
+        tools,
+        allowCacheReuse: trigger !== "overflow",
+      });
     } else {
       this.rt.compaction.resetPrecompute(session, true);
       const compactionId = newId("compact");
@@ -240,6 +255,7 @@ export class AutoCompactionManager {
     requestConfig: HarnessConfig,
     trigger: "auto" | "overflow",
     tools?: readonly ToolDefinition[],
+    emittedBudgetWarning?: string,
   ): Promise<boolean> {
     const messages = session.messages;
     const requestIndex = messages.findLastIndex((message) => message.role === "user" && message.origin !== "tool");
@@ -248,10 +264,20 @@ export class AutoCompactionManager {
     let start = Math.max(requestIndex, previousIndex) + 1;
     if (messages[start]?.role !== "assistant") return false;
 
-    const policy = this.rt.context.compactionSettings(session);
+    const policy = this.rt.context.compactionSettings(session, {
+      ...(tools === undefined ? {} : { tools }),
+      includeActivePrompt: true,
+      includePreservedHistory: true,
+    });
+    if (policy.budgetWarning !== undefined && policy.budgetWarning !== emittedBudgetWarning) {
+      host.debug?.(policy.budgetWarning);
+      await host.emit({ type: "warning", message: policy.budgetWarning });
+      emittedBudgetWarning = policy.budgetWarning;
+    }
     const tokenScale = Math.max(1, session.tokenEstimateRatio ?? 1);
-    const keepTokens = Math.max(1_000, policy.keepRecentTokens);
-    const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(policy.summaryMaxTokens * 1.15));
+    const maxAcceptedSummaryTokens = Math.max(1, Math.ceil(policy.summaryMaxTokens * SUMMARY_LENGTH_TOLERANCE));
+    const maxActiveKeepRoom = Math.max(0, policy.usableHistoryBudget - maxAcceptedSummaryTokens);
+    const keepTokens = Math.min(Math.max(1_000, policy.compactionKeepRecentTokens), maxActiveKeepRoom);
     const useLiveCatalog = this.rt.catalog !== undefined && this.rt.context.isLiveConfigSession(session);
     const loadedCatalogModels: CatalogModel[] = !useLiveCatalog
       ? []
@@ -392,6 +418,9 @@ export class AutoCompactionManager {
         summary = await this.rt.runCompaction(session, older, host, signal, requestConfig,
           ACTIVE_TURN_COMPACTION_INSTRUCTIONS, {
             activeRequest: source.request,
+            includeActivePrompt: true,
+            includePreservedHistory: true,
+            ...(emittedBudgetWarning === undefined ? {} : { emittedBudgetWarning }),
             historySummary: previous === undefined ? undefined : wireContentText(previous.content),
             tools,
             allowCacheReuse: trigger !== "overflow",
@@ -454,9 +483,13 @@ export class AutoCompactionManager {
         requestConfig,
         respectChaining: useResponsesChain,
       }) > maxRequestBytes;
-    const policy = this.rt.context.compactionSettings(session);
+    const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: true });
     const initialEstimate = this.rt.context.currentContextTokens(session, tools);
     const needsTokenCompaction = autoCompactEnabled && initialEstimate > policy.threshold;
+    if (needsTokenCompaction && policy.budgetWarning !== undefined) {
+      host.debug?.(policy.budgetWarning);
+      await host.emit({ type: "warning", message: policy.budgetWarning });
+    }
 
     if (!needsTokenCompaction) {
       if (needsProactiveImagePrune) {
@@ -514,12 +547,13 @@ export class AutoCompactionManager {
       if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
         compacted = await this.compactOlderCompletedTurns(
           session,
-          policy.keepRecentTokens,
+          policy.compactionKeepRecentTokens,
           compactionHost,
           signal,
           requestConfig,
           "auto",
           tools,
+          policy.budgetWarning,
         );
       }
       throwIfAborted(signal);
@@ -534,7 +568,15 @@ export class AutoCompactionManager {
 
     try {
       if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
-        compacted = await this.compactActiveTurn(session, compactionHost, signal, requestConfig, "auto", tools) || compacted;
+        compacted = await this.compactActiveTurn(
+          session,
+          compactionHost,
+          signal,
+          requestConfig,
+          "auto",
+          tools,
+          policy.budgetWarning,
+        ) || compacted;
       }
       throwIfAborted(signal);
     } catch (error) {
@@ -586,7 +628,11 @@ export class AutoCompactionManager {
     tools: readonly ToolDefinition[],
     targetTokens: number,
   ): Promise<boolean> {
-    const policy = this.rt.context.compactionSettings(session);
+    const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: true });
+    if (policy.budgetWarning !== undefined) {
+      host.debug?.(policy.budgetWarning);
+      await host.emit({ type: "warning", message: policy.budgetWarning });
+    }
     const transaction = beginCompactionTransaction(session, host);
     const recoveryHost = transaction.host;
     const abortRecovery = async (error: unknown): Promise<void> => {
@@ -600,12 +646,13 @@ export class AutoCompactionManager {
     try {
       const compacted = await this.compactOlderCompletedTurns(
         session,
-        policy.keepRecentTokens,
+        policy.compactionKeepRecentTokens,
         recoveryHost,
         signal,
         requestConfig,
         "overflow",
         tools,
+        policy.budgetWarning,
       );
       throwIfAborted(signal);
       if (compacted) changed = true;
@@ -616,7 +663,15 @@ export class AutoCompactionManager {
 
     try {
       if (!changed || this.rt.context.estimatedContextTokens(session, tools) > targetTokens) {
-        changed = await this.compactActiveTurn(session, recoveryHost, signal, requestConfig, "overflow", tools) || changed;
+        changed = await this.compactActiveTurn(
+          session,
+          recoveryHost,
+          signal,
+          requestConfig,
+          "overflow",
+          tools,
+          policy.budgetWarning,
+        ) || changed;
       }
       throwIfAborted(signal);
     } catch (error) {
@@ -651,6 +706,7 @@ export class AutoCompactionManager {
           requestConfig,
           "overflow",
           tools,
+          policy.budgetWarning,
         );
         throwIfAborted(signal);
         if (compacted) changed = true;
@@ -674,7 +730,21 @@ export class AutoCompactionManager {
         try {
           this.rt.compaction.resetPrecompute(session, true);
           const summary = await this.rt.runCompaction(session, tail, recoveryHost, signal, requestConfig, undefined,
-            keepSummaryInTurn ? { historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined, tools, allowCacheReuse: false } : { tools, allowCacheReuse: false });
+            keepSummaryInTurn
+              ? {
+                  historySummary: hasActiveSummary ? wireContentText(previous.content) : undefined,
+                  includeActivePrompt: true,
+                  includePreservedHistory: true,
+                  ...(policy.budgetWarning === undefined ? {} : { emittedBudgetWarning: policy.budgetWarning }),
+                  tools,
+                  allowCacheReuse: false,
+                }
+              : {
+                  includeActivePrompt: true,
+                  ...(policy.budgetWarning === undefined ? {} : { emittedBudgetWarning: policy.budgetWarning }),
+                  tools,
+                  allowCacheReuse: false,
+                });
           throwIfAborted(signal);
           if (keepSummaryInTurn) {
             this.recordActiveTurnCompaction(session, lastUserIndex + 1, start, session.messages.length, summary, "overflow");

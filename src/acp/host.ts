@@ -184,6 +184,13 @@ export function makeAcpHost(
             });
           }
           return;
+        case "warning":
+          await notifyUpdate({
+            sessionUpdate: "agent_message_chunk",
+            messageId: `warning_${NodeCrypto.randomUUID()}`,
+            content: { type: "text", text: `Warning: ${event.message}\n` },
+          });
+          return;
         case "usage_update": {
           const cacheMeta: Record<string, unknown> = {};
           if (event.cachedPromptTokens !== undefined) {
@@ -379,9 +386,9 @@ export function makeAcpHost(
     const batcher = batchLiveAcpDeltas(send);
     liveDeltas = batcher;
     host.emit = async (event) => {
-      const ephemeralUsage = event.type === "token_usage" ||
-        (event.type === "subagent_event" && event.event.type === "token_usage");
-      if (!options.localCommand && event.type !== "usage_update" && !ephemeralUsage && !isLiveOutput(event)) {
+      const ephemeralEvent = event.type === "token_usage" || event.type === "warning" ||
+        (event.type === "subagent_event" && (event.event.type === "token_usage" || event.event.type === "warning"));
+      if (!options.localCommand && event.type !== "usage_update" && !ephemeralEvent && !isLiveOutput(event)) {
         recordTranscriptEvent(session.transcript, event);
       }
       return batcher.emit(event);

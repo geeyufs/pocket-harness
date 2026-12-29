@@ -12,6 +12,7 @@ import {
   MAX_ARCHIVED_IMAGE_CHARS,
   MAX_ARCHIVED_IMAGE_TOTAL_CHARS,
   archiveMessagesForStorage,
+  assessCompactionBudgets,
   buildCompactionUserMessage,
   collectGroundingFacts,
   compactionThreshold,
@@ -26,6 +27,7 @@ import {
   serializeTranscriptLevel,
   splitCompletedHistory,
   trimArchivedMessages,
+  validateCompactionBudgetConfig,
   withConversationSummary,
 } from "../dist/context.js";
 
@@ -36,14 +38,167 @@ test("compaction defaults scale from a 1,048,576 token window", async () => {
   assert.equal(compactionThreshold(windowSize, reserve), 891_290);
   const keep = resolveKeepRecentTokens(windowSize, undefined);
   assert.equal(keep, 65_536);
-  assert.equal(resolveSummaryMaxTokens(windowSize, keep, undefined), 32_768);
-  assert.equal(resolveSummaryMaxTokens(windowSize, keep, 100_000), 32_768);
+  assert.equal(resolveSummaryMaxTokens(windowSize, undefined), 32_768);
+  assert.equal(resolveSummaryMaxTokens(windowSize, 100_000), 100_000);
+  assert.equal(resolveSummaryMaxTokens(windowSize, "5%"), 52_428);
+  assert.equal(resolveSummaryMaxTokens(windowSize, "10%"), 104_857);
   assert.equal(resolveKeepRecentTokens(windowSize, 12_345), 12_345);
   assert.equal(resolveCompactionReserve(100_000, "20%", undefined), 20_000);
   assert.equal(resolveCompactionReserve(100_000, 30_000, 40_000), 40_000);
-  assert.equal(resolveSummaryMaxTokens(131_072, 8_192, undefined), 4_096);
+  assert.equal(resolveSummaryMaxTokens(131_072, undefined), 4_096);
   assert.equal(resolvePrecomputeTrigger(65_536, 49_152), 45_876);
   assert.equal(resolvePrecomputeTrigger(1_048_576, 891_290), 838_862);
+});
+
+test("summaryMaxTokens and keepRecentTokens are independently resolved and handle impossible budgets transparently", () => {
+  const windowSize = 128_000;
+  const reserve = resolveCompactionReserve(windowSize, undefined, undefined); // 19,200 (15%)
+  const threshold = compactionThreshold(windowSize, reserve); // 108,800
+
+  // Default summary size stays 3.125% (4,000) across zero, tiny, default, and large keepRecentTokens.
+  for (const keepCfg of [0, 1, 500, undefined, "25%"]) {
+    const keep = resolveKeepRecentTokens(windowSize, keepCfg);
+    const summary = resolveSummaryMaxTokens(windowSize, undefined);
+    assert.equal(summary, 4_000);
+    const assessed = assessCompactionBudgets({
+      windowSize,
+      threshold,
+      keepRecentTokens: keep,
+      summaryMaxTokens: summary,
+      mandatoryTokens: 10_000,
+    });
+    assert.equal(assessed.summaryMaxTokens, 4_000);
+    assert.equal(assessed.warning, undefined);
+  }
+
+  // Explicit 5% and 10% presets are honored in full regardless of keepRecentTokens (0, 1, 500, or 25%).
+  assert.equal(resolveSummaryMaxTokens(windowSize, "5%"), 6_400);
+  assert.equal(resolveSummaryMaxTokens(windowSize, "10%"), 12_800);
+  for (const keepTokens of [0, 1, 500, 32_000]) {
+    const assessed = assessCompactionBudgets({
+      windowSize,
+      threshold,
+      keepRecentTokens: keepTokens,
+      summaryMaxTokens: 12_800,
+      mandatoryTokens: 10_000,
+    });
+    assert.equal(assessed.summaryMaxTokens, 12_800);
+    assert.equal(assessed.warning, undefined);
+  }
+
+  // Impossible summary alone (exceeds threshold after mandatory instructions/tools/prompt) caps summary (with 1.15 tolerance) and kept history transparently.
+  const impossibleSummary = assessCompactionBudgets({
+    windowSize: 100_000,
+    threshold: 83_616,
+    keepRecentTokens: 6_250,
+    summaryMaxTokens: 90_000,
+    mandatoryTokens: 20_000,
+  });
+  assert.equal(impossibleSummary.usableHistoryBudget, 63_616);
+  assert.equal(impossibleSummary.summaryMaxTokens, 55_318);
+  assert.equal(impossibleSummary.keepRecentTokens, 0);
+  assert.ok(20_000 + Math.ceil(impossibleSummary.summaryMaxTokens * 1.15) + impossibleSummary.keepRecentTokens <= 83_616);
+  assert.match(impossibleSummary.warning ?? "", /capping summary target to 55318 tokens and kept recent history to 0 tokens/i);
+
+  // Tight mandatory overhead between threshold and input ceiling uses remaining room below windowSize instead of collapsing to 1.
+  const tightMandatory = assessCompactionBudgets({
+    windowSize: 100_000,
+    threshold: 83_616,
+    keepRecentTokens: 0,
+    summaryMaxTokens: 4_000,
+    mandatoryTokens: 88_000,
+  });
+  assert.equal(tightMandatory.usableHistoryBudget, 12_000);
+  assert.equal(tightMandatory.summaryMaxTokens, 4_000);
+  assert.equal(tightMandatory.keepRecentTokens, 0);
+  assert.equal(tightMandatory.warning, undefined);
+
+  // Combined keep + summary exceeding available room enforces the combined ceiling by capping kept recent history first.
+  const combinedOverflow = assessCompactionBudgets({
+    windowSize: 100_000,
+    threshold: 83_616,
+    keepRecentTokens: 50_000,
+    summaryMaxTokens: 20_000,
+    mandatoryTokens: 20_000,
+  });
+  assert.equal(combinedOverflow.summaryMaxTokens, 20_000);
+  assert.equal(combinedOverflow.keepRecentTokens, 40_616);
+  assert.ok(20_000 + Math.ceil(combinedOverflow.summaryMaxTokens * 1.15) + combinedOverflow.keepRecentTokens <= 83_616);
+  assert.match(combinedOverflow.warning ?? "", /capping kept recent history to 40616 tokens/i);
+
+  // Oversized summary request (200k on 100k window with 1-token reserve) reports original requested value and enforces tolerance.
+  const oversizedRaw = assessCompactionBudgets({
+    windowSize: 100_000,
+    threshold: 99_999,
+    keepRecentTokens: 0,
+    summaryMaxTokens: 200_000,
+    mandatoryTokens: 0,
+  });
+  assert.equal(oversizedRaw.summaryMaxTokens, 86_955);
+  assert.ok(Math.ceil(oversizedRaw.summaryMaxTokens * 1.15) <= 99_999);
+  assert.match(oversizedRaw.warning ?? "", /summaryMaxTokens \(200000\).*capping summary target to 86955/i);
+
+  // Shared-window output reserve (maxInputTokens = 80k on 100k window) must never be consumed when mandatory >= threshold.
+  const outputReservedExceeded = assessCompactionBudgets({
+    windowSize: 100_000,
+    maxInputTokens: 80_000,
+    threshold: 80_000,
+    keepRecentTokens: 6_250,
+    summaryMaxTokens: 10_000,
+    mandatoryTokens: 85_000,
+  });
+  assert.equal(outputReservedExceeded.usableHistoryBudget, 0);
+  assert.equal(outputReservedExceeded.keepRecentTokens, 0);
+  assert.match(outputReservedExceeded.warning ?? "", /80000-token input budget/i);
+
+  const outputReservedFallback = assessCompactionBudgets({
+    windowSize: 100_000,
+    maxInputTokens: 80_000,
+    threshold: 70_000,
+    keepRecentTokens: 6_000,
+    summaryMaxTokens: 4_000,
+    mandatoryTokens: 74_000,
+  });
+  assert.equal(outputReservedFallback.usableHistoryBudget, 6_000);
+  assert.equal(outputReservedFallback.summaryMaxTokens, 4_000);
+  assert.equal(outputReservedFallback.keepRecentTokens, 1_400);
+  assert.ok(74_000 + Math.ceil(outputReservedFallback.summaryMaxTokens * 1.15) + outputReservedFallback.keepRecentTokens <= 80_000);
+
+  // Config-level cross-field validation accepts 5%/10% presets and rejects impossible combinations with raw requested numbers.
+  assert.deepEqual(
+    validateCompactionBudgetConfig({ keepRecentTokens: 0, summaryMaxTokens: "10%" }),
+    [],
+  );
+  assert.deepEqual(
+    validateCompactionBudgetConfig({
+      contextWindow: 128_000,
+      keepRecentTokens: "6.25%",
+      summaryMaxTokens: "10%",
+    }),
+    [],
+  );
+  assert.ok(
+    validateCompactionBudgetConfig({ keepRecentTokens: "60%", summaryMaxTokens: "40%" }).length > 0,
+  );
+  assert.ok(
+    validateCompactionBudgetConfig({
+      compactBuffer: "20%",
+      keepRecentTokens: "50%",
+      summaryMaxTokens: "30%",
+    }).length > 0,
+  );
+  const rawTooLargeIssues = validateCompactionBudgetConfig({
+    contextWindow: 100_000,
+    summaryMaxTokens: 200_000,
+  });
+  assert.ok(rawTooLargeIssues.some((msg) => /200000 tokens/.test(msg)));
+  assert.ok(
+    validateCompactionBudgetConfig({
+      contextWindow: 100_000,
+      keepRecentTokens: 60_000,
+      summaryMaxTokens: 30_000,
+    }).length > 0,
+  );
 });
 
 test("history split keeps whole recent turns and supports full compaction", async () => {
@@ -65,6 +220,11 @@ test("history split keeps whole recent turns and supports full compaction", asyn
   const fullReset = splitCompletedHistory(messages, 0);
   assert.deepEqual(fullReset.older, messages);
   assert.deepEqual(fullReset.recent, []);
+
+  // Learned tokenScale > 1 scales retained-turn measurements so dense providers don't overshoot keepRecentTokens.
+  const scaledSplit = splitCompletedHistory(messages, secondTurnTokens, 2);
+  assert.deepEqual(scaledSplit.older, messages);
+  assert.deepEqual(scaledSplit.recent, []);
 });
 
 test("compaction transcript reduces in levels and adds grounding facts", async () => {

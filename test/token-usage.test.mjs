@@ -6,9 +6,11 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { buildAcpUsageUpdate } from "../dist/acp/helpers.js";
 import { HarnessCore } from "../dist/agent.js";
 import {
   CliHost,
+  formatContextUsagePercent,
   formatTokenBreakdown,
   formatTurnTokenSummary,
   formatUsageReport,
@@ -576,6 +578,173 @@ test("CLI shows token summary after replies, in /usage, and in /sessions and ses
     assert.match(interactive.stderr, /\t150 tokens\t/u);
   } finally {
     await server.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("usage display shows total context percentage with parenthetical input-limit percentage only when separate", async () => {
+  // Exact spec example: 250k used, 1M context, 500k input limit -> 25% (50% input).
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, 500_000), "25% (50% input)");
+  assert.equal(formatContextUsagePercent(0, 1_000_000, 500_000), "0% (0% input)");
+  assert.equal(formatContextUsagePercent(600_000, 1_000_000, 500_000), "60% (120% input)");
+  assert.equal(formatContextUsagePercent(5_000_000, 1_000, 500), "999% (999% input)");
+
+  // Single gauge retained when there is no separate input limit or hostile/invalid values.
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000), "25%");
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, 1_000_000), "25%");
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, 1_500_000), "25%");
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, 0), "25%");
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, -100), "25%");
+  assert.equal(formatContextUsagePercent(250_000, 1_000_000, Number.NaN), "25%");
+
+  // /usage report formatting: dual gauge when separate, unchanged single gauge otherwise.
+  const dualReport = formatUsageReport({
+    contextUsed: 250_000,
+    contextWindow: 1_000_000,
+    inputLimit: 500_000,
+  });
+  assert.match(dualReport, /^context: 250,000 \/ 1,000,000 tokens — 25% \(50% input\)\n/u);
+  assert.match(dualReport, /\n  input limit: 500,000 tokens\n/u);
+
+  const singleReport = formatUsageReport({
+    contextUsed: 250_000,
+    contextWindow: 1_000_000,
+    inputLimit: 1_000_000,
+  });
+  assert.match(singleReport, /^context: 250,000 \/ 1,000,000 tokens \(25%\)\n/u);
+  assert.doesNotMatch(singleReport, /input limit:/u);
+
+  // End-of-turn summary and CliHost forward inputLimit for dual gauge and preserve single gauge otherwise.
+  assert.equal(
+    formatTurnTokenSummary(
+      { totalTokens: 500, inputTokens: 300, outputTokens: 200 },
+      undefined,
+      { used: 250_000, size: 1_000_000, inputLimit: 500_000 },
+    ),
+    "  [tokens] turn: 500 (300 in, 200 out) | context: 250,000 / 1,000,000 — 25% (50% input)\n",
+  );
+  assert.equal(
+    formatTurnTokenSummary(
+      { totalTokens: 500, inputTokens: 300, outputTokens: 200 },
+      undefined,
+      { used: 250_000, size: 1_000_000, inputLimit: 1_000_000 },
+    ),
+    "  [tokens] turn: 500 (300 in, 200 out) | context: 250,000 / 1,000,000\n",
+  );
+
+  const host = new CliHost("split-model", true, { isTTY: false });
+  const stderrChunks = [];
+  const origStderrWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk) => {
+    stderrChunks.push(String(chunk));
+    return true;
+  };
+  try {
+    host.startTurn();
+    host.emit({ type: "token_usage", usage: { totalTokens: 500, inputTokens: 300, outputTokens: 200 } });
+    host.emit({ type: "usage_update", used: 250_000, size: 1_000_000, inputLimit: 500_000 });
+    host.endTurn();
+  } finally {
+    process.stderr.write = origStderrWrite;
+  }
+  assert.deepEqual(stderrChunks, [
+    "  [tokens] turn: 500 (300 in, 200 out) | context: 250,000 / 1,000,000 — 25% (50% input)\n",
+  ]);
+
+  // ACP usage_update keeps total context window as `size` and carries separate `inputLimit` in `_meta`.
+  assert.deepEqual(
+    buildAcpUsageUpdate({
+      used: 250_000,
+      size: 1_000_000,
+      inputLimit: 500_000,
+      cacheUsage: { cachedPromptTokens: 100_000 },
+    }),
+    {
+      sessionUpdate: "usage_update",
+      used: 250_000,
+      size: 1_000_000,
+      _meta: {
+        cacheUsage: { cachedPromptTokens: 100_000 },
+        inputLimit: 500_000,
+      },
+    },
+  );
+  assert.deepEqual(
+    buildAcpUsageUpdate({
+      used: 250_000,
+      size: 1_000_000,
+      inputLimit: 1_000_000,
+    }),
+    {
+      sessionUpdate: "usage_update",
+      used: 250_000,
+      size: 1_000_000,
+    },
+  );
+
+  // End-to-end CLI check: 250k used with 1M total context and 500k input limit prints 25% (50% input).
+  const dataDir = tempDir("cli-split");
+  const workspace = tempDir("cli-split-ws");
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      if (req.method === "GET" && req.url?.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: "split-1m",
+                context_length: 1_000_000,
+                input_limit: 500_000,
+                max_output_tokens: 128_000,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "OK" } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [],
+          usage: { prompt_tokens: 250_000, completion_tokens: 10, total_tokens: 250_010 },
+        })}\n\n`,
+      );
+      res.end("data: [DONE]\n\n");
+    });
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const env = {
+    POCKET_HARNESS_NO_CONFIG: "1",
+    POCKET_HARNESS_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
+    POCKET_HARNESS_API_KEY: "test-key",
+    POCKET_HARNESS_MODEL: "split-1m",
+    POCKET_HARNESS_API_STYLE: "chat",
+    POCKET_HARNESS_DATA_DIR: dataDir,
+  };
+  try {
+    const interactive = await runInteractiveCli(
+      ["--cwd", workspace, "--yes", "--no-title"],
+      ["hello", "/usage", "/exit"],
+      { env },
+    );
+    assert.equal(interactive.code, 0, interactive.stderr);
+    assert.match(interactive.stderr, /context: 250,\d{3} \/ 1,000,000 — 25% \(50% input\)/u);
+    assert.match(interactive.stderr, /context: 250,\d{3} \/ 1,000,000 tokens — 25% \(50% input\)/u);
+    assert.match(interactive.stderr, /  input limit: 500,000 tokens/u);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }

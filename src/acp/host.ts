@@ -5,7 +5,7 @@ import type { HarnessConfig } from "../config.js";
 import { writeSessionsLog } from "../debugLog.js";
 import type { StoredCursor } from "../sessionStore.js";
 import type { AgentEvent, AgentHost, ElicitationRequest, ElicitationResponse, PermissionOutcome } from "../types.js";
-import { type AcpCursorDelivery, type AcpHostOptions, asLocations, asToolContent, batchLiveAcpDeltas, debugLog, isLiveOutput, isRecord, measureAcp, recordTranscriptEvent } from "./helpers.js";
+import { type AcpCursorDelivery, type AcpHostOptions, asLocations, asToolContent, batchLiveAcpDeltas, buildAcpUsageUpdate, debugLog, isLiveOutput, isRecord, measureAcp, recordTranscriptEvent } from "./helpers.js";
 
 export interface AcpHost extends AgentHost {
   emit(event: AgentEvent): Promise<void>;
@@ -198,12 +198,14 @@ export function makeAcpHost(
           if (event.promptCacheMissTokens !== undefined) {
             cacheMeta.promptCacheMissTokens = event.promptCacheMissTokens;
           }
-          await notifyUpdate({
-            sessionUpdate: "usage_update",
-            used: Math.max(0, Math.round(event.used)),
-            size: Math.max(1, Math.round(event.size)),
-            ...(Object.keys(cacheMeta).length > 0 ? { _meta: { cacheUsage: cacheMeta } } : {}),
-          } as acp.SessionUpdate);
+          await notifyUpdate(
+            buildAcpUsageUpdate({
+              used: event.used,
+              size: event.size,
+              inputLimit: event.inputLimit,
+              cacheUsage: cacheMeta,
+            }),
+          );
           return;
         }
         case "plan_update":

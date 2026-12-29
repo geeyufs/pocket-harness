@@ -11,7 +11,7 @@ export class CliHost implements AgentHost {
   private turnActive = false;
   private pendingTitleStatus: string | undefined;
   private turnUsage: TokenUsage | undefined;
-  private lastContextUsage: { used: number; size: number } | undefined;
+  private lastContextUsage: { used: number; size: number; inputLimit?: number } | undefined;
   private readonly isTty: boolean;
   private debugEnabled: boolean;
   private dataDir: string | undefined;
@@ -286,7 +286,11 @@ export class CliHost implements AgentHost {
         return;
       }
       case "usage_update":
-        this.lastContextUsage = { used: event.used, size: event.size };
+        this.lastContextUsage = {
+          used: event.used,
+          size: event.size,
+          ...(event.inputLimit === undefined ? {} : { inputLimit: event.inputLimit }),
+        };
         return;
       case "token_usage":
         if (this.turnActive && event.background !== true) {

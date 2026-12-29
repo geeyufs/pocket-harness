@@ -2,13 +2,12 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { HarnessCore, type AgentSession } from "../agent.js";
 import { ModelCatalog, applyModelMetadata, type CatalogModel } from "../catalog.js";
 import { type HarnessConfig } from "../config.js";
-import { effectiveContextWindow } from "../context.js";
 import { warmCurrentProcessIdentity } from "../fileLock.js";
 import { McpManager } from "../mcp.js";
 import { SessionNotFoundError, SessionStore } from "../sessionStore.js";
 import type { ClientSystemPrompt, TokenUsage } from "../types.js";
 import { WorkspaceError } from "../workspace.js";
-import { type AcpCursorDelivery, debugLog, errorMessage, isRecord } from "./helpers.js";
+import { type AcpCursorDelivery, buildAcpUsageUpdate, debugLog, errorMessage, isRecord } from "./helpers.js";
 import { type AcpHost } from "./host.js";
 import { createMcpSessionService, createSuggestionService } from "./appServices.js";
 import { configOptionsForSession, type PendingConfigChanges, toInternalError } from "./configOptions.js";
@@ -62,10 +61,15 @@ export function createAcpAppContext(
       if (!core.isLiveConfigSession(session)) continue;
       sessionModels.set(session.id, models);
       const sessionCfg = session.config ?? config;
+      let usageWindowChanged = false;
       if (activePrompts.has(session.id)) {
         pendingCatalogModels.set(session.id, models);
       } else {
+        const before = core.usageWindow(session);
         applyModelMetadata(session, sessionCfg, models);
+        const after = core.usageWindow(session);
+        usageWindowChanged =
+          before.size !== after.size || before.inputLimit !== after.inputLimit;
       }
       void notifyDuringPrompt(client, session, {
         sessionUpdate: "config_option_update",
@@ -73,6 +77,21 @@ export function createAcpAppContext(
       }).catch((error: unknown) => {
         debugLog(config, `Could not publish refreshed catalog options: ${errorMessage(error)}`);
       });
+      if (usageWindowChanged && session.contextUsedTokens !== undefined) {
+        const { size, inputLimit } = core.usageWindow(session);
+        void notifyDuringPrompt(
+          client,
+          session,
+          buildAcpUsageUpdate({
+            used: session.contextUsedTokens,
+            size,
+            inputLimit,
+            cacheUsage: session.lastCacheUsage as Record<string, unknown> | undefined,
+          }),
+        ).catch((error: unknown) => {
+          debugLog(config, `Could not publish refreshed usage window: ${errorMessage(error)}`);
+        });
+      }
     }
   });
   const cursorDeliveries = new Map<string, AcpCursorDelivery>();
@@ -345,17 +364,15 @@ export function createAcpAppContext(
     session: AgentSession,
   ): Promise<void> => {
     if (session.contextUsedTokens === undefined) return;
+    const { size, inputLimit } = core.usageWindow(session);
     await client.notify("session/update", {
       sessionId: session.id,
-      update: {
-        sessionUpdate: "usage_update",
-        used: Math.max(0, Math.round(session.contextUsedTokens)),
-        size: Math.max(
-          1,
-          Math.round(effectiveContextWindow((session.config ?? config).contextWindow, session.contextWindow)),
-        ),
-        ...(session.lastCacheUsage === undefined ? {} : { _meta: { cacheUsage: session.lastCacheUsage } }),
-      },
+      update: buildAcpUsageUpdate({
+        used: session.contextUsedTokens,
+        size,
+        inputLimit,
+        cacheUsage: session.lastCacheUsage as Record<string, unknown> | undefined,
+      }),
     });
   };
 

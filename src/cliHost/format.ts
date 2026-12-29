@@ -18,17 +18,47 @@ export function formatTokenBreakdown(usage: TokenUsage): string {
   return parts.length > 0 ? `${total} (${parts.join(", ")})` : total;
 }
 
+function normalizeSeparateInputLimit(
+  size: number,
+  inputLimit: number | undefined,
+): number | undefined {
+  if (inputLimit === undefined || !Number.isFinite(inputLimit)) return undefined;
+  const rounded = Math.round(inputLimit);
+  return rounded > 0 && rounded < size ? rounded : undefined;
+}
+
+export function formatContextUsagePercent(
+  used: number,
+  size: number,
+  inputLimit?: number,
+): string {
+  const safeUsed = Math.max(0, Math.round(used));
+  const safeSize = Math.max(1, Math.round(size));
+  const totalPercent = Math.min(999, Math.round((safeUsed / safeSize) * 100));
+  const separateInput = normalizeSeparateInputLimit(safeSize, inputLimit);
+  if (separateInput === undefined) return `${totalPercent}%`;
+  const inputPercent = Math.min(999, Math.round((safeUsed / separateInput) * 100));
+  return `${totalPercent}% (${inputPercent}% input)`;
+}
+
 export function formatTurnTokenSummary(
   turnUsage: TokenUsage,
   sessionUsage?: TokenUsage,
-  context?: { used: number; size: number },
+  context?: { used: number; size: number; inputLimit?: number },
 ): string {
   const segments = [`turn: ${formatTokenBreakdown(turnUsage)}`];
   if (sessionUsage !== undefined && sessionUsage.totalTokens > turnUsage.totalTokens) {
     segments.push(`session: ${formatTokenCount(sessionUsage.totalTokens)} total`);
   }
   if (context !== undefined) {
-    segments.push(`context: ${formatTokenCount(context.used)} / ${formatTokenCount(context.size)}`);
+    const safeUsed = Math.max(0, Math.round(context.used));
+    const safeSize = Math.max(1, Math.round(context.size));
+    const separateInput = normalizeSeparateInputLimit(safeSize, context.inputLimit);
+    const contextText =
+      separateInput === undefined
+        ? `context: ${formatTokenCount(safeUsed)} / ${formatTokenCount(safeSize)}`
+        : `context: ${formatTokenCount(safeUsed)} / ${formatTokenCount(safeSize)} — ${formatContextUsagePercent(safeUsed, safeSize, separateInput)}`;
+    segments.push(contextText);
   }
   return `  [tokens] ${segments.join(" | ")}\n`;
 }
@@ -36,14 +66,21 @@ export function formatTurnTokenSummary(
 export function formatUsageReport(options: {
   contextUsed?: number;
   contextWindow: number;
+  inputLimit?: number;
   tokenUsage?: TokenUsage;
 }): string {
   const used = Math.max(0, Math.round(options.contextUsed ?? 0));
   const size = Math.max(1, Math.round(options.contextWindow));
-  const percent = Math.min(999, Math.round((used / size) * 100));
-  const lines = [
-    `context: ${formatTokenCount(used)} / ${formatTokenCount(size)} tokens (${percent}%)`,
-  ];
+  const separateInput = normalizeSeparateInputLimit(size, options.inputLimit);
+  const lines =
+    separateInput === undefined
+      ? [
+          `context: ${formatTokenCount(used)} / ${formatTokenCount(size)} tokens (${formatContextUsagePercent(used, size)})`,
+        ]
+      : [
+          `context: ${formatTokenCount(used)} / ${formatTokenCount(size)} tokens — ${formatContextUsagePercent(used, size, separateInput)}`,
+          `  input limit: ${formatTokenCount(separateInput)} tokens`,
+        ];
   const usage = options.tokenUsage;
   if (usage === undefined) {
     lines.push("session tokens: none recorded yet");

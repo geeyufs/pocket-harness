@@ -4723,3 +4723,110 @@ test("ACP revoking full_access mid-turn takes effect immediately for subsequent 
   const resumed = await client.request("session/resume", { sessionId, cwd: workspace, mcpServers: [] });
   assert.equal(resumed.configOptions.find((opt) => opt.id === "access_mode").currentValue, "default");
 });
+
+test("ACP late background catalog refresh republishes usage_update with updated size and inputLimit", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-late-usage-ws-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-acp-late-usage-data-"));
+  const sockets = new Set();
+  let holdModels = false;
+  let releaseModels = () => {};
+  let modelsGate = Promise.resolve();
+  let served = [{ id: "split-model", context_length: 128_000 }];
+  const server = http.createServer(async (request, response) => {
+    if (request.method === "GET" && request.url === "/v1/models") {
+      if (holdModels) await modelsGate;
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: served }));
+      return;
+    }
+    for await (const _chunk of request) {
+      // drain
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Hi" } }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+    response.write(
+      `data: ${JSON.stringify({
+        choices: [],
+        usage: { prompt_tokens: 250_000, completion_tokens: 10, total_tokens: 250_010 },
+      })}\n\n`,
+    );
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const env = {
+    ...serverEnvironment(baseUrl, dataDir),
+    HOME: dataDir,
+    USERPROFILE: dataDir,
+    POCKET_HARNESS_API_STYLE: "chat",
+    POCKET_HARNESS_MODEL: "split-model",
+  };
+  let secondClient;
+  try {
+    let sessionId;
+    const firstClient = new AcpClient(env);
+    try {
+      await firstClient.request("initialize", t3InitializeParams());
+      const created = await firstClient.request("session/new", { cwd: workspace, mcpServers: [] });
+      sessionId = created.sessionId;
+      await firstClient.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: "Hello" }],
+      });
+    } finally {
+      await firstClient.close();
+    }
+
+    // Reopen session while /models is delayed and will update limits to 1M context / 500k inputLimit.
+    holdModels = true;
+    modelsGate = new Promise((resolve) => {
+      releaseModels = resolve;
+    });
+    served = [{ id: "split-model", context_length: 1_000_000, input_limit: 500_000 }];
+
+    secondClient = new AcpClient(env);
+    await secondClient.request("initialize", t3InitializeParams());
+    await secondClient.request("session/resume", { sessionId, cwd: workspace, mcpServers: [] });
+
+    const beforeRefreshUsage = [...secondClient.notifications]
+      .reverse()
+      .find(
+        (message) =>
+          message.method === "session/update" &&
+          message.params.update.sessionUpdate === "usage_update",
+      );
+    assert.ok(beforeRefreshUsage);
+    assert.equal(beforeRefreshUsage.params.update.size, 128_000);
+    assert.equal(beforeRefreshUsage.params.update._meta?.inputLimit, undefined);
+
+    const beforeCount = secondClient.notifications.length;
+    releaseModels();
+
+    const deadline = Date.now() + 5_000;
+    let refreshedUsage;
+    while (Date.now() < deadline && refreshedUsage === undefined) {
+      refreshedUsage = secondClient.notifications
+        .slice(beforeCount)
+        .find(
+          (message) =>
+            message.method === "session/update" &&
+            message.params.update.sessionUpdate === "usage_update",
+        );
+      if (refreshedUsage === undefined) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(refreshedUsage, "expected usage_update to be republished after late catalog refresh");
+    assert.equal(refreshedUsage.params.update.size, 1_000_000);
+    assert.equal(refreshedUsage.params.update._meta?.inputLimit, 500_000);
+  } finally {
+    if (secondClient) await secondClient.close();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

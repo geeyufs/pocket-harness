@@ -389,10 +389,12 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         continue;
       }
       if (trimmed === "/usage") {
+        const usageWindow = core.usageWindow(session);
         process.stderr.write(
           runtime.formatUsageReport({
             contextUsed: session.contextUsedTokens,
-            contextWindow: core.contextWindowSize(session),
+            contextWindow: usageWindow.size,
+            inputLimit: usageWindow.inputLimit,
             tokenUsage: session.tokenUsage,
           }),
         );

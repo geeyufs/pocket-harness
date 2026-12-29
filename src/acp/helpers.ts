@@ -42,6 +42,37 @@ export function asLocations(locations: ToolLocation[]): acp.ToolCallLocation[] {
   return locations as unknown as acp.ToolCallLocation[];
 }
 
+export function buildAcpUsageUpdate(input: {
+  used: number;
+  size: number;
+  inputLimit?: number;
+  cacheUsage?: Record<string, unknown>;
+}): acp.SessionUpdate {
+  const used = Math.max(0, Math.round(input.used));
+  const size = Math.max(1, Math.round(input.size));
+  const roundedInputLimit =
+    input.inputLimit !== undefined && Number.isFinite(input.inputLimit)
+      ? Math.round(input.inputLimit)
+      : undefined;
+  const inputLimit =
+    roundedInputLimit !== undefined && roundedInputLimit > 0 && roundedInputLimit < size
+      ? roundedInputLimit
+      : undefined;
+  const meta: Record<string, unknown> = {};
+  if (input.cacheUsage !== undefined && Object.keys(input.cacheUsage).length > 0) {
+    meta.cacheUsage = input.cacheUsage;
+  }
+  if (inputLimit !== undefined) {
+    meta.inputLimit = inputLimit;
+  }
+  return {
+    sessionUpdate: "usage_update",
+    used,
+    size,
+    ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+  } as acp.SessionUpdate;
+}
+
 // Bound each inline image before prompt setup decodes and compresses it.
 const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
 

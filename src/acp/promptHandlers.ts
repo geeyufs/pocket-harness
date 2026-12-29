@@ -6,11 +6,10 @@ import { matchRestoreGitCommand } from "../agent/gitBackupFlow.js";
 import { matchRecycleBinCommand } from "../agent/recycleBinFlow.js";
 import { STARTUP_CATALOG_GRACE_MS, applyModelMetadata } from "../catalog.js";
 import { parseReasoningEffort, type ReasoningEffort } from "../config.js";
-import { effectiveContextWindow } from "../context.js";
 import { addTokenUsage } from "../llm.js";
 import { SessionNotFoundError } from "../sessionStore.js";
 import type { PromptContent, TokenUsage } from "../types.js";
-import { debugLog, errorMessage, isRecord, measureAcp, promptToContent, toPromptResponseUsage } from "./helpers.js";
+import { buildAcpUsageUpdate, debugLog, errorMessage, isRecord, measureAcp, promptToContent, toPromptResponseUsage } from "./helpers.js";
 import { makeAcpHost } from "./host.js";
 import { availableReasoningEfforts, configOptionsForSession, type PendingConfigChanges, toInternalError } from "./configOptions.js";
 import type { AcpAppContext, ActivePrompt } from "./appContext.js";
@@ -151,16 +150,15 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
         throw toInternalError(error);
       }
       if (configId === "model" && session.contextUsedTokens !== undefined) {
+        const { size, inputLimit } = core.usageWindow(session);
         await context.client.notify("session/update", {
           sessionId,
-          update: {
-            sessionUpdate: "usage_update",
-            used: Math.max(0, Math.round(session.contextUsedTokens)),
-            size: Math.max(
-              1,
-              Math.round(effectiveContextWindow((session.config ?? config).contextWindow, session.contextWindow)),
-            ),
-          },
+          update: buildAcpUsageUpdate({
+            used: session.contextUsedTokens,
+            size,
+            inputLimit,
+            cacheUsage: session.lastCacheUsage as Record<string, unknown> | undefined,
+          }),
         });
       }
       return { configOptions: configOptionsForSession(models, session) };
@@ -190,6 +188,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           if (pending !== undefined || refreshedModels !== undefined) {
             const latestModels = refreshedModels ?? pending?.models ?? [];
             let changed = false;
+            const usageBefore = core.usageWindow(target);
             if (pending?.model !== undefined) {
               core.setSessionModel(target, pending.model);
               applyModelMetadata(target, target.config ?? config, latestModels);
@@ -197,6 +196,10 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             } else if (refreshedModels !== undefined) {
               applyModelMetadata(target, target.config ?? config, latestModels);
             }
+            const usageAfter = core.usageWindow(target);
+            const usageWindowChanged =
+              usageBefore.size !== usageAfter.size ||
+              usageBefore.inputLimit !== usageAfter.inputLimit;
             if (pending?.reasoningEffort !== undefined) {
               const effort = pending.reasoningEffort;
               target.reasoningEffort = effort === "default" || availableReasoningEfforts(latestModels, target, target.model).includes(effort)
@@ -218,17 +221,18 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
                 debugLog(config, `Could not save deferred config changes for ${sessionId}: ${errorMessage(error)}`);
               }
             }
-            if (pending?.model !== undefined && target.contextUsedTokens !== undefined) {
+            if (
+              (pending?.model !== undefined || usageWindowChanged) &&
+              target.contextUsedTokens !== undefined
+            ) {
               void context.client.notify("session/update", {
                 sessionId,
-                update: {
-                  sessionUpdate: "usage_update",
-                  used: Math.max(0, Math.round(target.contextUsedTokens)),
-                  size: Math.max(
-                    1,
-                    Math.round(effectiveContextWindow((target.config ?? config).contextWindow, target.contextWindow)),
-                  ),
-                },
+                update: buildAcpUsageUpdate({
+                  used: target.contextUsedTokens,
+                  size: usageAfter.size,
+                  inputLimit: usageAfter.inputLimit,
+                  cacheUsage: target.lastCacheUsage as Record<string, unknown> | undefined,
+                }),
               }).catch((error: unknown) => {
                 debugLog(config, `Could not publish deferred usage update: ${errorMessage(error)}`);
               });

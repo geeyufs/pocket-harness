@@ -633,6 +633,50 @@ test("manual compaction retries context overflow for text and media without losi
   }
 });
 
+test("manual compaction retries with a shorter transcript under the explicit request cap", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-byte-cap-"));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-compact-byte-cap-data-"));
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(Buffer.concat(chunks));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: "The goal is to keep the useful findings." }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dataDir, {
+    apiStyle: "chat",
+    autoCompact: false,
+    precomputeCompaction: false,
+    contextWindow: 1_000_000,
+    maxRequestBytes: 256 * 1024,
+  });
+  const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
+  const session = await core.newSession(workspace);
+  session.messages.push(
+    { role: "user", content: "Keep the useful findings." },
+    { role: "assistant", content: null, tool_calls: [{ id: "call_large", type: "function", function: { name: "read_file", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call_large", content: `${"a".repeat(135_000)}MIDDLE_TO_CLIP${"b".repeat(135_000)}` },
+    { role: "assistant", content: "Findings acknowledged." },
+  );
+  const host = { emit: async () => {}, requestPermission: async () => "allow" };
+  assert.equal(await core.prompt(session, { text: "/compact" }, host, AbortSignal.timeout(5000)), "end_turn");
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].length <= config.maxRequestBytes);
+  assert.match(requests[0].toString("utf8"), /Keep the useful findings/);
+  assert.doesNotMatch(requests[0].toString("utf8"), /MIDDLE_TO_CLIP/);
+  assert.match(session.historySummary, /keep the useful findings/);
+});
+
 test("continue recovers from context overflow using the token ratio learned from the provider", async () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-overflow-ratio-"));
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-overflow-ratio-data-"));

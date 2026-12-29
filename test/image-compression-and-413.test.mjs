@@ -24,6 +24,7 @@ import {
   targetScaledDimensions,
 } from "../dist/imageCompress.js";
 import { extractJpegMetadata, injectJpegMetadataSegments, readTiffOrientation } from "../dist/imageMetadata.js";
+import { streamChatCompletion } from "../dist/llm.js";
 import { convertMcpCallResult, convertPromptResult, convertResourceReadResult } from "../dist/mcp/convert.js";
 import { MAX_MCP_MESSAGE_CHARS, MAX_MCP_RAW_IMAGE_BYTES } from "../dist/mcp/types.js";
 import { SessionStore } from "../dist/sessionStore.js";
@@ -589,7 +590,7 @@ test("proactive byte-budget pruning trims older tool images with hysteresis befo
     assert.equal(await core.prompt(session, { text: "Take 4 shots" }, host, new AbortController().signal), "end_turn");
     assert.equal(events.some((e) => e.type === "compaction_started"), false);
     assert.ok(debug.some((line) => line.includes("Pruned") && line.includes("older tool image")));
-    assert.ok(maxSeenBytes.value < 350_000, `expected bounded request bytes, saw ${maxSeenBytes.value}`);
+    assert.ok(maxSeenBytes.value <= config.maxRequestBytes, `expected bounded request bytes, saw ${maxSeenBytes.value}`);
     assert.ok(
       lastRequestBody.messages.some(
         (m) => m.role === "user" && Array.isArray(m.content) &&
@@ -603,6 +604,133 @@ test("proactive byte-budget pruning trims older tool images with hysteresis befo
     fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test("explicit request cap uses final UTF-8 JSON bytes for Chat and Responses", async (t) => {
+  const seenBytes = [];
+  const server = http.createServer(async (request, response) => {
+    seenBytes.push((await readRawRequest(request)).rawBytes);
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (request.url.endsWith("/responses")) {
+      response.end(sse({ type: "response.completed", response: { status: "completed", output: [] } }));
+    } else {
+      response.write(sse({ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }));
+      response.end("data: [DONE]\n\n");
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  for (const apiStyle of ["chat", "responses"]) {
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, ".", {
+      apiStyle,
+      requestRetries: 2,
+      extraBody: { metadata: { custom: "😀".repeat(70_000) } },
+    });
+    const send = (maxRequestBytes) => streamChatCompletion(
+      { ...config, maxRequestBytes }, [{ role: "user", content: "Hi" }], [], AbortSignal.timeout(5000), () => {},
+    );
+    await send(undefined);
+    const measured = seenBytes.at(-1);
+    assert.ok(measured > 280_000);
+    await send(measured);
+    assert.equal(seenBytes.at(-1), measured);
+    const beforeRejection = seenBytes.length;
+    await assert.rejects(send(measured - 1), {
+      requestBytes: measured,
+      limit: measured - 1,
+      message: new RegExp(`${measured} bytes.*maxRequestBytes \\(${measured - 1} bytes\\).*not sent`),
+    });
+    assert.equal(seenBytes.length, beforeRejection);
+  }
+  assert.equal(seenBytes.length, 4);
+});
+
+test("an irreducible explicit cap failure sends no request and keeps proactively pruned images", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-local-cap-"));
+  let requests = 0;
+  const server = http.createServer((request, response) => {
+    requests++;
+    request.resume();
+    response.writeHead(500).end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const store = new SessionStore(dir, { snapshotFsync: false });
+  const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dir, {
+    autoCompact: false,
+    maxRequestBytes: 300_000,
+  });
+  const core = new HarnessCore(config, store);
+  const session = await core.newSession(dir);
+  const originalImages = ["A", "B"].map((part) => ({
+    role: "user", origin: "tool", content: [{ type: "image", mimeType: "image/webp", data: part.repeat(120_000) }],
+  }));
+  session.messages.push(...originalImages, { role: "assistant", content: "Saw both images." });
+  const debug = [];
+  const host = { emit: async () => {}, requestPermission: async () => "allow", debug: (line) => debug.push(line) };
+  await assert.rejects(core.prompt(session, { text: "😀".repeat(90_000) }, host, AbortSignal.timeout(5000)),
+    /exceeds maxRequestBytes \(300000 bytes\).*not sent/);
+  assert.ok(debug.some((line) => line.includes("Pruned 1 older tool image")));
+  assert.equal(requests, 0);
+  const saved = await store.loadAsync(session.id);
+  for (const state of [session, saved]) {
+    assert.deepEqual(state.messages.slice(0, 2), originalImages);
+    assert.equal(state.learnedRequestByteLimit, undefined);
+    assert.deepEqual(state.archivedMessages ?? [], []);
+  }
+});
+
+test("automatic pruning trims old inline images above 25 MiB and protects user images under a learned budget", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-harness-auto-image-window-"));
+  const sentImages = [];
+  const server = http.createServer(async (request, response) => {
+    const { body } = await readRawRequest(request);
+    sentImages.push(body.messages.flatMap((message) => Array.isArray(message.content) ? message.content : [])
+      .filter((part) => part.type === "image_url")
+      .map((part) => part.image_url.url.slice("data:image/webp;base64,".length, "data:image/webp;base64,".length + 1)));
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.write(sse({ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }));
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  const config = makeConfig(`http://127.0.0.1:${server.address().port}/v1`, dir, { autoCompact: false });
+  const core = new HarnessCore(config, new SessionStore(dir, { snapshotFsync: false }));
+  const session = await core.newSession(dir);
+  const imageMessage = (part, origin, bytes = 9 * 1024 * 1024) => ({
+    role: "user", ...(origin === undefined ? {} : { origin }),
+    content: [{ type: "image", mimeType: "image/webp", data: part.repeat(bytes) }],
+  });
+  const host = { emit: async () => {}, requestPermission: async () => "allow" };
+  session.messages.push(imageMessage("A"), imageMessage("B", "tool"));
+  assert.equal(await core.prompt(session, { text: "Describe both" }, host, AbortSignal.timeout(15_000)), "end_turn");
+  session.messages.push(imageMessage("C"));
+  assert.equal(await core.prompt(session, { text: "Describe the latest" }, host, AbortSignal.timeout(15_000)), "end_turn");
+  assert.deepEqual(sentImages, [["A", "B"], ["C"]]);
+  assert.equal(session.learnedRequestByteLimit, undefined);
+
+  const learnedSession = await core.newSession(dir);
+  learnedSession.learnedRequestByteLimit = 1_000_000;
+  learnedSession.messages.push(
+    imageMessage("D", "tool", 120_000),
+    imageMessage("E", undefined, 700_000),
+    imageMessage("F", undefined, 700_000),
+    imageMessage("G", "tool", 120_000),
+  );
+  assert.equal(await core.prompt(learnedSession, { text: "Compare the screenshots" }, host, AbortSignal.timeout(5000)), "end_turn");
+  assert.deepEqual(sentImages.at(-1), ["E", "F", "G"]);
 });
 
 test("compactActiveTurn skips tiny exchanges before an image barrier instead of failing on 2 messages", async () => {
@@ -1149,7 +1277,7 @@ test("web_fetch compresses large fetched PNGs, Responses chaining skips pruning 
     ];
     chained.providerResponseState = { responseId: "resp_1", nextInputIndex: 3 };
     const host = { emit: async () => {}, requestPermission: async () => "allow" };
-    await core.rt.autoCompaction.autoCompactIfNeeded(chained, host, new AbortController().signal, cfg, []);
+    assert.equal(core.rt.promptRunner.prepareProactiveImageReduction(chained, cfg, [], host), undefined);
     // Earlier chained image must still be untouched and chain intact
     assert.equal(chained.providerResponseState?.responseId, "resp_1");
     assert.ok(Array.isArray(chained.messages[1].content) && chained.messages[1].content[0].type === "image");
@@ -2031,8 +2159,15 @@ test("Round-2 fixes: tiny-image 413 handoff replaces without compacting, proacti
   const sockets = new Set();
   const summaries = [];
   const requestBodies = [];
+  let chainedBody;
   const server = http.createServer(async (request, response) => {
     const { body } = await readRawRequest(request);
+    if (request.url.endsWith("/responses")) {
+      chainedBody = body;
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end(sse({ type: "response.completed", response: { id: "resp_next", status: "completed", output: [] } }));
+      return;
+    }
     if (body.tools === undefined) {
       summaries.push(body);
       response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -2078,24 +2213,30 @@ test("Round-2 fixes: tiny-image 413 handoff replaces without compacting, proacti
     assert.ok(requestBodies.length >= 2);
 
     // 3. Proactive pruning during Responses chaining does NOT remove accepted earlier tool images or clear responseId
-    const chainSession = await core.newSession(ws);
+    const chainCore = new HarnessCore({ ...cfg, apiStyle: "responses", responsesPreviousResponseId: true }, store);
+    const chainSession = await chainCore.newSession(ws);
     const fakeToolImg = Buffer.alloc(60_000, 9).toString("base64");
+    const latestToolImg = Buffer.alloc(1_000, 8).toString("base64");
     chainSession.messages.push(
       { role: "user", content: "Turn 1" },
       { role: "user", origin: "tool", content: [{ type: "image", mimeType: "image/jpeg", data: fakeToolImg }] },
       { role: "assistant", content: "Done turn 1" },
-      { role: "user", content: "A".repeat(40_000) },
+      { role: "user", origin: "tool", content: [{ type: "image", mimeType: "image/jpeg", data: fakeToolImg }] },
+      { role: "user", origin: "tool", content: [{ type: "image", mimeType: "image/jpeg", data: latestToolImg }] },
     );
     chainSession.providerResponseState = { responseId: "resp_accepted", nextInputIndex: 3 };
     chainSession.learnedRequestByteLimit = 30_000;
-    await core.rt.autoCompaction.autoCompactIfNeeded(
+    assert.equal(await chainCore.prompt(
       chainSession,
+      { text: "Follow up" },
       { emit: async () => {}, requestPermission: async () => "allow" },
       new AbortController().signal,
-      { ...cfg, apiStyle: "responses", responsesPreviousResponseId: true },
-      [],
-    );
-    assert.equal(chainSession.providerResponseState?.responseId, "resp_accepted", "proactive prune must preserve Responses chain");
+    ), "end_turn");
+    assert.equal(chainedBody.previous_response_id, "resp_accepted");
+    assert.equal(chainSession.providerResponseState?.responseId, "resp_next");
+    const chainedImages = chainedBody.input.flatMap((item) => item.content ?? []).filter((part) => part.type === "input_image");
+    assert.deepEqual(chainedImages.map((part) => part.image_url), [`data:image/jpeg;base64,${latestToolImg}`]);
+    assert.equal(chainSession.messages[3].content[0].type, "text", "older unsent image should be pruned");
     assert.ok(
       Array.isArray(chainSession.messages[1].content) && chainSession.messages[1].content.some((p) => p.type === "image"),
       "earlier accepted tool image must remain untouched during proactive chained pruning",

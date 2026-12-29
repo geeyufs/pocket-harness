@@ -3,6 +3,7 @@ import type { CompactionMetadata, LoadedSkillRef } from "../context.js";
 import type { HookDefinition, PluginTool, RemoteSkillCatalogEntry, RemoteSkillCatalogOutcome, SkillInfo } from "../extensibility.js";
 import type { InstructionFile } from "../instructions.js";
 import { LlmError, isContextOverflowError, isOutputLimitError, type LlmToolCall } from "../llm.js";
+import { RequestBodyLimitError } from "../llm/errors.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
 import type { PendingGitPreview, ShellJobManager } from "../tools.js";
 import { TurnFileRecorder } from "../turnFiles.js";
@@ -158,10 +159,11 @@ export function isPrunedToolOutput(content: string): boolean {
 }
 
 export function isCompactionSizeFailure(error: unknown): boolean {
-  return (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
-    error.code === "compaction_summary_too_long" ||
-    error.code === "compaction_transcript_unavailable")) ||
-  isContextOverflowError(error) || isOutputLimitError(error);
+  return error instanceof RequestBodyLimitError ||
+    (error instanceof LlmError && (error.code === "compaction_summary_truncated" ||
+      error.code === "compaction_summary_too_long" ||
+      error.code === "compaction_transcript_unavailable")) ||
+    isContextOverflowError(error) || isOutputLimitError(error);
 }
 
 export interface AgentSession {

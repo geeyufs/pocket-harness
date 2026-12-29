@@ -11,11 +11,10 @@ test("JSON dataDir is honored, validated, and overridden by the environment", as
   try {
     const dist = path.join(root, "dist");
     const home = path.join(root, "home");
-    fs.mkdirSync(dist);
     fs.mkdirSync(home);
     const originalDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist");
-    for (const file of ["config.js", "version.js"]) fs.copyFileSync(path.join(originalDist, file), path.join(dist, file));
-    fs.cpSync(path.join(originalDist, "config"), path.join(dist, "config"), { recursive: true });
+    fs.cpSync(originalDist, dist, { recursive: true });
+    fs.symlinkSync(path.resolve(originalDist, "../node_modules"), path.join(root, "node_modules"), process.platform === "win32" ? "junction" : "dir");
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
     const script = `import { loadConfig } from ${JSON.stringify(pathToFileURL(path.join(dist, "config.js")).href)}; console.log(JSON.stringify(loadConfig()));`;
     const env = { ...process.env, HOME: home, USERPROFILE: home };

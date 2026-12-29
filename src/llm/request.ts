@@ -4,7 +4,7 @@ import { channel } from "node:diagnostics_channel";
 import { abortError } from "../abort.js";
 import type { HarnessConfig } from "../config.js";
 import { writeSessionsLog, writeTokenLog } from "../debugLog.js";
-import { LlmError } from "./errors.js";
+import { LlmError, RequestBodyLimitError } from "./errors.js";
 import { errorMessage, isRecord, parseRetryAfter } from "./stream.js";
 import { type IdleTimeout, MAX_ERROR_BODY_PARSE_CHARS, parseHttpErrorBody, readResponseTextWithIdleTimeout } from "./sse.js";
 
@@ -303,13 +303,19 @@ export async function openModelResponse(
   const requestSignal = AbortSignal.any([signal, timeoutSignal]);
   const url = providerUrl(config, path);
   const started = performance.now();
+  const serializedBody = JSON.stringify(body);
+  const limit = config.maxRequestBytes;
+  const requestBytes = limit === undefined ? undefined : Buffer.byteLength(serializedBody, "utf8");
+  if (limit !== undefined && requestBytes !== undefined && requestBytes > limit) {
+    throw new RequestBodyLimitError(requestBytes, limit);
+  }
   if (trace !== undefined) logRequestFingerprints(config, path, body, trace.id);
   let response: Response;
   try {
     const init: RequestInit = {
       method: "POST",
       headers: modelHeaders(config),
-      body: JSON.stringify(body),
+      body: serializedBody,
       signal: requestSignal,
     };
     response = trace === undefined ? await fetch(url, init) : await fetchWithUploadTiming(url, init, trace);
@@ -338,6 +344,9 @@ export async function openModelResponse(
   idle.touch();
 
   if (!response.ok) {
+    const rejectedRequestBytes = response.status === 413
+      ? requestBytes ?? Buffer.byteLength(serializedBody, "utf8")
+      : undefined;
     let text: string;
     try {
       text = await readResponseTextWithIdleTimeout(
@@ -358,13 +367,14 @@ export async function openModelResponse(
       }
       throw new LlmError(
         `Model request failed while reading HTTP ${response.status} response: ${errorMessage(error)}`,
-        { status: response.status, retryable: true },
+        { status: response.status, retryable: response.status !== 413, requestBytes: rejectedRequestBytes },
       );
     }
     const { message, code, classificationText } = parseHttpErrorBody(text, response.status);
     const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
     throw new LlmError(message, {
       status: response.status,
+      requestBytes: rejectedRequestBytes,
       ...(code === undefined ? {} : { code }),
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       ...(classificationText === undefined ? {} : { classificationText }),

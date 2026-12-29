@@ -9,6 +9,7 @@ import { HarnessCore } from "../dist/agent.js";
 import { estimateMessageTokens } from "../dist/context.js";
 import { streamChatCompletion } from "../dist/llm.js";
 import { McpManager } from "../dist/mcp.js";
+import { MAX_MCP_RAW_IMAGE_BYTES } from "../dist/mcp/types.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { detectShell, executeTool } from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
@@ -267,27 +268,64 @@ test("PowerShell respects recovery after a native failure and still reports unha
   } finally { removeDir(root); }
 });
 
+function gifWithPadding(paddingBytes) {
+  const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+  const block = Buffer.alloc(256, 65);
+  block[0] = 255;
+  const chunks = [gif.subarray(0, -1), Buffer.from([0x21, 0xfe])];
+  while (paddingBytes >= 255) {
+    chunks.push(block);
+    paddingBytes -= 255;
+  }
+  if (paddingBytes > 0) chunks.push(Buffer.from([paddingBytes]), block.subarray(1, paddingBytes + 1));
+  chunks.push(Buffer.from([0, 0x3b]));
+  return Buffer.concat(chunks).toString("base64");
+}
+
 test("stdio MCP accepts images beyond the old buffer limit and rejects oversized images without disconnecting", async () => {
-  const program = `const rl=require('readline').createInterface({input:process.stdin});rl.on('line',s=>{const m=JSON.parse(s);if(m.id===undefined)return;let result;if(m.method==='initialize')result={protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'mock',version:'1'}};else if(m.method==='tools/list')result={tools:[{name:'image',inputSchema:{type:'object',properties:{}}}]};else if(m.method==='tools/call')result={content:(m.params.arguments.sizes||[m.params.arguments.size]).map(size=>({type:'image',mimeType:'image/png',data:Buffer.alloc(size,1).toString('base64')}))};else return;process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n')});`;
+  const program = `
+    ${gifWithPadding.toString()}
+    const rl = require("readline").createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      const message = JSON.parse(line);
+      if (message.id === undefined) return;
+      let result;
+      if (message.method === "initialize") {
+        result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "mock", version: "1" } };
+      } else if (message.method === "tools/list") {
+        result = { tools: [{ name: "image", inputSchema: { type: "object", properties: {} } }] };
+      } else if (message.method === "tools/call") {
+        const { sizes, size } = message.params.arguments;
+        result = { content: (sizes ?? [size]).map((bytes) => ({
+          type: "image",
+          mimeType: "image/gif",
+          data: gifWithPadding(bytes),
+        })) };
+      } else {
+        return;
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+    });`;
   const manager = new McpManager();
   try {
     const bindings = await manager.connectSession("s", [{ transport: "stdio", name: "mock", command: process.execPath, args: ["-e", program], env: [] }], process.cwd());
     const signal = new AbortController().signal;
     const accepted = await bindings[0].call({ size: 3_100_000 }, signal);
     assert.equal(accepted.images.length, 1);
-    assert.equal(Buffer.from(accepted.images[0].data, "base64").length, 3_100_000);
-    const atLimit = await bindings[0].call({ size: 20 * 1024 * 1024 }, signal);
-    assert.equal(Buffer.from(atLimit.images[0].data, "base64").length, 20 * 1024 * 1024);
+    assert.ok(Buffer.from(accepted.images[0].data, "base64").length < 3_100_000);
+    const aboveOldLimit = await bindings[0].call({ size: 20 * 1024 * 1024 }, signal);
+    assert.equal(aboveOldLimit.images.length, 1);
     const multiple = await bindings[0].call({ sizes: [15 * 1024 * 1024, 15 * 1024 * 1024] }, signal);
-    assert.deepEqual(multiple.images.map((image) => Buffer.from(image.data, "base64").length), [15 * 1024 * 1024, 15 * 1024 * 1024]);
-    const rejected = await bindings[0].call({ size: 20 * 1024 * 1024 + 1 }, signal);
+    assert.equal(multiple.images.length, 2);
+    const rejected = await bindings[0].call({ size: MAX_MCP_RAW_IMAGE_BYTES + 1 }, signal);
     assert.equal(rejected.images, undefined);
-    assert.match(rejected.text, /image omitted.*exceeds/);
+    assert.match(rejected.text, /image omitted.*exceeds.*raw limit/);
     assert.equal((await bindings[0].call({ size: 3 }, signal)).images.length, 1);
   } finally { manager.closeAll(); }
 });
 
 test("HTTP MCP reconnects and refreshes tools and forwards embedded image resources", async () => {
+  const embeddedImage = gifWithPadding(0);
   let current = "first";
   let stream;
   let connected;
@@ -310,10 +348,10 @@ test("HTTP MCP reconnects and refreshes tools and forwards embedded image resour
       if (message.method === "initialize") result = { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } }, serverInfo: { name: "mock", version: "1" } };
       else if (message.method === "tools/list") result = { tools: [{ name: current, inputSchema: { type: "object", properties: {} } }] };
       else result = { content: [
-        { type: "resource", resource: { uri: "test://valid", mimeType: "image/png", blob: "AQID" } },
+        { type: "resource", resource: { uri: "test://valid", mimeType: "image/gif", blob: embeddedImage } },
         { type: "resource", resource: { uri: "test://invalid", mimeType: "image/png", blob: "not-base64" } },
-        { type: "image", mimeType: "image/png", data: Buffer.alloc(3_100_000, 1).toString("base64") },
-        { type: "image", mimeType: "image/png", data: Buffer.alloc(25 * 1024 * 1024, 1).toString("base64") },
+        { type: "image", mimeType: "image/gif", data: gifWithPadding(3_100_000) },
+        { type: "image", mimeType: "image/png", data: "AQID" },
       ] };
       if (message.method === "tools/call") {
         response.setHeader("Content-Type", "text/event-stream");
@@ -329,10 +367,10 @@ test("HTTP MCP reconnects and refreshes tools and forwards embedded image resour
       await streamReady;
       const outcome = await bindings[0].call({}, new AbortController().signal);
       assert.equal(outcome.images.length, 2);
-      assert.equal(outcome.images[0].data, "AQID");
-      assert.equal(Buffer.from(outcome.images[1].data, "base64").length, 3_100_000);
+      assert.equal(outcome.images[0].data, embeddedImage);
+      assert.ok(Buffer.from(outcome.images[1].data, "base64").length < 3_100_000);
       assert.match(outcome.text, /invalid base64/);
-      assert.match(outcome.text, /image omitted.*exceeds/);
+      assert.match(outcome.text, /image omitted.*not a valid supported image/);
       current = "second";
       stream.end();
       let timer;

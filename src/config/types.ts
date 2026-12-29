@@ -2,7 +2,9 @@ import type { CompactBuffer } from "../context.js";
 
 export const MAX_TIMER_DELAY_MS = 24 * 24 * 60 * 60 * 1000;
 
-export const DEFAULT_MAX_REQUEST_BYTES = 6 * 1024 * 1024;
+// When no request cap is configured, this is the trigger for inline image pruning.
+export const DEFAULT_INLINE_IMAGE_TRIGGER_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_INLINE_IMAGE_TARGET_BYTES = 15 * 1024 * 1024;
 export const MIN_MAX_REQUEST_BYTES = 256 * 1024;
 export const DEFAULT_GIT_BACKUP_MAX_MB = 100;
 export const DEFAULT_GIT_BACKUP_RETENTION = 10;
@@ -163,6 +165,7 @@ export interface HarnessConfig {
   autoCompact: boolean;
   precomputeCompaction: boolean;
   compactBuffer: CompactBuffer | undefined;
+  /** Maximum UTF-8 JSON body size for model requests. */
   maxRequestBytes?: number;
   archivedMessageLimit: number;
   keepRecentTokens: CompactBuffer | undefined;

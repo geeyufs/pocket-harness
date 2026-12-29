@@ -2,9 +2,10 @@ import { abortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates, resolveCompactionEffort, supportedEffortsForModel } from "../compaction.js";
 import type { HarnessConfig, ReasoningEffort } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, SUMMARY_LENGTH_TOLERANCE, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, SUMMARY_LENGTH_TOLERANCE, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, inlineImageBytes, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
 import { compressImageBase64Async } from "../imageCompress.js";
 import { LlmError, type LlmUsage, effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion, stripExtraBodyOutputLimits } from "../llm.js";
+import { RequestBodyLimitError } from "../llm/errors.js";
 import {
   classifyReadFileInstructionCall,
   redactInstructionReadOutput,
@@ -488,7 +489,7 @@ export class CompactionManager {
         for (const [passIndex, attachment] of (usedCacheReuse ? [] : passes).entries()) {
           let attempt = 0;
           let transcriptTokenLimit: number | undefined;
-          let transcriptOverflow: unknown;
+          let transcriptSizeError: unknown;
           while (true) {
             const transcript = selectCompactionTranscript(
               transcriptMessages,
@@ -664,11 +665,13 @@ export class CompactionManager {
               break;
             } catch (error) {
               if (signal.aborted) throw error;
+              const localByteLimit = error instanceof RequestBodyLimitError;
               if ((attachments.length > 0 || options.retryShorterTranscript === true) &&
-                  isContextOverflowError(error) && transcript.level !== "omitted") {
-                transcriptOverflow = error;
+                  (localByteLimit || isContextOverflowError(error)) && transcript.level !== "omitted") {
+                transcriptSizeError = error;
                 transcriptTokenLimit = Math.max(0, estimateTokens(transcript.text) - 1);
-                host.debug?.(`Compaction exceeded the context limit; retrying with a shorter transcript.`);
+                const limit = localByteLimit ? "maxRequestBytes" : "the context limit";
+                host.debug?.(`Compaction exceeded ${limit}; retrying with a shorter transcript.`);
                 continue;
               }
               if (attempt < MAX_COMPACTION_OUTPUT_RETRIES && isOutputLimitError(error)) {
@@ -695,9 +698,9 @@ export class CompactionManager {
               }
               const transcriptUnavailable =
                 error instanceof LlmError && error.code === "compaction_transcript_unavailable";
-              if (transcriptUnavailable || isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
+              if (transcriptUnavailable || localByteLimit || isModelUnavailableError(error) || (attachments.length > 0 && error instanceof LlmError)) {
                 lastError = transcriptUnavailable && attachments.length === 0
-                  ? (transcriptOverflow ?? error)
+                  ? (transcriptSizeError ?? error)
                   : error;
                 host.debug?.(
                   `Compaction model "${candidate}" could not process the request; trying the next candidate.`,
@@ -935,15 +938,17 @@ export class CompactionManager {
     return changed;
   }
 
-  pruneOldToolImages(
+  pruneOlderImages(
     session: AgentSession,
     targetBytes: number,
     tools: readonly ToolDefinition[],
     options: {
-      protectLatestToolImageMessages?: number;
+      protectLatestImageMessages?: number;
       minMessageIndex?: number;
       requestConfig?: HarnessConfig;
       respectChaining?: boolean;
+      inlineBytes?: number;
+      includeUserImages?: boolean;
     } = {},
   ): { changed: boolean; prunedImageCount: number; savedBytes: number } {
     const startIndex = Math.max(0, options.minMessageIndex ?? 0);
@@ -952,18 +957,18 @@ export class CompactionManager {
       const message = session.messages[index]!;
       if (
         message.role === "user" &&
-        message.origin === "tool" &&
+        (options.includeUserImages === true || message.origin === "tool") &&
         Array.isArray(message.content) &&
         message.content.some((part) => part.type === "image")
       ) {
         imageMessageIndices.push(index);
       }
     }
-    const protectCount = Math.max(0, options.protectLatestToolImageMessages ?? 1);
+    const protectCount = Math.max(0, options.protectLatestImageMessages ?? 1);
     const eligibleCount = Math.max(0, imageMessageIndices.length - protectCount);
     if (eligibleCount === 0) return { changed: false, prunedImageCount: 0, savedBytes: 0 };
 
-    let currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+    let currentBytes = options.inlineBytes ?? this.rt.context.estimatedRequestBytes(session, tools, undefined, {
       ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
       ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
     });
@@ -984,8 +989,8 @@ export class CompactionManager {
       });
       if (removedInMessage === 0) continue;
       const prunedMessage: WireMessage = { ...message, content: nextParts };
-      const beforeBytes = estimateMessageBytes(message);
-      const afterBytes = estimateMessageBytes(prunedMessage);
+      const beforeBytes = options.inlineBytes === undefined ? estimateMessageBytes(message) : inlineImageBytes(message);
+      const afterBytes = options.inlineBytes === undefined ? estimateMessageBytes(prunedMessage) : 0;
       const saving = Math.max(0, beforeBytes - afterBytes);
       if (saving === 0) continue;
       this.rt.context.appendArchivedMessages(session, [message]);

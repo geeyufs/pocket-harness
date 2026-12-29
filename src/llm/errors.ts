@@ -12,6 +12,7 @@ export class LlmError extends Error {
   readonly retryAfterMs: number | undefined;
   readonly retryable: boolean;
   readonly classificationText: string | undefined;
+  readonly requestBytes: number | undefined;
 
   constructor(
     message: string,
@@ -21,6 +22,7 @@ export class LlmError extends Error {
       retryAfterMs?: number;
       retryable?: boolean;
       classificationText?: string;
+      requestBytes?: number;
     } = {},
   ) {
     super(message);
@@ -29,6 +31,15 @@ export class LlmError extends Error {
     this.retryAfterMs = options.retryAfterMs;
     this.retryable = options.retryable === true;
     this.classificationText = options.classificationText;
+    this.requestBytes = options.requestBytes;
+  }
+}
+
+export class RequestBodyLimitError extends Error {
+  override readonly name = "RequestBodyLimitError";
+
+  constructor(readonly requestBytes: number, readonly limit: number) {
+    super(`Model request is ${requestBytes} bytes and exceeds maxRequestBytes (${limit} bytes). The request was not sent.`);
   }
 }
 

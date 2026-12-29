@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
-import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { formatPostCompactionLiveState, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
+import { DEFAULT_INLINE_IMAGE_TARGET_BYTES, DEFAULT_INLINE_IMAGE_TRIGGER_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
+import { formatPostCompactionLiveState, inlineImageBytes, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
 import {
   collectAmbientInstructions,
   fetchConfiguredRemoteInstructions,
@@ -13,17 +13,74 @@ import {
   type InstructionFile,
 } from "../instructions.js";
 import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
+import { RequestBodyLimitError } from "../llm/errors.js";
 import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
-import type { AgentEvent, AgentHost, PromptContent, StopReason, WireMessage } from "../types.js";
+import type { AgentEvent, AgentHost, PromptContent, StopReason, ToolDefinition, WireMessage } from "../types.js";
 import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
 import type { AgentSession } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
 import { titleInput } from "./sessionTitles.js";
 
+function copyHistoryForPayloadReduction(session: AgentSession): AgentSession {
+  return {
+    ...session,
+    messages: [...session.messages],
+    archivedMessages: [...session.archivedMessages],
+    automaticCompactionAttempts: session.automaticCompactionAttempts && new Map(
+      [...session.automaticCompactionAttempts].map(([length, attempt]) => [length, { ...attempt }]),
+    ),
+    precomputedCompaction: undefined,
+    precomputeInFlight: undefined,
+  };
+}
+
 export class PromptRunner {
   constructor(private readonly rt: AgentRuntime) {}
+
+  private prepareProactiveImageReduction(
+    session: AgentSession,
+    requestConfig: HarnessConfig,
+    tools: readonly ToolDefinition[],
+    host: AgentHost,
+  ): AgentSession | undefined {
+    if (modelSupportsImages(requestConfig, sentRequestModel(requestConfig)) === false) return undefined;
+    const responseState = shouldUseResponsesChaining(requestConfig) && session.responsesChainingDisabled !== true
+      ? session.providerResponseState
+      : undefined;
+    const minMessageIndex = responseState?.nextInputIndex ?? 0;
+    let inlineBytes = 0;
+    for (let index = minMessageIndex; index < session.messages.length; index++) {
+      inlineBytes += inlineImageBytes(session.messages[index]!);
+    }
+    if (inlineBytes === 0) return undefined;
+
+    const options = { minMessageIndex, requestConfig, respectChaining: responseState !== undefined };
+    const budget = this.rt.context.requestPruningBudget(session);
+    const overInlineBudget = requestConfig.maxRequestBytes === undefined && inlineBytes > DEFAULT_INLINE_IMAGE_TRIGGER_BYTES;
+    const overRequestBudget = (candidate: AgentSession) => budget !== undefined &&
+      this.rt.context.estimatedRequestBytes(candidate, tools, undefined, options) > budget;
+    if (!overInlineBudget && !overRequestBudget(session)) return undefined;
+
+    const reducedSession = copyHistoryForPayloadReduction(session);
+    const inlinePruned = overInlineBudget
+      ? this.rt.compaction.pruneOlderImages(reducedSession, DEFAULT_INLINE_IMAGE_TARGET_BYTES, tools, {
+          ...options,
+          inlineBytes,
+          includeUserImages: true,
+        })
+      : undefined;
+    const toolPruned = budget !== undefined && (!overInlineBudget || overRequestBudget(reducedSession))
+      ? this.rt.compaction.pruneOlderImages(reducedSession, Math.floor(budget * REQUEST_BYTES_HYSTERESIS_RATIO), tools, options)
+      : undefined;
+    const prunedImages = (inlinePruned?.prunedImageCount ?? 0) + (toolPruned?.prunedImageCount ?? 0);
+    if (prunedImages === 0) return undefined;
+    const imageKind = inlinePruned?.changed === true ? "inline" : "tool";
+    const savedBytes = (inlinePruned?.savedBytes ?? 0) + (toolPruned?.savedBytes ?? 0);
+    host.debug?.(`Pruned ${prunedImages} older ${imageKind} image(s) for the request, saving ~${Math.round(savedBytes / 1024)} KB.`);
+    return reducedSession;
+  }
 
   async prompt(
     session: AgentSession,
@@ -286,6 +343,10 @@ export class PromptRunner {
               }
             }
           }
+          if (payloadRetry === undefined) {
+            payloadRetry = this.prepareProactiveImageReduction(session, requestConfig, tools, host);
+            if (payloadRetry !== undefined) payloadRetryOriginalMessageCount = session.messages.length;
+          }
           const requestSession = payloadRetry ?? session;
           const summaryCtx = this.rt.context.summaryContext(requestSession);
           localRequestTokens = this.rt.context.localContextTokens(requestSession, tools, summaryCtx);
@@ -404,6 +465,7 @@ export class PromptRunner {
             }
             result = await completion;
             if (payloadRetry !== undefined) {
+              throwIfAborted(signal);
               // Overflow recovery can shorten the history. Rebase the live reply onto the new prefix.
               session.messages = [
                 ...payloadRetry.messages,
@@ -583,23 +645,16 @@ export class PromptRunner {
               );
               continue;
             }
-            const payloadTooLarge = error instanceof LlmError && error.status === 413;
+            const localLimitError = error instanceof RequestBodyLimitError ? error : undefined;
+            const providerLimitError = error instanceof LlmError && error.status === 413 ? error : undefined;
+            const payloadTooLarge = localLimitError !== undefined || providerLimitError !== undefined;
             if (
               payloadTooLarge &&
               partialReply === undefined &&
               (payloadSizeRecoveries < 3 || userImageOmissions < 3)
             ) {
               // Keep tentative reductions away from the live session and any concurrent saves.
-              const reducedSession: AgentSession = payloadRetry ?? {
-                ...session,
-                messages: [...session.messages],
-                archivedMessages: [...session.archivedMessages],
-                automaticCompactionAttempts: session.automaticCompactionAttempts && new Map(
-                  [...session.automaticCompactionAttempts].map(([length, attempt]) => [length, { ...attempt }]),
-                ),
-                precomputedCompaction: undefined,
-                precomputeInFlight: undefined,
-              };
+              const reducedSession = payloadRetry ?? copyHistoryForPayloadReduction(session);
               const chainSliceOptions = {
                 minMessageIndex: useResponsesChain ? providerResponseState.nextInputIndex : 0,
                 requestConfig,
@@ -610,29 +665,31 @@ export class PromptRunner {
                   requestConfig,
                   respectChaining: useResponsesChain,
                 });
-              const currentBytes = estimateActiveBytes();
-              const learnedLimit = Math.max(
+              const estimatedBytes = estimateActiveBytes();
+              const currentBytes = localLimitError?.requestBytes ?? providerLimitError?.requestBytes ?? estimatedBytes;
+              const byteLimit = localLimitError?.limit ?? Math.max(
                 MIN_LEARNED_REQUEST_BYTES,
                 Math.min(
                   reducedSession.learnedRequestByteLimit ?? Number.POSITIVE_INFINITY,
                   Math.floor(currentBytes * 0.85),
                 ),
               );
-              const targetBytes = Math.max(
-                1,
-                Math.floor(Math.min(currentBytes, learnedLimit) * REQUEST_BYTES_HYSTERESIS_RATIO),
+              // Translate the wire-byte budget to the estimate used by the reducers.
+              const estimateDelta = estimatedBytes - currentBytes;
+              const estimatedLimit = byteLimit + estimateDelta;
+              const targetBytes = Math.max(1,
+                Math.floor(Math.min(currentBytes, byteLimit) * REQUEST_BYTES_HYSTERESIS_RATIO) + estimateDelta,
               );
               const sendsImages = modelSupportsImages(modelCallConfig, sentRequestModel(modelCallConfig)) !== false;
               let prunedForSize = false;
               let recompressedForSize = false;
               if (payloadSizeRecoveries < 3) {
                 if (sendsImages) {
-                  const prunedOldImages = this.rt.compaction.pruneOldToolImages(reducedSession, targetBytes, tools, {
-                    protectLatestToolImageMessages: 1,
+                  const prunedOldImages = this.rt.compaction.pruneOlderImages(reducedSession, targetBytes, tools, {
                     ...chainSliceOptions,
                   });
                   prunedForSize = prunedOldImages.changed;
-                  if (estimateActiveBytes() > learnedLimit) {
+                  if (estimateActiveBytes() > estimatedLimit) {
                     const recompressed = await this.rt.compaction.recompressImagesForPayloadLimit(
                       reducedSession,
                       targetBytes,
@@ -644,13 +701,13 @@ export class PromptRunner {
                     if (recompressedForSize) prunedForSize = true;
                   }
                 }
-                if (estimateActiveBytes() > learnedLimit) {
+                if (estimateActiveBytes() > estimatedLimit) {
                   const prunedOutputs = this.rt.compaction.pruneOldToolOutputsByBytes(reducedSession, targetBytes, tools, chainSliceOptions);
                   if (prunedOutputs.changed) prunedForSize = true;
                 }
-                if (sendsImages && !recompressedForSize && estimateActiveBytes() > learnedLimit) {
-                  const prunedLatestImages = this.rt.compaction.pruneOldToolImages(reducedSession, targetBytes, tools, {
-                    protectLatestToolImageMessages: 0,
+                if (sendsImages && !recompressedForSize && estimateActiveBytes() > estimatedLimit) {
+                  const prunedLatestImages = this.rt.compaction.pruneOlderImages(reducedSession, targetBytes, tools, {
+                    protectLatestImageMessages: 0,
                     ...chainSliceOptions,
                   });
                   if (prunedLatestImages.changed) prunedForSize = true;
@@ -660,7 +717,7 @@ export class PromptRunner {
                 sendsImages &&
                 userImageOmissions < 3 &&
                 !recompressedForSize &&
-                (!prunedForSize || estimateActiveBytes() > learnedLimit || payloadSizeRecoveries >= 3) &&
+                (!prunedForSize || estimateActiveBytes() > estimatedLimit || payloadSizeRecoveries >= 3) &&
                 this.rt.compaction.pruneOldestUserImageMessageForPayloadLimit(reducedSession, targetBytes, tools, chainSliceOptions)
               ) {
                 userImageOmissions += 1;
@@ -668,13 +725,12 @@ export class PromptRunner {
               }
               throwIfAborted(signal);
               if (prunedForSize) {
-                reducedSession.learnedRequestByteLimit = learnedLimit;
+                if (providerLimitError !== undefined) reducedSession.learnedRequestByteLimit = byteLimit;
                 if (payloadRetry === undefined) payloadRetryOriginalMessageCount = session.messages.length;
                 payloadRetry = reducedSession;
                 payloadSizeRecoveries += 1;
-                host.debug?.(
-                  `Model rejected request with HTTP 413; retrying with a reduced payload (target byte cap ~${Math.round(learnedLimit / 1024)} KB).`,
-                );
+                const reason = localLimitError === undefined ? "Model rejected request with HTTP 413" : "Request exceeded maxRequestBytes";
+                host.debug?.(`${reason}; retrying with a reduced payload (byte budget ${byteLimit}).`);
                 continue;
               }
             }

@@ -1,10 +1,9 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { STARTUP_CATALOG_GRACE_MS, modelInputLimit, modelTotalContextWindow, type CatalogModel } from "../catalog.js";
 import { resolveCompactionCandidates } from "../compaction.js";
-import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { COMPACTION_SYSTEM_PROMPT, MIN_LEARNED_REQUEST_BYTES, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, REQUEST_BYTES_HYSTERESIS_RATIO, SUMMARY_LENGTH_TOLERANCE, collectGroundingFacts, effectiveInputBudget, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
-import { effectiveRequestMaxOutputTokens, sentRequestModel } from "../llm.js";
-import { modelSupportsImages } from "../providerProfile.js";
+import type { HarnessConfig } from "../config.js";
+import { COMPACTION_SYSTEM_PROMPT, PRUNE_HEADROOM_MIN_TOKENS, PRUNE_HEADROOM_SHARE, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, SUMMARY_LENGTH_TOLERANCE, collectGroundingFacts, effectiveInputBudget, estimateMessageTokens, estimateTokens, resolvePrecomputeTrigger, wireContentText, type CompactionTrigger } from "../context.js";
+import { effectiveRequestMaxOutputTokens } from "../llm.js";
 import type { AgentHost, ToolDefinition, WireMessage } from "../types.js";
 import { beginCompactionTransaction, errorMessage, newId } from "./helpers.js";
 import { ACTIVE_TURN_COMPACTION_INSTRUCTIONS, type AgentSession, type AutomaticCompactionAttempt, isCompactionSizeFailure, MAX_AUTOMATIC_COMPACTION_FAILURES, MediaCompactionError, MIN_ACTIVE_COMPACTION_BATCH_TOKENS, type PrecomputeInFlight } from "./types.js";
@@ -467,22 +466,6 @@ export class AutoCompactionManager {
     tools: readonly ToolDefinition[],
   ): Promise<void> {
     const autoCompactEnabled = this.rt.context.configForSession(session).autoCompact !== false;
-    const maxRequestBytes = this.rt.context.effectiveMaxRequestBytes(session);
-    const useResponsesChain =
-      shouldUseResponsesChaining(requestConfig) &&
-      session.responsesChainingDisabled !== true &&
-      session.providerResponseState !== undefined;
-    const proactivePruneSlice = {
-      minMessageIndex: useResponsesChain ? session.providerResponseState!.nextInputIndex : 0,
-      requestConfig,
-      respectChaining: useResponsesChain,
-    };
-    const needsProactiveImagePrune =
-      modelSupportsImages(requestConfig, sentRequestModel(requestConfig)) !== false &&
-      this.rt.context.estimatedRequestBytes(session, tools, undefined, {
-        requestConfig,
-        respectChaining: useResponsesChain,
-      }) > maxRequestBytes;
     const policy = this.rt.context.compactionSettings(session, { tools, includeActivePrompt: true });
     const initialEstimate = this.rt.context.currentContextTokens(session, tools);
     const needsTokenCompaction = autoCompactEnabled && initialEstimate > policy.threshold;
@@ -492,31 +475,6 @@ export class AutoCompactionManager {
     }
 
     if (!needsTokenCompaction) {
-      if (needsProactiveImagePrune) {
-        const transaction = beginCompactionTransaction(session, host);
-        const targetBytes = Math.max(
-          MIN_LEARNED_REQUEST_BYTES,
-          Math.floor(maxRequestBytes * REQUEST_BYTES_HYSTERESIS_RATIO),
-        );
-        const prunedImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
-          protectLatestToolImageMessages: 1,
-          ...proactivePruneSlice,
-        });
-        if (prunedImages.changed) {
-          const usedAfterPrune = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
-          session.contextUsedTokens = usedAfterPrune;
-          try {
-            await this.rt.core.persistSessionAsync(session, host);
-          } catch (error) {
-            await transaction.rollback(error);
-            throw error;
-          }
-          host.debug?.(
-            `Pruned ${prunedImages.prunedImageCount} older tool image(s) (~${Math.round(prunedImages.savedBytes / 1024)} KB) to stay within the ${Math.round(maxRequestBytes / 1024)} KB request size budget.`,
-          );
-          await this.rt.context.emitUsage(host, session, usedAfterPrune);
-        }
-      }
       if (autoCompactEnabled) {
         this.maybeSchedulePrecompute(session, host, requestConfig, tools);
       }
@@ -525,23 +483,6 @@ export class AutoCompactionManager {
 
     const transaction = beginCompactionTransaction(session, host);
     const compactionHost = transaction.host;
-    let prunedImagesProactively = false;
-    if (needsProactiveImagePrune) {
-      const targetBytes = Math.max(
-        MIN_LEARNED_REQUEST_BYTES,
-        Math.floor(maxRequestBytes * REQUEST_BYTES_HYSTERESIS_RATIO),
-      );
-      const prunedImages = this.rt.compaction.pruneOldToolImages(session, targetBytes, tools, {
-        protectLatestToolImageMessages: 1,
-        ...proactivePruneSlice,
-      });
-      if (prunedImages.changed) {
-        prunedImagesProactively = true;
-        host.debug?.(
-          `Pruned ${prunedImages.prunedImageCount} older tool image(s) (~${Math.round(prunedImages.savedBytes / 1024)} KB) to stay within the ${Math.round(maxRequestBytes / 1024)} KB request size budget.`,
-        );
-      }
-    }
     let compacted = false;
     try {
       if (this.rt.context.currentContextTokens(session, tools) > policy.threshold) {
@@ -600,10 +541,8 @@ export class AutoCompactionManager {
       }
     }
     let usedAfterAutoCompact: number | undefined;
-    if (compacted || pruned || prunedImagesProactively) {
-      this.rt.context.clearProviderMeasurement(session, {
-        preserveResponseChain: !compacted && !pruned && proactivePruneSlice.minMessageIndex > 0,
-      });
+    if (compacted || pruned) {
+      this.rt.context.clearProviderMeasurement(session);
       usedAfterAutoCompact = Math.max(0, Math.round(this.rt.context.estimatedContextTokens(session, tools)));
       session.contextUsedTokens = usedAfterAutoCompact;
       try {
@@ -614,8 +553,8 @@ export class AutoCompactionManager {
       }
     }
     await transaction.publish();
-    if (compacted || pruned || prunedImagesProactively) {
-      await this.rt.context.emitUsage(host, session, usedAfterAutoCompact!);
+    if (usedAfterAutoCompact !== undefined) {
+      await this.rt.context.emitUsage(host, session, usedAfterAutoCompact);
       if (!signal.aborted) this.maybeSchedulePrecompute(session, host, requestConfig, tools);
     }
   }

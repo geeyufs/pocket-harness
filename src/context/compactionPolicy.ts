@@ -488,6 +488,15 @@ export function estimateMessageTokens(message: WireMessage, tokenScale = 1): num
   return Math.ceil((chars / 4) * scale) + attachmentTokens + 4;
 }
 
+export function inlineImageBytes(message: WireMessage): number {
+  if (!Array.isArray(message.content)) return 0;
+  let bytes = 0;
+  for (const part of message.content) {
+    if (part.type === "image") bytes += part.data.length;
+  }
+  return bytes;
+}
+
 export function estimateMessageBytes(message: WireMessage): number {
   let bytes = 64;
   if (typeof message.content === "string") {

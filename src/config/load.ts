@@ -9,7 +9,7 @@ import {
   MAX_GIT_BACKUP_MB,
   MAX_RECYCLE_FILE_MB,
 } from "./types.js";
-import { DEFAULT_MAX_REQUEST_BYTES, DEFAULT_TITLE_EFFORT, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
+import { DEFAULT_INLINE_IMAGE_TRIGGER_BYTES, DEFAULT_TITLE_EFFORT, type HarnessConfig, type LoadedConfig, MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, parseApiStyle, parseReasoningEffort, REASONING_EFFORTS } from "./types.js";
 import { parseBoolean, pickBoolean, pickCompactBuffer, pickJsonObject, pickModelCatalog, pickModelEffort, pickModelRefList, pickModelRefMap, pickNumber, pickRawString, pickString, pickStringList, pickStringMap, pickTokenOrPercent, pickWebSearchProviders, PROJECT_ROOT, readJsonObject, resolveDefaultDataDir, USER_HOME_DIR } from "./parsers.js";
 
 export function shouldUseResponsesChaining(
@@ -267,7 +267,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `autoCompact:        ${config.autoCompact}`,
     `precomputeCompaction: ${config.precomputeCompaction}`,
     `compactBuffer:      ${config.compactBuffer ?? "(15% of window, at least 16384)"}`,
-    `maxRequestBytes:    ${config.maxRequestBytes ?? `(${DEFAULT_MAX_REQUEST_BYTES} default, adapts downward on HTTP 413)`}`,
+    `maxRequestBytes:    ${config.maxRequestBytes ?? `(automatic, inline image pruning above ${DEFAULT_INLINE_IMAGE_TRIGGER_BYTES} bytes, HTTP 413 recovery enabled)`}`,
     `archivedMessageLimit: ${config.archivedMessageLimit}`,
     `keepRecentTokens:   ${config.keepRecentTokens ?? "(1/16 of window, 65536 at 1048576)"}`,
     `summaryMaxTokens:   ${config.summaryMaxTokens ?? "(1/32 of window, 32768 at 1048576)"}`,

@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { DEFAULT_MAX_REQUEST_BYTES, MIN_MAX_REQUEST_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
+import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, assessCompactionBudgets, compactionThreshold, countUserTurns, effectiveContextWindow, effectiveInputBudget, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, requestedKeepRecentTokens, requestedSummaryMaxTokens, resolveCompactionReserve, resolveKeepRecentTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
 import { loadSkillsByPaths, mergeDiscoveredSkills, skillPathKey, type SkillInfo } from "../extensibility.js";
 import { extractLoadedNestedInstructions } from "./sessions.js";
@@ -509,17 +509,13 @@ export class ContextUsageManager {
     return this.localContextTokens(session, tools) * Math.max(1, session.tokenEstimateRatio ?? 1);
   }
 
-  effectiveMaxRequestBytes(session: AgentSession): number {
+  requestPruningBudget(session: AgentSession): number | undefined {
     const configured = this.configForSession(session).maxRequestBytes;
-    const base =
-      configured !== undefined && Number.isFinite(configured) && configured > 0
-        ? Math.max(MIN_MAX_REQUEST_BYTES, Math.floor(configured))
-        : DEFAULT_MAX_REQUEST_BYTES;
     const learned = session.learnedRequestByteLimit;
     if (learned !== undefined && Number.isFinite(learned) && learned > 0) {
-      return Math.max(MIN_LEARNED_REQUEST_BYTES, Math.min(base, Math.floor(learned)));
+      return Math.min(configured ?? Infinity, Math.max(MIN_LEARNED_REQUEST_BYTES, Math.floor(learned)));
     }
-    return base;
+    return configured;
   }
 
   estimatedRequestBytes(

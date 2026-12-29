@@ -4,7 +4,7 @@ import { abortError, throwIfAborted } from "../../abort.js";
 import { detectShell } from "../../shell.js";
 import { readShellOutput, SHELL_OUTPUT_ID, SHELL_OUTPUT_LIMIT_MIB, SHELL_OUTPUT_PAGE_MAX_LINES, SHELL_OUTPUT_QUERY_MAX_CHARS, SHELL_PREVIEW_STREAM_CHARS, ShellOutputCapture, type ShellOutputRequest } from "../../shellOutput.js";
 import type { ToolContext, ToolResult } from "../../types.js";
-import { boundRawOutputText, booleanArg, decodeChunk, integerArg, MAX_ACP_TEXT_CHARS, MAX_FOREGROUND_TIMEOUT_MS, MAX_MODEL_OUTPUT_CHARS, requiredString, stringArg, ToolInputError, truncateMiddle } from "../common.js";
+import { boundRawOutputText, booleanArg, decodeChunk, effectiveToolTimeoutMax, integerArg, MAX_ACP_TEXT_CHARS, MAX_FOREGROUND_TIMEOUT_MS, MAX_MODEL_OUTPUT_CHARS, requiredString, stringArg, ToolInputError, truncateMiddle } from "../common.js";
 import { buildShellChildEnv, createAnsiStreamStripper, stripAnsi, terminateProcessTree, wrapPowerShellCommand } from "./process.js";
 
 export type ShellJobStatus = "running" | "completed" | "failed" | "timed_out" | "killed";
@@ -952,7 +952,7 @@ export async function toolJobWait(args: Record<string, unknown>, context: ToolCo
   const timeoutMs = integerArg(args, "timeout_ms", {
     optional: true,
     min: 1000,
-    max: MAX_FOREGROUND_TIMEOUT_MS,
+    max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, context.config.shellTimeoutMs),
   }) ?? context.config.shellTimeoutMs;
   const waitForOutput = booleanArg(args, "wait_for_output") ?? false;
   const waitForPattern = stringArg(args, "wait_for_pattern", { optional: true });

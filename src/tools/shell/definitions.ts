@@ -1,7 +1,8 @@
+import { MAX_TIMER_DELAY_MS } from "../../config/types.js";
 import { SCRIPT_LANGUAGES } from "../../shell.js";
 import { SHELL_OUTPUT_PAGE_MAX_LINES, SHELL_OUTPUT_QUERY_MAX_CHARS } from "../../shellOutput.js";
 import type { ToolDefinition } from "../../types.js";
-import { MAX_FOREGROUND_TIMEOUT_MS } from "../common.js";
+import { MAX_FOREGROUND_TIMEOUT_MS, MAX_SUBAGENT_WAIT_TIMEOUT_MS } from "../common.js";
 
 export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
   {
@@ -20,9 +21,9 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 0,
-            maximum: 86_400_000,
+            maximum: MAX_TIMER_DELAY_MS,
             description:
-              "Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000, max 1800000). Background jobs have no timeout by default (0 disables timeout; max 86400000).",
+              `Timeout in milliseconds. Foreground commands default to the harness shell timeout (min 1000; max ${MAX_FOREGROUND_TIMEOUT_MS}, or the configured shell timeout when higher). Background and yield_ms auto-handoff commands follow background-job timeout rules: no timeout by default when omitted (0 disables timeout; max 86400000).`,
           },
           persistent: {
             type: "boolean",
@@ -77,9 +78,9 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: MAX_FOREGROUND_TIMEOUT_MS,
+            maximum: MAX_TIMER_DELAY_MS,
             description:
-              "Timeout in milliseconds. Defaults to the harness shell timeout (min 1000, max 1800000).",
+              `Timeout in milliseconds. Defaults to the harness shell timeout (min 1000; max ${MAX_FOREGROUND_TIMEOUT_MS}, or the configured shell timeout when higher).`,
           },
         },
         required: ["language"],
@@ -140,8 +141,9 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: MAX_FOREGROUND_TIMEOUT_MS,
-            description: "Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000, max 1800000).",
+            maximum: MAX_TIMER_DELAY_MS,
+            description:
+              `Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000; max ${MAX_FOREGROUND_TIMEOUT_MS}, or the configured shell timeout when higher).`,
           },
           wait_for_output: {
             type: "boolean",
@@ -295,8 +297,9 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
           timeout_ms: {
             type: "integer",
             minimum: 1000,
-            maximum: 600000,
-            description: "Maximum wait in milliseconds. Defaults to the harness shell timeout.",
+            maximum: MAX_TIMER_DELAY_MS,
+            description:
+              `Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000; max ${MAX_SUBAGENT_WAIT_TIMEOUT_MS}, or the configured shell timeout when higher).`,
           },
         },
         required: ["subagent_id"],

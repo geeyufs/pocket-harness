@@ -111,10 +111,12 @@ export class ToolRunnerManager {
     try {
       const fileOperation = FILE_OPERATION_TOOLS.has(call.name);
       const checkpointTool = call.name === "diff_turn" || call.name === "restore_turn";
-      const initialDescriptor = fileOperation || checkpointTool ? undefined : describeToolCall(call.name, args, session.workspace);
+      const sessionConfig = this.rt.context.configForSession(session);
+      const describeOptions = { shellTimeoutMs: sessionConfig.shellTimeoutMs };
+      const initialDescriptor = fileOperation || checkpointTool ? undefined : describeToolCall(call.name, args, session.workspace, describeOptions);
       const deletionProtection = call.name === "delete_file" || call.name === "apply_patch" ?
         protectionFor(this.rt, session, host, signal, call.id) : undefined;
-      const context = { workspace: session.workspace, config: this.rt.context.configForSession(session), signal, deletionProtection };
+      const context = { workspace: session.workspace, config: sessionConfig, signal, deletionProtection };
       if (call.name === "diff_turn" || call.name === "restore_turn") {
         edit = await prepareTurnFileTool(call.name, args, context, (id) =>
           this.rt.store.loadTurnFiles(session.id, id, toolMetadata?.turnFiles?.id));
@@ -127,7 +129,7 @@ export class ToolRunnerManager {
         edit = await prepareEdit(call.name, args, context);
       }
       editPreview = edit?.preview ?? (checkpointTool ? undefined : edit?.result.acpContent);
-      descriptor = edit?.descriptor ?? initialDescriptor ?? describeToolCall(call.name, args, session.workspace);
+      descriptor = edit?.descriptor ?? initialDescriptor ?? describeToolCall(call.name, args, session.workspace, describeOptions);
       if (editPreview !== undefined) {
         const missing = editPreview.some((block) => block.type === "content" && block.content.type === "text" &&
           block.content.text.startsWith("Overwrite without diff:"));

@@ -1,7 +1,7 @@
 import type { ToolDescriptor } from "../types.js";
 import type { Workspace } from "../workspace.js";
 import { GIT_BACKUP_ID } from "../gitBackups/id.js";
-import { booleanArg, DEFAULT_SEARCH_CONTEXT_LINES, DEFAULT_SEARCH_MATCHES, integerArg, locationsFor, MAX_FOREGROUND_TIMEOUT_MS, MAX_READ_LINES, MAX_SCRIPT_CONTENT_CHARS, parseAskUserArgs, quotedPreview, requiredString, stringArg, ToolInputError } from "./common.js";
+import { booleanArg, DEFAULT_SEARCH_CONTEXT_LINES, DEFAULT_SEARCH_MATCHES, effectiveToolTimeoutMax, integerArg, locationsFor, MAX_FOREGROUND_TIMEOUT_MS, MAX_READ_LINES, MAX_SCRIPT_CONTENT_CHARS, MAX_SUBAGENT_WAIT_TIMEOUT_MS, parseAskUserArgs, quotedPreview, requiredString, stringArg, ToolInputError } from "./common.js";
 import { TOOL_DEFINITIONS } from "./definitions.js";
 import { parseReadSlicesArg } from "./read/slices.js";
 import { parseListDirArgs } from "./read/listDir.js";
@@ -10,7 +10,7 @@ import { parseGlobArgs } from "./search/glob.js";
 import { describeFileOperation, parseEditSpecs } from "./edit/ops.js";
 import { parseApplyPatchOptions, parseUnifiedPatch } from "./edit/patch.js";
 import { parseScriptLanguageArg } from "./shell/process.js";
-import { parseShellOutputArgs } from "./shell/jobs.js";
+import { MAX_BACKGROUND_JOB_TIMEOUT_MS, parseShellOutputArgs } from "./shell/jobs.js";
 import { parseInspectGitArgs } from "./git/exec.js";
 import { parseWebFetchArgs, parseWebSearchArgs, webFetchSiteKey } from "./web/html.js";
 
@@ -18,6 +18,7 @@ export function describeToolCall(
   name: string,
   args: Record<string, unknown>,
   workspace: Workspace,
+  options?: { shellTimeoutMs?: number },
 ): ToolDescriptor {
   switch (name) {
     case "read_file": {
@@ -470,13 +471,25 @@ export function describeToolCall(
       if (previewId !== undefined && previewId.trim().length === 0) {
         throw new ToolInputError("Argument \"preview_id\" cannot be empty.");
       }
+      const timeoutMs =
+        background === true || yieldMs !== undefined
+          ? integerArg(args, "timeout_ms", {
+              optional: true,
+              min: 0,
+              max: MAX_BACKGROUND_JOB_TIMEOUT_MS,
+            })
+          : integerArg(args, "timeout_ms", {
+              optional: true,
+              min: 1000,
+              max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, options?.shellTimeoutMs),
+            });
       return {
         name,
         title: `${background === true ? "Run background" : "Run"} ${quotedPreview(command)}`,
         kind: "execute",
         rawInput: {
           command,
-          ...(args.timeout_ms === undefined ? {} : { timeout_ms: args.timeout_ms }),
+          ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
           ...(persistent === undefined ? {} : { persistent }),
           ...(background === undefined ? {} : { background }),
           ...(yieldMs === undefined ? {} : { yield_ms: yieldMs }),
@@ -495,7 +508,7 @@ export function describeToolCall(
       const timeoutMs = integerArg(args, "timeout_ms", {
         optional: true,
         min: 1000,
-        max: MAX_FOREGROUND_TIMEOUT_MS,
+        max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, options?.shellTimeoutMs),
       });
       if (inputPath !== undefined) {
         if (inputPath.trim().length === 0) {
@@ -567,7 +580,11 @@ export function describeToolCall(
     case "job_wait": {
       const jobId = requiredString(args, "job_id");
       if (jobId.trim().length === 0) throw new ToolInputError("Argument \"job_id\" cannot be empty.");
-      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: MAX_FOREGROUND_TIMEOUT_MS });
+      const timeoutMs = integerArg(args, "timeout_ms", {
+        optional: true,
+        min: 1000,
+        max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, options?.shellTimeoutMs),
+      });
       const waitForOutput = booleanArg(args, "wait_for_output");
       const waitForPattern = stringArg(args, "wait_for_pattern", { optional: true });
       const sinceLastRead = booleanArg(args, "since_last_read");
@@ -673,7 +690,11 @@ export function describeToolCall(
     case "subagent_wait": {
       const subagentId = requiredString(args, "subagent_id").trim();
       if (subagentId.trim().length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
-      const timeoutMs = integerArg(args, "timeout_ms", { optional: true, min: 1000, max: 600_000 });
+      const timeoutMs = integerArg(args, "timeout_ms", {
+        optional: true,
+        min: 1000,
+        max: effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, options?.shellTimeoutMs),
+      });
       return {
         name,
         title: `Wait for subagent ${subagentId}`,

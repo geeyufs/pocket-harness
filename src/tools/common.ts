@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { MAX_TIMER_DELAY_MS } from "../config/types.js";
 import type { ToolContext, ToolContent, ToolResult } from "../types.js";
 import type { SearchFileMatches } from "./search/format.js";
 
@@ -58,6 +59,22 @@ export const MAX_EDIT_FILE_BYTES = 20_000_000;
 export const MAX_SCRIPT_CONTENT_CHARS = 512_000;
 
 export const MAX_FOREGROUND_TIMEOUT_MS = 1_800_000;
+
+export const MAX_SUBAGENT_WAIT_TIMEOUT_MS = 600_000;
+
+export function effectiveToolTimeoutMax(
+  baseMaxMs: number,
+  configuredDefaultMs?: number,
+): number {
+  if (
+    typeof configuredDefaultMs === "number" &&
+    Number.isFinite(configuredDefaultMs) &&
+    configuredDefaultMs > baseMaxMs
+  ) {
+    return Math.min(Math.floor(configuredDefaultMs), MAX_TIMER_DELAY_MS);
+  }
+  return baseMaxMs;
+}
 
 export const INSPECT_GIT_ACTIONS = ["show", "diff", "conflicts", "status", "log"] as const;
 

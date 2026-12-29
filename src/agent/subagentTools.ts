@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillCacheDir, skillPathKey, type SkillInfo } from "../extensibility.js";
 import type { LlmToolCall } from "../llm.js";
-import { truncateMiddle } from "../tools.js";
+import { effectiveToolTimeoutMax, MAX_SUBAGENT_WAIT_TIMEOUT_MS, truncateMiddle } from "../tools.js";
 import type { AgentHost } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { type AgentSession, CancelledWithOutputError, type ManagedSubagent, SUBAGENT_TOOL_NAMES, type ToolAttachment } from "./types.js";
@@ -244,10 +244,12 @@ export class SubagentToolsManager {
     signal: AbortSignal,
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const subagentId = typeof args.subagent_id === "string" ? args.subagent_id.trim() : "";
+    const shellTimeoutMs = this.rt.context.configForSession(session).shellTimeoutMs;
+    const maxTimeoutMs = effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, shellTimeoutMs);
     const timeoutMs =
       typeof args.timeout_ms === "number" && Number.isInteger(args.timeout_ms)
-        ? args.timeout_ms
-        : this.rt.context.configForSession(session).shellTimeoutMs;
+        ? Math.min(Math.max(1000, args.timeout_ms), maxTimeoutMs)
+        : shellTimeoutMs;
     await host.emit({
       type: "tool_call_update",
       toolCallId: call.id,

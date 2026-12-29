@@ -6,7 +6,7 @@ import { registerProjectWork } from "../../recycleBin/activity.js";
 import { detectScriptRuntime, isWindowsFullyQualifiedPath, listAvailableScriptLanguages, type ScriptLanguage } from "../../shell.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import type { Workspace } from "../../workspace.js";
-import { AbortedToolResultError, booleanArg, integerArg, MAX_FOREGROUND_TIMEOUT_MS, MAX_SCRIPT_CONTENT_CHARS, requiredString, stringArg, textContent, ToolInputError } from "../common.js";
+import { AbortedToolResultError, booleanArg, effectiveToolTimeoutMax, integerArg, MAX_FOREGROUND_TIMEOUT_MS, MAX_SCRIPT_CONTENT_CHARS, requiredString, stringArg, textContent, ToolInputError } from "../common.js";
 import { parseScriptLanguageArg, runChildProcess, runShellCommand, prependEnvPathList } from "./process.js";
 import { formatJobResult, MAX_BACKGROUND_JOB_TIMEOUT_MS } from "./jobs.js";
 
@@ -195,7 +195,7 @@ export async function toolRunScript(args: Record<string, unknown>, context: Tool
     integerArg(args, "timeout_ms", {
       optional: true,
       min: 1000,
-      max: MAX_FOREGROUND_TIMEOUT_MS,
+      max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, context.config.shellTimeoutMs),
     }) ?? context.config.shellTimeoutMs;
   throwIfAborted(context.signal);
 
@@ -352,7 +352,7 @@ export async function toolShell(args: Record<string, unknown>, context: ToolCont
       : integerArg(args, "timeout_ms", {
           optional: true,
           min: 1000,
-          max: MAX_FOREGROUND_TIMEOUT_MS,
+          max: effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, context.config.shellTimeoutMs),
         }) ?? context.config.shellTimeoutMs;
   throwIfAborted(context.signal);
   if (background || yieldMs !== undefined) {

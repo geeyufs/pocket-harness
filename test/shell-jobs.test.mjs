@@ -7,9 +7,21 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { HarnessCore } from "../dist/agent.js";
+import { MAX_TIMER_DELAY_MS } from "../dist/config.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { ShellOutputCapture } from "../dist/shellOutput.js";
-import { ShellJobManager, detectShell, executeTool, runHookCommand } from "../dist/tools.js";
+import {
+  MAX_FOREGROUND_TIMEOUT_MS,
+  MAX_SUBAGENT_WAIT_TIMEOUT_MS,
+  ShellJobManager,
+  TOOL_DEFINITIONS,
+  ToolInputError,
+  describeToolCall,
+  detectShell,
+  effectiveToolTimeoutMax,
+  executeTool,
+  runHookCommand,
+} from "../dist/tools.js";
 import { Workspace } from "../dist/workspace.js";
 
 function tempDir(name) {
@@ -1464,6 +1476,242 @@ test("shell yield_ms hands off slow commands, job_wait supports pattern/delta wa
     assert.match(abortErr?.result?.output ?? "", /Command cancelled and was terminated/);
   } finally {
     jobs.closeAll();
+    removeDir(root);
+    removeDir(dataDir);
+  }
+});
+
+test("explicit timeout ceilings expand to user-configured shellTimeoutMs and shell validates timeout before permission", async () => {
+  const root = tempDir("timeout-ceiling-ws");
+  const dataDir = tempDir("timeout-ceiling-data");
+  const workspace = new Workspace(root);
+  const jobs = new ShellJobManager();
+  const shell = detectShell();
+
+  // 1. effectiveToolTimeoutMax preserves base limits, expands to larger user config, and caps at MAX_TIMER_DELAY_MS.
+  assert.equal(effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, undefined), 1_800_000);
+  assert.equal(effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, 120_000), 1_800_000);
+  assert.equal(effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, 3_600_000), 3_600_000);
+  assert.equal(effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, 120_000), 600_000);
+  assert.equal(effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, 1_200_000), 1_200_000);
+  assert.equal(effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, 2_147_483_648), MAX_TIMER_DELAY_MS);
+  assert.equal(effectiveToolTimeoutMax(MAX_FOREGROUND_TIMEOUT_MS, Number.NaN), 1_800_000);
+
+  // 2. TOOL_DEFINITIONS schemas allow valid long user-configured timeouts and explain the effective ceiling.
+  for (const name of ["shell", "run_snippet", "job_wait", "subagent_wait"]) {
+    const def = TOOL_DEFINITIONS.find((tool) => tool.function.name === name);
+    assert.ok(def, `missing tool definition for ${name}`);
+    const prop = def.function.parameters.properties.timeout_ms;
+    assert.equal(prop.maximum, MAX_TIMER_DELAY_MS);
+    assert.match(prop.description, /configured shell timeout when higher/i);
+    if (name === "shell") {
+      assert.match(prop.description, /yield_ms/i);
+      assert.match(prop.description, /86400000/i);
+    }
+  }
+
+  // 3. describeToolCall enforces base limits by default, expands to user-configured shellTimeoutMs,
+  // preserves subagent_wait's 10-minute base limit, and preserves background/yield_ms 0..86_400_000 bounds.
+  assert.throws(
+    () => describeToolCall("shell", { command: "echo hi", timeout_ms: 1_800_001 }, workspace, { shellTimeoutMs: 120_000 }),
+    ToolInputError,
+  );
+  assert.throws(
+    () => describeToolCall("shell", { command: "echo hi", timeout_ms: 500 }, workspace, { shellTimeoutMs: 120_000 }),
+    ToolInputError,
+  );
+  assert.throws(
+    () => describeToolCall("shell", { command: "echo hi", timeout_ms: "1000" }, workspace, { shellTimeoutMs: 120_000 }),
+    ToolInputError,
+  );
+  assert.equal(
+    describeToolCall("shell", { command: "echo hi", timeout_ms: 3_600_000 }, workspace, { shellTimeoutMs: 3_600_000 })
+      .rawInput.timeout_ms,
+    3_600_000,
+  );
+  assert.throws(
+    () => describeToolCall("shell", { command: "echo hi", timeout_ms: 3_600_001 }, workspace, { shellTimeoutMs: 3_600_000 }),
+    ToolInputError,
+  );
+  assert.equal(
+    describeToolCall("run_snippet", { language: "node", content: "console.log(1)", timeout_ms: 3_600_000 }, workspace, { shellTimeoutMs: 3_600_000 })
+      .rawInput.timeout_ms,
+    3_600_000,
+  );
+  assert.throws(
+    () => describeToolCall("run_snippet", { language: "node", content: "console.log(1)", timeout_ms: 3_600_001 }, workspace, { shellTimeoutMs: 3_600_000 }),
+    ToolInputError,
+  );
+  assert.equal(
+    describeToolCall("job_wait", { job_id: "job_1", timeout_ms: 3_600_000 }, workspace, { shellTimeoutMs: 3_600_000 })
+      .rawInput.timeout_ms,
+    3_600_000,
+  );
+  assert.throws(
+    () => describeToolCall("job_wait", { job_id: "job_1", timeout_ms: 3_600_001 }, workspace, { shellTimeoutMs: 3_600_000 }),
+    ToolInputError,
+  );
+  // subagent_wait keeps its 10-minute base limit for normal defaults, and expands to larger shellTimeoutMs.
+  assert.throws(
+    () => describeToolCall("subagent_wait", { subagent_id: "sub_1", timeout_ms: 600_001 }, workspace, { shellTimeoutMs: 120_000 }),
+    ToolInputError,
+  );
+  assert.equal(
+    describeToolCall("subagent_wait", { subagent_id: "sub_1", timeout_ms: 1_200_000 }, workspace, { shellTimeoutMs: 1_200_000 })
+      .rawInput.timeout_ms,
+    1_200_000,
+  );
+  assert.throws(
+    () => describeToolCall("subagent_wait", { subagent_id: "sub_1", timeout_ms: 1_200_001 }, workspace, { shellTimeoutMs: 1_200_000 }),
+    ToolInputError,
+  );
+  // Background and auto-handoff (yield_ms) preserve 0..86_400_000 bounds even when shellTimeoutMs is higher.
+  assert.equal(
+    describeToolCall("shell", { command: "echo bg", background: true, timeout_ms: 0 }, workspace, { shellTimeoutMs: 90_000_000 })
+      .rawInput.timeout_ms,
+    0,
+  );
+  assert.equal(
+    describeToolCall("shell", { command: "echo y", yield_ms: 1000, timeout_ms: 86_400_000 }, workspace, { shellTimeoutMs: 90_000_000 })
+      .rawInput.timeout_ms,
+    86_400_000,
+  );
+  assert.throws(
+    () => describeToolCall("shell", { command: "echo bg", background: true, timeout_ms: 86_400_001 }, workspace, { shellTimeoutMs: 90_000_000 }),
+    ToolInputError,
+  );
+
+  // 4. executeTool honors the expanded explicit ceiling for shell, run_snippet, and job_wait.
+  const longConfig = makeConfig(dataDir, { shellTimeoutMs: 3_600_000 });
+  const signal = new AbortController().signal;
+  const longCtx = { workspace, config: longConfig, signal, jobs };
+  const shellRes = await executeTool(
+    "shell",
+    { command: shellCommand(shell, "Write-Output 'LONG_OK'", "echo LONG_OK"), timeout_ms: 3_600_000 },
+    longCtx,
+  );
+  assert.equal(shellRes.isError, false, shellRes.output);
+  assert.match(shellRes.output, /LONG_OK/);
+  const shellOver = await executeTool(
+    "shell",
+    { command: shellCommand(shell, "Write-Output 'NO'", "echo NO"), timeout_ms: 3_600_001 },
+    longCtx,
+  );
+  assert.equal(shellOver.isError, true);
+  assert.match(shellOver.output, /at most 3600000/);
+
+  const snippetRes = await executeTool(
+    "run_snippet",
+    { language: "node", content: "console.log('SNIPPET_LONG_OK')", timeout_ms: 3_600_000 },
+    longCtx,
+  );
+  assert.equal(snippetRes.isError, false, snippetRes.output);
+  assert.match(snippetRes.output, /SNIPPET_LONG_OK/);
+
+  const started = jobs.start(shellCommand(shell, "Write-Output 'JOB_LONG_OK'", "echo JOB_LONG_OK"), 0, root);
+  const waitRes = await executeTool("job_wait", { job_id: started.id, timeout_ms: 3_600_000 }, longCtx);
+  assert.equal(waitRes.isError, false, waitRes.output);
+  assert.match(waitRes.output, /JOB_LONG_OK/);
+
+  // 5. End-to-end HarnessCore check: invalid shell timeout_ms fails BEFORE requesting user permission,
+  // while an explicit timeout matching a long user shellTimeoutMs requests permission and executes.
+  const sockets = new Set();
+  let step = 0;
+  let requestedTimeout = 1_800_001;
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // drain
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (step === 0) {
+      step = 1;
+      response.write(
+        `data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "call_shell_timeout",
+                type: "function",
+                function: {
+                  name: "shell",
+                  arguments: JSON.stringify({
+                    command: shellCommand(shell, "Write-Output 'PERM_OK'", "echo PERM_OK"),
+                    timeout_ms: requestedTimeout,
+                  }),
+                },
+              }],
+            },
+            finish_reason: "tool_calls",
+          }],
+        })}\n\n`,
+      );
+    } else {
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`);
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  try {
+    // Invalid timeout (1_800_001 with 5s default): rejected before permission prompt.
+    let permissionCalls = 0;
+    const defaultCore = new HarnessCore(
+      makeConfig(dataDir, { baseUrl, shellTimeoutMs: 5_000 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const defaultSession = await defaultCore.newSession(root);
+    await defaultCore.prompt(
+      defaultSession,
+      { text: "run shell" },
+      {
+        async emit() {},
+        async requestPermission() {
+          permissionCalls += 1;
+          return "allow";
+        },
+        debug() {},
+      },
+      signal,
+    );
+    assert.equal(permissionCalls, 0, "invalid shell timeout_ms must be rejected before permission prompt");
+    const toolErrMsg = defaultSession.messages.find((message) => message.role === "tool");
+    assert.match(String(toolErrMsg?.content ?? ""), /at most 1800000/);
+
+    // Valid long explicit timeout matching user-configured 1-hour shellTimeoutMs: asks permission and succeeds.
+    step = 0;
+    requestedTimeout = 3_600_000;
+    permissionCalls = 0;
+    const longCore = new HarnessCore(
+      makeConfig(dataDir, { baseUrl, shellTimeoutMs: 3_600_000 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
+    const longSession = await longCore.newSession(root);
+    await longCore.prompt(
+      longSession,
+      { text: "run long shell" },
+      {
+        async emit() {},
+        async requestPermission() {
+          permissionCalls += 1;
+          return "allow";
+        },
+        debug() {},
+      },
+      signal,
+    );
+    assert.equal(permissionCalls, 1, "valid explicit timeout within configured shellTimeoutMs should proceed to permission");
+    const toolOkMsg = longSession.messages.find((message) => message.role === "tool");
+    assert.match(String(toolOkMsg?.content ?? ""), /PERM_OK/);
+  } finally {
+    jobs.closeAll();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
     removeDir(root);
     removeDir(dataDir);
   }

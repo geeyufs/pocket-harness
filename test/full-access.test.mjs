@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { HarnessCore } from "../dist/agent.js";
-import { loadConfig } from "../dist/config.js";
+import { loadConfig, projectRoot, userConfigDir } from "../dist/config.js";
 import { buildSystemPrompt } from "../dist/prompt.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { executeTool } from "../dist/tools.js";
@@ -703,6 +703,179 @@ test("website approved inside a subagent is persisted on the parent conversation
   } finally {
     await new Promise((resolve) => modelServer.close(resolve));
     await new Promise((resolve) => webServer.close(resolve));
+    removeDir(cwd);
+    removeDir(dataDir);
+  }
+});
+
+test("Full Access protects recycle-bin, git-backups, sessions, skills-cache, running locks, and settings while keeping temp images and skill companions readable", async () => {
+  const cwd = tempDir("pocket-harness-private-cwd-");
+  const dataDir = tempDir("pocket-harness-private-data-");
+  const config = makeConfig("http://127.0.0.1:9/v1", dataDir, { fullAccess: true });
+  const store = new SessionStore(dataDir, { snapshotFsync: false });
+  const core = new HarnessCore(config, store);
+  try {
+    const session = await core.newSession(cwd, [], undefined, { fullAccess: true });
+    const loaded = await core.loadSessionAsync(session.id);
+    const forked = await core.forkSession(loaded);
+
+    // Seed private files inside dataDir alongside non-private files.
+    const recycleFile = path.join(dataDir, "recycle-bin", "item.txt");
+    const gitBackupFile = path.join(dataDir, "git-backups", "repo.json");
+    const sessionFile = path.join(dataDir, "sessions", `${session.id}.json`);
+    const skillsCacheFile = path.join(dataDir, "skills-cache", "catalog", "demo", "SKILL.md");
+    const dataConfigFile = path.join(dataDir, "config.json");
+    const dataConfigLock = path.join(dataDir, "config.json.lock");
+    const dataConfigLockDirTicket = path.join(dataDir, "config.json.lock.d", "ticket-1.json");
+    const dataConfigTempFile = path.join(dataDir, "config.json.12345.0123456789ab.tmp");
+    const dataConfigExample = path.join(dataDir, "config.json.example");
+    const runningFile = path.join(dataDir, "running", "agent.json");
+    const debugLogFile = path.join(dataDir, "debug.log");
+    for (const [filePath, body] of [
+      [recycleFile, "trashed\n"],
+      [gitBackupFile, "{}\n"],
+      [skillsCacheFile, "---\nname: demo\n---\nbody\n"],
+      [dataConfigFile, "{\"apiKey\":\"secret\"}\n"],
+      [dataConfigLock, "{}\n"],
+      [dataConfigLockDirTicket, "{}\n"],
+      [dataConfigTempFile, "{\"apiKey\":\"temp-secret\"}\n"],
+      [dataConfigExample, "{\"example\":true}\n"],
+      [runningFile, "{}\n"],
+      [debugLogFile, "log line\n"],
+    ]) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, body, "utf8");
+    }
+
+    const privateTargets = [
+      recycleFile,
+      gitBackupFile,
+      sessionFile,
+      skillsCacheFile,
+      dataConfigFile,
+      dataConfigLock,
+      dataConfigLockDirTicket,
+      dataConfigTempFile,
+      runningFile,
+      path.join(userConfigDir(), "config.json"),
+      path.join(userConfigDir(), "config.json.lock"),
+      path.join(userConfigDir(), "config.json.lock.d", "ticket.json"),
+      path.join(userConfigDir(), "config.json.42.abcdef012345.tmp"),
+      path.join(userConfigDir(), "running", "probe.json"),
+      path.join(projectRoot(), "config.json"),
+      path.join(projectRoot(), "config.json.lock"),
+      path.join(projectRoot(), "config.json.lock.d", "ticket.json"),
+      path.join(projectRoot(), "config.json.99.abcdef012345.tmp"),
+    ];
+
+    for (const active of [session, loaded, forked]) {
+      const ctx = { workspace: active.workspace, config, signal: new AbortController().signal };
+      for (const target of privateTargets) {
+        assert.throws(() => active.workspace.resolve(target, "write"), /Path is not available to file tools/u, target);
+        assert.throws(() => active.workspace.resolve(target, "read"), /Path is not available to file tools/u, target);
+        assert.throws(() => active.workspace.resolveReadableFile(target), /Path is not available to file tools/u, target);
+      }
+
+      for (const target of [recycleFile, gitBackupFile, sessionFile, skillsCacheFile, dataConfigFile, runningFile]) {
+        const readRes = await executeTool("read_file", { path: target }, ctx);
+        assert.equal(readRes.isError, true, `read_file must reject ${target}`);
+        assert.match(readRes.output, /Path is not available to file tools/u);
+
+        const writeRes = await executeTool("write_file", { path: target, content: "pwned\n" }, ctx);
+        assert.equal(writeRes.isError, true, `write_file must reject ${target}`);
+        assert.match(writeRes.output, /Path is not available to file tools/u);
+
+        const editRes = await executeTool("edit_file", { path: target, old_string: "\n", new_string: "!\n" }, ctx);
+        assert.equal(editRes.isError, true, `edit_file must reject ${target}`);
+        assert.match(editRes.output, /Path is not available to file tools/u);
+
+        const delRes = await executeTool("delete_file", { path: target }, ctx);
+        assert.equal(delRes.isError, true, `delete_file must reject ${target}`);
+        assert.match(delRes.output, /Path is not available to file tools/u);
+      }
+
+      // Deleting the parent dataDir folder is blocked because it contains private storage.
+      const delParent = await executeTool("delete_file", { path: dataDir }, ctx);
+      assert.equal(delParent.isError, true);
+      assert.match(delParent.output, /overlaps private application storage/u);
+
+      // list_dir on dataDir hides private storage folders and settings (including temp/lock files) while keeping debug.log and config.json.example visible.
+      const listRes = await executeTool("list_dir", { path: dataDir }, ctx);
+      assert.equal(listRes.isError, false, listRes.output);
+      assert.match(listRes.output, /debug\.log/u);
+      assert.match(listRes.output, /config\.json\.example/u);
+      for (const hidden of ["recycle-bin", "git-backups", "sessions", "skills-cache", "config.json.lock.d", "config.json.12345.0123456789ab.tmp", "running"]) {
+        assert.equal(listRes.output.includes(hidden), false, `list_dir should hide ${hidden}`);
+      }
+      assert.doesNotMatch(listRes.output, /(?:^|[\s/\\])config\.json(?:$|[\s(])/mu);
+    }
+
+    // Explicitly allowed session temp-images remain readable via read_file, while writes/deletes and sibling session files remain blocked.
+    const tempImgDir = store.tempImageDirectory(session.id);
+    fs.mkdirSync(tempImgDir, { recursive: true });
+    const tempImgPath = path.join(tempImgDir, "attached-test.txt");
+    fs.writeFileSync(tempImgPath, "temp-image-note\n", "utf8");
+    session.workspace.allowReadableDir(tempImgDir);
+    const sessionCtx = { workspace: session.workspace, config, signal: new AbortController().signal };
+
+    const readTemp = await executeTool("read_file", { path: tempImgPath }, sessionCtx);
+    assert.equal(readTemp.isError, false, readTemp.output);
+    assert.match(readTemp.output, /temp-image-note/u);
+
+    const writeTemp = await executeTool("write_file", { path: tempImgPath, content: "mutated\n" }, sessionCtx);
+    assert.equal(writeTemp.isError, true);
+    assert.match(writeTemp.output, /Path is not available to file tools/u);
+
+    const escapeTemp = await executeTool("read_file", { path: path.join(tempImgDir, "..", `${session.id}.json`) }, sessionCtx);
+    assert.equal(escapeTemp.isError, true);
+    assert.match(escapeTemp.output, /Path is not available to file tools/u);
+
+    // allowReadableFile refuses private storage paths.
+    session.workspace.allowReadableFile(dataConfigFile);
+    const readBlockedExtra = await executeTool("read_file", { path: dataConfigFile }, sessionCtx);
+    assert.equal(readBlockedExtra.isError, true);
+    assert.match(readBlockedExtra.output, /Path is not available to file tools/u);
+
+    // Registering a skill or attachment directory above or inside unrelated private storage must not expose settings or sessions.
+    session.workspace.allowReadableDir(path.join(dataDir, "sessions"));
+    session.workspace.allowReadableDir(path.join(dataDir, "git-backups"));
+    session.workspace.allowReadableSkillDir(dataDir);
+    session.workspace.allowReadableSkillDir(path.join(dataDir, "sessions"));
+    session.workspace.allowReadableSkillDir(path.join(dataDir, "skills-cache", ".catalog-policy"));
+    for (const blocked of [dataConfigFile, sessionFile, gitBackupFile, recycleFile, dataConfigTempFile]) {
+      assert.throws(() => session.workspace.resolveReadableFile(blocked), /Path is not available to file tools/u, blocked);
+    }
+
+    // When dataDir is inside a workspace root, explicitly registered temp-images and skill companions remain readable.
+    const insideDataDir = path.join(cwd, ".nested-data");
+    const insideConfig = makeConfig("http://127.0.0.1:9/v1", insideDataDir, { fullAccess: true });
+    const insideStore = new SessionStore(insideDataDir, { snapshotFsync: false });
+    const insideCore = new HarnessCore(insideConfig, insideStore);
+    const insideSession = await insideCore.newSession(cwd, [], undefined, { fullAccess: true });
+    const insideTempDir = insideStore.tempImageDirectory(insideSession.id);
+    const insideTempFile = path.join(insideTempDir, "nested-img.txt");
+    const insideSkillDir = path.join(insideDataDir, "skills-cache", "0123456789abcdef", "demo");
+    const insideSkillCompanion = path.join(insideSkillDir, "notes.txt");
+    fs.mkdirSync(insideTempDir, { recursive: true });
+    fs.writeFileSync(insideTempFile, "inside-temp-ok\n", "utf8");
+    fs.mkdirSync(insideSkillDir, { recursive: true });
+    fs.writeFileSync(insideSkillCompanion, "inside-skill-ok\n", "utf8");
+    insideSession.workspace.allowReadableDir(insideTempDir);
+    insideSession.workspace.allowReadableSkillDir(insideSkillDir);
+    const insideCtx = { workspace: insideSession.workspace, config: insideConfig, signal: new AbortController().signal };
+
+    const insideReadTemp = await executeTool("read_file", { path: insideTempFile }, insideCtx);
+    assert.equal(insideReadTemp.isError, false, insideReadTemp.output);
+    assert.match(insideReadTemp.output, /inside-temp-ok/u);
+
+    const insideReadSkill = await executeTool("read_file", { path: insideSkillCompanion }, insideCtx);
+    assert.equal(insideReadSkill.isError, false, insideReadSkill.output);
+    assert.match(insideReadSkill.output, /inside-skill-ok/u);
+
+    const insideWriteTemp = await executeTool("write_file", { path: insideTempFile, content: "no\n" }, insideCtx);
+    assert.equal(insideWriteTemp.isError, true);
+    assert.match(insideWriteTemp.output, /Path is not available to file tools/u);
+  } finally {
     removeDir(cwd);
     removeDir(dataDir);
   }

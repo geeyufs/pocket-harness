@@ -94,25 +94,105 @@ export function pathIsWithinRoot(candidate: string, root: string): boolean {
   );
 }
 
+function isConfigSaveTempPath(candidate: string, configDir: string): boolean {
+  const relative = path.relative(configDir, candidate);
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  ) {
+    return false;
+  }
+  const firstSegment = relative.split(/[\\/]/u, 1)[0] ?? "";
+  return /^config\.json\.\d+\.[0-9a-f]+\.tmp$/iu.test(firstSegment);
+}
+
 export class Workspace {
   readonly cwd: string;
   readonly roots: readonly string[];
   allowOutsideRoots: boolean;
   private readonly privateDirectories: readonly string[];
+  private readonly privateConfigDirs: readonly string[];
+  private readonly privateSkillCacheRoots: readonly string[];
+  private readonly privateSessionsRoots: readonly string[];
   private readonly canReadSkillCompanions?: (dir: string) => boolean;
 
   constructor(
     cwd: string,
     additionalDirectories: readonly string[] = [],
-    options?: { allowOutsideRoots?: boolean; canReadSkillCompanions?: (dir: string) => boolean; privateDirectory?: string },
+    options?: {
+      allowOutsideRoots?: boolean;
+      canReadSkillCompanions?: (dir: string) => boolean;
+      privateDirectory?: string;
+      privateDirectories?: readonly string[];
+      privateSkillCacheRoot?: string;
+      privateSessionsRoot?: string;
+    },
   ) {
     if (!path.isAbsolute(cwd)) {
       throw new WorkspaceError(`Working directory must be absolute: ${cwd}`);
     }
-    this.privateDirectories = options?.privateDirectory === undefined ? [] : [
-      path.resolve(options.privateDirectory),
-      path.join(canonicalizeForContainment(path.dirname(options.privateDirectory)), path.basename(options.privateDirectory)),
+    const rawPrivate = [
+      ...(options?.privateDirectory === undefined ? [] : [options.privateDirectory]),
+      ...(options?.privateDirectories ?? []),
     ];
+    const privateSet = new Set<string>();
+    for (const raw of rawPrivate) {
+      if (typeof raw !== "string" || raw.trim().length === 0) continue;
+      const resolved = path.resolve(raw);
+      privateSet.add(resolved);
+      try {
+        privateSet.add(path.join(canonicalizeForContainment(path.dirname(resolved)), path.basename(resolved)));
+      } catch {
+        // Ignore inaccessible or dangling parent paths.
+      }
+      try {
+        privateSet.add(canonicalizeForContainment(resolved));
+      } catch {
+        // Ignore dangling symlink leaf.
+      }
+    }
+    this.privateDirectories = [...privateSet];
+    const configDirSet = new Set<string>();
+    for (const entry of this.privateDirectories) {
+      if (path.basename(entry).toLowerCase() === "config.json") {
+        configDirSet.add(path.dirname(entry));
+      }
+    }
+    this.privateConfigDirs = [...configDirSet];
+    const skillCacheRootSet = new Set<string>();
+    if (typeof options?.privateSkillCacheRoot === "string" && options.privateSkillCacheRoot.trim().length > 0) {
+      const resolved = path.resolve(options.privateSkillCacheRoot);
+      skillCacheRootSet.add(resolved);
+      try {
+        skillCacheRootSet.add(path.join(canonicalizeForContainment(path.dirname(resolved)), path.basename(resolved)));
+      } catch {
+        // Ignore inaccessible parent.
+      }
+      try {
+        skillCacheRootSet.add(canonicalizeForContainment(resolved));
+      } catch {
+        // Ignore dangling symlink leaf.
+      }
+    }
+    this.privateSkillCacheRoots = [...skillCacheRootSet];
+    const sessionsRootSet = new Set<string>();
+    if (typeof options?.privateSessionsRoot === "string" && options.privateSessionsRoot.trim().length > 0) {
+      const resolved = path.resolve(options.privateSessionsRoot);
+      sessionsRootSet.add(resolved);
+      try {
+        sessionsRootSet.add(path.join(canonicalizeForContainment(path.dirname(resolved)), path.basename(resolved)));
+      } catch {
+        // Ignore inaccessible parent.
+      }
+      try {
+        sessionsRootSet.add(canonicalizeForContainment(resolved));
+      } catch {
+        // Ignore dangling symlink leaf.
+      }
+    }
+    this.privateSessionsRoots = [...sessionsRootSet];
     const resolvedCwd = canonicalizeForContainment(cwd);
     this.checkPrivatePath(resolvedCwd);
     let stat: fs.Stats;
@@ -154,7 +234,10 @@ export class Workspace {
 
   t3AttachmentsDir?: string;
   isPrivatePath(candidate: string): boolean {
-    return this.privateDirectories.some((directory) => pathIsWithinRoot(candidate, directory));
+    if (this.privateDirectories.some((directory) => pathIsWithinRoot(candidate, directory))) {
+      return true;
+    }
+    return this.privateConfigDirs.some((directory) => isConfigSaveTempPath(candidate, directory));
   }
 
   private checkPrivatePath(candidate: string): void {
@@ -168,10 +251,20 @@ export class Workspace {
   private readonly readableExtraDirs = new Set<string>();
   private readonly readableExtraFiles = new Set<string>();
 
+  private isPrivateTempImagesDir(dir: string): boolean {
+    if (this.privateSessionsRoots.length === 0) return false;
+    const base = path.basename(dir);
+    if (!base.endsWith(".temp-images") || base === ".temp-images") return false;
+    const parent = path.dirname(dir);
+    return this.privateSessionsRoots.some((sessionsRoot) => path.relative(sessionsRoot, parent) === "");
+  }
+
   allowReadableDir(dir: string): void {
     try {
       const canonical = canonicalizeForContainment(dir);
-      if (!this.contains(canonical) && fs.statSync(canonical).isDirectory()) {
+      const isPrivate = this.isPrivatePath(canonical);
+      if (isPrivate && !this.isPrivateTempImagesDir(canonical)) return;
+      if ((!this.contains(canonical) || isPrivate) && fs.statSync(canonical).isDirectory()) {
         this.readableExtraDirs.add(canonical);
       }
     } catch {
@@ -182,7 +275,7 @@ export class Workspace {
   allowReadableFile(filePath: string): void {
     try {
       const canonical = canonicalizeForContainment(filePath);
-      if (!this.contains(canonical) && fs.statSync(canonical).isFile()) {
+      if (!this.isPrivatePath(canonical) && !this.contains(canonical) && fs.statSync(canonical).isFile()) {
         this.readableExtraFiles.add(canonical);
       }
     } catch {
@@ -190,20 +283,45 @@ export class Workspace {
     }
   }
 
+  private isAllowedWithinRegisteredDir(canonical: string, registeredDir: string): boolean {
+    if (!this.isPrivatePath(canonical)) return true;
+    if (!this.isPrivatePath(registeredDir)) return false;
+    if (this.privateConfigDirs.some((cfgDir) => isConfigSaveTempPath(canonical, cfgDir))) return false;
+    return this.privateDirectories.every(
+      (priv) => !pathIsWithinRoot(canonical, priv) || pathIsWithinRoot(registeredDir, priv),
+    );
+  }
+
   private isReadableExtraPath(canonical: string): boolean {
     if (this.readableExtraFiles.has(canonical)) return true;
+    const isPrivate = this.isPrivatePath(canonical);
     for (const dir of this.readableExtraDirs) {
-      if (pathIsWithinRoot(canonical, dir) && path.relative(dir, canonical) !== "") {
-        return true;
+      if (!pathIsWithinRoot(canonical, dir) || path.relative(dir, canonical) === "") continue;
+      if (isPrivate) {
+        if (this.isPrivateTempImagesDir(dir) && this.isAllowedWithinRegisteredDir(canonical, dir)) {
+          return true;
+        }
+        continue;
       }
+      return true;
     }
     return false;
+  }
+
+  private isPrivateSkillCacheDir(dir: string): boolean {
+    if (this.privateSkillCacheRoots.length === 0) return false;
+    const parent = path.dirname(dir);
+    if (!/^[0-9a-f]{16}$/u.test(path.basename(parent))) return false;
+    const grandParent = path.dirname(parent);
+    return this.privateSkillCacheRoots.some((cacheRoot) => path.relative(cacheRoot, grandParent) === "");
   }
 
   allowReadableSkillDir(dir: string): void {
     try {
       const canonical = canonicalizeForContainment(dir);
-      if (!this.contains(canonical) && fs.statSync(canonical).isDirectory()) {
+      const isPrivate = this.isPrivatePath(canonical);
+      if (isPrivate && !this.isPrivateSkillCacheDir(canonical)) return;
+      if ((!this.contains(canonical) || isPrivate) && fs.statSync(canonical).isDirectory()) {
         this.readableSkillDirs.add(canonical);
       }
     } catch {
@@ -219,8 +337,20 @@ export class Workspace {
   }
 
   private isReadableSkillPath(canonical: string): boolean {
+    const isPrivate = this.isPrivatePath(canonical);
     for (const dir of this.readableSkillDirs) {
-      if (pathIsWithinRoot(canonical, dir) && this.canReadSkillCompanions?.(dir) !== false) {
+      if (!pathIsWithinRoot(canonical, dir)) continue;
+      if (isPrivate) {
+        if (
+          this.isPrivateSkillCacheDir(dir) &&
+          this.canReadSkillCompanions?.(dir) === true &&
+          this.isAllowedWithinRegisteredDir(canonical, dir)
+        ) {
+          return true;
+        }
+        continue;
+      }
+      if (this.canReadSkillCompanions?.(dir) !== false) {
         return true;
       }
     }
@@ -271,7 +401,6 @@ export class Workspace {
         if (hasWindowsAlternateDataStream(canonical)) {
           throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
         }
-        this.checkPrivatePath(canonical);
         if (this.isReadableExtraPath(canonical) || this.isReadableSkillPath(canonical)) return canonical;
       }
     }
@@ -326,7 +455,6 @@ export class Workspace {
     if (hasWindowsAlternateDataStream(candidate)) {
       throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
     }
-    this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
@@ -337,6 +465,7 @@ export class Workspace {
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
       );
     }
+    this.checkPrivatePath(candidate);
     return candidate;
   }
 
@@ -353,7 +482,6 @@ export class Workspace {
     if (hasWindowsAlternateDataStream(candidate)) {
       throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
     }
-    this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
@@ -368,12 +496,13 @@ export class Workspace {
     if (hasWindowsAlternateDataStream(canonical)) {
       throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
     }
-    this.checkPrivatePath(canonical);
     if (!this.allowOutsideRoots && !this.contains(canonical)) {
       throw new WorkspaceError(
         `Path is outside the workspace roots (${mode}): ${inputPath}`,
       );
     }
+    this.checkPrivatePath(candidate);
+    this.checkPrivatePath(canonical);
     return canonical;
   }
 

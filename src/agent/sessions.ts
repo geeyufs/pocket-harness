@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { compactTranscriptForStorage } from "../acp/helpers.js";
 import { modelInputLimit, modelTotalContextWindow } from "../catalog.js";
 import { APP_TITLE } from "../version.js";
-import { isNoConfigEnv, loadConfig, parseReasoningEffort, type HarnessConfig } from "../config.js";
+import { isNoConfigEnv, loadConfig, parseReasoningEffort, projectRoot, userConfigDir, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
-import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
+import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillsCacheRoot, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
 import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, applyYapModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import {
   fetchConfiguredRemoteInstructions,
@@ -106,6 +106,31 @@ import { errorMessage, expandDisabledTools, newId, toStoredSession } from "./hel
 import type { AgentSession } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
+export function privateStoragePaths(dataDir: string | undefined): string[] {
+  const paths: string[] = [
+    path.resolve(userConfigDir(), "config.json"),
+    path.resolve(userConfigDir(), "config.json.lock"),
+    path.resolve(userConfigDir(), "config.json.lock.d"),
+    path.resolve(userConfigDir(), "running"),
+    path.resolve(projectRoot(), "config.json"),
+    path.resolve(projectRoot(), "config.json.lock"),
+    path.resolve(projectRoot(), "config.json.lock.d"),
+  ];
+  if (typeof dataDir === "string" && dataDir.trim().length > 0) {
+    paths.push(
+      binPath(dataDir),
+      path.resolve(dataDir, "git-backups"),
+      path.resolve(dataDir, "sessions"),
+      path.resolve(dataDir, "config.json"),
+      path.resolve(dataDir, "config.json.lock"),
+      path.resolve(dataDir, "config.json.lock.d"),
+      path.resolve(dataDir, "running"),
+      remoteSkillsCacheRoot(dataDir),
+    );
+  }
+  return paths;
+}
+
 export class SessionManager {
   private readonly binPages = new Map<string, { session: AgentSession; page: BrowserBin }>();
   constructor(private readonly rt: AgentRuntime) {}
@@ -130,7 +155,13 @@ export class SessionManager {
     const workspaceStarted = performance.now();
     const workspace = new Workspace(cwd, additionalDirectories, {
       allowOutsideRoots: fullAccess,
-      privateDirectory: effectiveConfig.dataDir && binPath(effectiveConfig.dataDir),
+      privateDirectories: privateStoragePaths(effectiveConfig.dataDir),
+      ...(effectiveConfig.dataDir
+        ? {
+            privateSkillCacheRoot: remoteSkillsCacheRoot(effectiveConfig.dataDir),
+            privateSessionsRoot: path.resolve(effectiveConfig.dataDir, "sessions"),
+          }
+        : {}),
       canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     debug?.(`Performance: workspace setup duration_ms=${Math.round(performance.now() - workspaceStarted)}`);
@@ -279,7 +310,13 @@ export class SessionManager {
     const effectiveYapMode = yapModeOverride ?? (effectiveConfig.yapMode === true);
     const workspace = new Workspace(effectiveCwd, effectiveAdditional, {
       allowOutsideRoots: fullAccess,
-      privateDirectory: effectiveConfig.dataDir && binPath(effectiveConfig.dataDir),
+      privateDirectories: privateStoragePaths(effectiveConfig.dataDir),
+      ...(effectiveConfig.dataDir
+        ? {
+            privateSkillCacheRoot: remoteSkillsCacheRoot(effectiveConfig.dataDir),
+            privateSessionsRoot: path.resolve(effectiveConfig.dataDir, "sessions"),
+          }
+        : {}),
       canReadSkillCompanions: (dir) => canReadSkillCompanions(effectiveConfig.dataDir, dir),
     });
     const effectiveSystemPrompt = clientSystemPrompt ?? stored.clientSystemPrompt;
@@ -528,7 +565,13 @@ export class SessionManager {
         : source.additionalDirectories,
       {
         allowOutsideRoots: fullAccess,
-        privateDirectory: sourceCfg.dataDir && binPath(sourceCfg.dataDir),
+        privateDirectories: privateStoragePaths(sourceCfg.dataDir),
+        ...(sourceCfg.dataDir
+          ? {
+              privateSkillCacheRoot: remoteSkillsCacheRoot(sourceCfg.dataDir),
+              privateSessionsRoot: path.resolve(sourceCfg.dataDir, "sessions"),
+            }
+          : {}),
         canReadSkillCompanions: (dir) => canReadSkillCompanions(sourceCfg.dataDir, dir),
       },
     );

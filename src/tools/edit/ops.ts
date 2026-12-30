@@ -10,7 +10,7 @@ import { decodeTurnFileBytes, decodeTurnFileBytesAsync, isTurnFileComplete, read
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
 import { readExistingSnapshotIfPresent, readRegularFileBuffer } from "../read/common.js";
 import { createGitRevisionRepoResolver, readGitRevisionTextFile } from "../git/exec.js";
-import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile, renameWithWindowsRetry, writeTextFileAtomic } from "./atomic.js";
+import { buildBatchResult, commitPendingWrites, type CreatedDirectory, createDirectoriesTracking, isSameTrackedDirectory, lstatBigIntWithWindowsRetry, type PendingFileWrite, readExistingTextFile, removeEmptyDirectories, removeTrackedDirectory, renameWithWindowsRetry, unlinkWithWindowsRetry, writeTextFileAtomic } from "./atomic.js";
 import { formatEditNotFoundHint } from "./hint.js";
 
 export interface PreparedEdit {
@@ -702,32 +702,48 @@ export async function prepareFileTransfer(
     async commit() {
       await verifyTransfer();
       const directory = path.dirname(destination);
-      await fs.promises.mkdir(directory, { recursive: true });
-      if (move) {
-        try {
-          await publish(source, false);
-          if (!overwrite) await removeSource();
-          return;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EXDEV" && (overwrite || !hardLinkUnavailable(error))) throw error;
-        }
-      }
-
-      const stagingDir = await fs.promises.mkdtemp(path.join(directory, ".pocket-harness-"));
-      const staged = path.join(stagingDir, "file");
+      const createdDirs = await createDirectoriesTracking(directory);
+      let published = false;
       try {
-        await verifyTransfer();
-        await fs.promises.copyFile(source, staged, fs.constants.COPYFILE_EXCL);
-        await publish(staged, true);
-        if (move) await removeSource();
+        if (move) {
+          try {
+            await publish(source, false);
+            published = true;
+            if (!overwrite) await removeSource();
+            return;
+          } catch (error) {
+            if (published) throw error;
+            if ((error as NodeJS.ErrnoException).code !== "EXDEV" && (overwrite || !hardLinkUnavailable(error))) throw error;
+          }
+        }
+
+        const stagingDir = await fs.promises.mkdtemp(path.join(directory, ".pocket-harness-"));
+        let trackedStagingDir: CreatedDirectory | undefined;
+        const staged = path.join(stagingDir, "file");
+        try {
+          const stagingStat = await lstatBigIntWithWindowsRetry(stagingDir);
+          trackedStagingDir = { path: stagingDir, dev: stagingStat.dev, ino: stagingStat.ino };
+          await verifyTransfer();
+          await fs.promises.copyFile(source, staged, fs.constants.COPYFILE_EXCL);
+          await publish(staged, true);
+          published = true;
+          if (move) await removeSource();
+        } finally {
+          if (trackedStagingDir !== undefined) {
+            const sameStagingDir = () => isSameTrackedDirectory(trackedStagingDir!);
+            await unlinkWithWindowsRetry(staged, sameStagingDir).catch(() => {});
+            await removeTrackedDirectory(trackedStagingDir).catch((error: NodeJS.ErrnoException) => {
+              if (error.code === "ENOENT") return;
+              const warning = `Could not remove staging directory ${JSON.stringify(stagingDir)} (${error.code ?? "unknown error"}).`;
+              result.output += `\n${warning}`;
+              if (context.config.debug) writeDebugLog(context.config.dataDir, warning, name);
+            });
+          }
+        }
       } finally {
-        await fs.promises.unlink(staged).catch(() => {});
-        await fs.promises.rmdir(stagingDir).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return;
-          const warning = `Could not remove staging directory ${JSON.stringify(stagingDir)} (${error.code ?? "unknown error"}).`;
-          result.output += `\n${warning}`;
-          if (context.config.debug) writeDebugLog(context.config.dataDir, warning, name);
-        });
+        if (!published) {
+          await removeEmptyDirectories(createdDirs);
+        }
       }
     },
   };

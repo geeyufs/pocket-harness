@@ -10,7 +10,7 @@ import { toolBatchInfo } from "../dist/agent/helpers.js";
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { describeToolCall, executeTool, formatEditNotFoundHint, renameWithWindowsRetry } from "../dist/tools.js";
-import { commitPendingWrites } from "../dist/tools/edit/atomic.js";
+import { commitPendingWrites, createDirectoriesTracking, PartialRollbackError, removeEmptyDirectories, writeTextFileAtomic } from "../dist/tools/edit/atomic.js";
 import { hasWindowsAlternateDataStream, Workspace } from "../dist/workspace.js";
 
 function tempDir(name) {
@@ -2108,4 +2108,363 @@ test("commitPendingWrites rejects a concurrently grown file before reading it in
     }
   }
   removeDir(root);
+});
+
+test("cancelled or conflicted write, copy, move, and batch edits do not leave empty directories behind", async () => {
+  const root = tempDir("no-empty-dirs");
+  try {
+    const existingDir = path.join(root, "existing");
+    fs.mkdirSync(existingDir, { recursive: true });
+    fs.writeFileSync(path.join(root, "src.txt"), "payload\n", "utf8");
+
+    // 1. Aborted write_file and writeTextFileAtomic into nested new folders leave no empty folders.
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      () =>
+        executeTool(
+          "write_file",
+          { path: "a/b/c/new.txt", content: "hello\n" },
+          { ...contextFor(root), signal: aborted.signal },
+        ),
+      /Aborted/i,
+    );
+    assert.equal(fs.existsSync(path.join(root, "a")), false);
+
+    await assert.rejects(
+      () => writeTextFileAtomic(path.join(root, "a2/b2/new.txt"), "hello\n", false, aborted.signal, null),
+      /Aborted/i,
+    );
+    assert.equal(fs.existsSync(path.join(root, "a2")), false);
+
+    // 2. write_file that fails after creating a subfolder cleans up only the newly created subfolder.
+    const origRename = fs.promises.rename;
+    fs.promises.rename = async () => {
+      const err = new Error("simulated rename failure");
+      err.code = "EIO";
+      throw err;
+    };
+    try {
+      const failedWrite = await executeTool(
+        "write_file",
+        { path: "existing/new-sub/nested/file.txt", content: "hello\n" },
+        contextFor(root),
+      );
+      assert.equal(failedWrite.isError, true);
+      assert.equal(fs.existsSync(existingDir), true, "pre-existing parent directory must remain");
+      assert.equal(fs.existsSync(path.join(existingDir, "new-sub")), false, "newly created subfolders must be cleaned up");
+    } finally {
+      fs.promises.rename = origRename;
+    }
+
+    // 3. copy_file and move_file failing during publish clean up newly created destination folders.
+    const origLink = fs.promises.link;
+    fs.promises.link = async () => {
+      const err = new Error("simulated link failure");
+      err.code = "EIO";
+      throw err;
+    };
+    try {
+      const failedCopy = await executeTool(
+        "copy_file",
+        { source: "src.txt", destination: "copy-dir/sub/dest.txt" },
+        contextFor(root),
+      );
+      assert.equal(failedCopy.isError, true);
+      assert.equal(fs.existsSync(path.join(root, "copy-dir")), false);
+
+      const failedMove = await executeTool(
+        "move_file",
+        { source: "src.txt", destination: "move-dir/sub/dest.txt" },
+        contextFor(root),
+      );
+      assert.equal(failedMove.isError, true);
+      assert.equal(fs.existsSync(path.join(root, "move-dir")), false);
+      assert.equal(fs.readFileSync(path.join(root, "src.txt"), "utf8"), "payload\n");
+    } finally {
+      fs.promises.link = origLink;
+    }
+
+    // 4. Batch commit failing on a second file (conflict before staging, and failure during commit) cleans up new folders.
+    const conflictTarget = path.join(root, "conflict.txt");
+    fs.writeFileSync(conflictTarget, "actual-on-disk\n", "utf8");
+    await assert.rejects(
+      () =>
+        commitPendingWrites([
+          {
+            filePath: path.join(root, "batch-pre/nested/one.txt"),
+            original: "",
+            existed: false,
+            text: "one\n",
+            deleted: false,
+            replacements: 1,
+          },
+          {
+            filePath: conflictTarget,
+            original: "stale-preview\n",
+            existed: true,
+            text: "two\n",
+            deleted: false,
+            replacements: 1,
+          },
+        ]),
+      /modified by another process/i,
+    );
+    assert.equal(fs.existsSync(path.join(root, "batch-pre")), false);
+
+    // Trigger failure on second commit after first new file was created in a new folder.
+    let renameCount = 0;
+    const origRename2 = fs.promises.rename;
+    fs.promises.rename = async (from, to) => {
+      renameCount += 1;
+      if (renameCount === 2) {
+        const err = new Error("simulated second-file commit failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return origRename2.call(fs.promises, from, to);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          commitPendingWrites([
+            {
+              filePath: path.join(root, "batch-rollback/deep/one.txt"),
+              original: "",
+              existed: false,
+              text: "one\n",
+              deleted: false,
+              replacements: 1,
+            },
+            {
+              filePath: conflictTarget,
+              original: "actual-on-disk\n",
+              existed: true,
+              text: "two\n",
+              deleted: false,
+              replacements: 1,
+            },
+          ]),
+        /simulated second-file commit failure/i,
+      );
+      assert.equal(fs.existsSync(path.join(root, "batch-rollback")), false);
+      assert.equal(fs.readFileSync(conflictTarget, "utf8"), "actual-on-disk\n");
+    } finally {
+      fs.promises.rename = origRename2;
+    }
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("failed batch rollback does not fall back to non-atomic in-place overwrite and preserves backup", async () => {
+  const root = tempDir("no-nonatomic-rollback");
+  const fileA = path.join(root, "a.txt");
+  const fileB = path.join(root, "b.txt");
+  const origRename = fs.promises.rename;
+  const origCopyFile = fs.promises.copyFile;
+  try {
+    fs.writeFileSync(fileA, "original-a\n", "utf8");
+    fs.writeFileSync(fileB, "original-b\n", "utf8");
+
+    let renameCalls = 0;
+    const copyFileTargets = [];
+    fs.promises.copyFile = async (src, dst, ...rest) => {
+      copyFileTargets.push(path.resolve(String(dst)));
+      return origCopyFile.call(fs.promises, src, dst, ...rest);
+    };
+    fs.promises.rename = async (from, to) => {
+      renameCalls += 1;
+      // 1st rename commits fileA; 2nd rename fails committing fileB; 3rd rename fails rolling back fileA.
+      if (renameCalls >= 2) {
+        const err = new Error(`simulated rename failure #${renameCalls}`);
+        err.code = "EIO";
+        throw err;
+      }
+      return origRename.call(fs.promises, from, to);
+    };
+
+    let caught;
+    try {
+      await commitPendingWrites([
+        {
+          filePath: fileA,
+          original: "original-a\n",
+          existed: true,
+          text: "new-a\n",
+          deleted: false,
+          replacements: 1,
+        },
+        {
+          filePath: fileB,
+          original: "original-b\n",
+          existed: true,
+          text: "new-b\n",
+          deleted: false,
+          replacements: 1,
+        },
+      ]);
+      assert.fail("commitPendingWrites must fail when second file and rollback rename fail");
+    } catch (error) {
+      caught = error;
+    }
+
+    assert.ok(caught instanceof PartialRollbackError, `expected PartialRollbackError, got ${caught}`);
+    assert.match(caught.message, /rollback failed; backup preserved at/i);
+    assert.equal(
+      copyFileTargets.includes(path.resolve(fileA)),
+      false,
+      "rollback must never overwrite fileA in place with copyFile",
+    );
+    assert.equal(fs.readFileSync(fileA, "utf8"), "new-a\n", "fileA remains intact instead of being overwritten non-atomically");
+    const backups = fs.readdirSync(root).filter((name) => name.includes(".a.txt.") && name.endsWith(".bak"));
+    assert.equal(backups.length, 1, "original backup must be preserved on disk");
+    assert.equal(fs.readFileSync(path.join(root, backups[0]), "utf8"), "original-a\n");
+  } finally {
+    fs.promises.rename = origRename;
+    fs.promises.copyFile = origCopyFile;
+    removeDir(root);
+  }
+});
+
+test("empty-directory cleanup checks directory identity, retries transient EBUSY, and writeTextFileAtomic retries verification EBUSY", async () => {
+  const root = tempDir("dir-identity-retry");
+  const origRmdir = fs.promises.rmdir;
+  const origLstat = fs.promises.lstat;
+  const origOpen = fs.promises.open;
+  try {
+    // 1. Directory replaced by another operation is preserved by removeEmptyDirectories.
+    const replacedParent = path.join(root, "replaced");
+    const replacedLeaf = path.join(replacedParent, "leaf");
+    const trackedReplaced = await createDirectoriesTracking(replacedLeaf);
+    const movedAside = path.join(root, "moved-aside");
+    fs.renameSync(replacedLeaf, movedAside);
+    fs.mkdirSync(replacedLeaf);
+    await removeEmptyDirectories(trackedReplaced);
+    assert.equal(fs.existsSync(replacedLeaf), true, "replacement directory with different identity must not be deleted");
+    assert.equal(fs.existsSync(replacedParent), true);
+    fs.rmdirSync(replacedLeaf);
+    fs.rmdirSync(replacedParent);
+    fs.rmdirSync(movedAside);
+
+    // 2. Transient EBUSY on lstat right after mkdir and on rmdir are retried so the empty tree is still cleaned up.
+    const retryParent = path.join(root, "retry-parent");
+    const retryLeaf = path.join(retryParent, "retry-leaf");
+    let lstatBusyOnce = false;
+    fs.promises.lstat = async (p, ...rest) => {
+      if (!lstatBusyOnce && path.resolve(String(p)) === path.resolve(retryLeaf)) {
+        lstatBusyOnce = true;
+        const err = new Error("lstat busy");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return origLstat.call(fs.promises, p, ...rest);
+    };
+    const trackedRetry = await createDirectoriesTracking(retryLeaf);
+    fs.promises.lstat = origLstat;
+    assert.equal(lstatBusyOnce, true);
+
+    let busyOnce = false;
+    fs.promises.rmdir = async (p) => {
+      if (!busyOnce && path.resolve(String(p)) === path.resolve(retryLeaf)) {
+        busyOnce = true;
+        const err = new Error("directory busy");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return origRmdir.call(fs.promises, p);
+    };
+    await removeEmptyDirectories(trackedRetry);
+    fs.promises.rmdir = origRmdir;
+    assert.equal(busyOnce, true);
+    assert.equal(fs.existsSync(retryParent), false, "transient EBUSY must be retried so empty tree is cleaned up");
+
+    // 2b. Transient EBUSY on copy_file staging directory cleanup retries and removes the destination parent too.
+    fs.writeFileSync(path.join(root, "copy-src.txt"), "data\n", "utf8");
+    const origLink = fs.promises.link;
+    let stagingBusyOnce = false;
+    fs.promises.link = async () => {
+      const err = new Error("link failed");
+      err.code = "EIO";
+      throw err;
+    };
+    fs.promises.rmdir = async (p) => {
+      if (!stagingBusyOnce && path.basename(String(p)).startsWith(".pocket-harness-")) {
+        stagingBusyOnce = true;
+        const err = new Error("staging dir busy");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return origRmdir.call(fs.promises, p);
+    };
+    try {
+      const failedCopy = await executeTool(
+        "copy_file",
+        { source: "copy-src.txt", destination: "copy-retry-dir/sub/out.txt" },
+        contextFor(root),
+      );
+      assert.equal(failedCopy.isError, true);
+      assert.equal(stagingBusyOnce, true);
+      assert.equal(fs.existsSync(path.join(root, "copy-retry-dir")), false);
+    } finally {
+      fs.promises.link = origLink;
+      fs.promises.rmdir = origRmdir;
+    }
+
+    // 2c. Transient EBUSY on single-write temp unlink still retries so the newly created parent dir is cleaned up.
+    const origRename3 = fs.promises.rename;
+    const origUnlink = fs.promises.unlink;
+    let unlinkBusyOnce = false;
+    fs.promises.rename = async () => {
+      const err = new Error("rename failed");
+      err.code = "EIO";
+      throw err;
+    };
+    fs.promises.unlink = async (p) => {
+      if (!unlinkBusyOnce && String(p).endsWith(".tmp")) {
+        unlinkBusyOnce = true;
+        const err = new Error("temp unlink busy");
+        err.code = "EBUSY";
+        throw err;
+      }
+      return origUnlink.call(fs.promises, p);
+    };
+    try {
+      await assert.rejects(
+        () => writeTextFileAtomic(path.join(root, "unlink-retry-dir/sub/out.txt"), "data\n", false, undefined, null),
+        /rename failed/i,
+      );
+      assert.equal(unlinkBusyOnce, true);
+      assert.equal(fs.existsSync(path.join(root, "unlink-retry-dir")), false);
+    } finally {
+      fs.promises.rename = origRename3;
+      fs.promises.unlink = origUnlink;
+    }
+
+    // 3. writeTextFileAtomic on an existing file retries transient EBUSY during verification on Windows.
+    if (process.platform === "win32") {
+      const target = path.join(root, "retry-verify.txt");
+      fs.writeFileSync(target, "before\n", "utf8");
+      let openAttempts = 0;
+      fs.promises.open = async (p, ...rest) => {
+        if (path.resolve(String(p)) === path.resolve(target)) {
+          openAttempts += 1;
+          if (openAttempts === 1) {
+            const err = new Error("resource busy");
+            err.code = "EBUSY";
+            throw err;
+          }
+        }
+        return origOpen.call(fs.promises, p, ...rest);
+      };
+      await writeTextFileAtomic(target, "after\n", true, undefined, "before\n");
+      assert.equal(openAttempts >= 2, true, "verification must retry transient EBUSY on Windows");
+      assert.equal(fs.readFileSync(target, "utf8"), "after\n");
+    }
+  } finally {
+    fs.promises.rmdir = origRmdir;
+    fs.promises.lstat = origLstat;
+    fs.promises.open = origOpen;
+    removeDir(root);
+  }
 });

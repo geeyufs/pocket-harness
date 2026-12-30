@@ -6,6 +6,125 @@ import type { ToolContext, ToolContent, ToolResult } from "../../types.js";
 import { decodeTextBuffer, errorMessage, makeConversionAcpNote, makeDiffContent, MAX_EDIT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
 import { openRegularFileReadOnly, readRegularFileBuffer } from "../read/common.js";
 
+export interface CreatedDirectory {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+const EMPTY_DIR_CLEANUP_RETRY_DELAYS_MS = [10, 25, 50] as const;
+
+export async function lstatBigIntWithWindowsRetry(targetPath: string): Promise<fs.BigIntStats> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fs.promises.lstat(targetPath, { bigint: true });
+    } catch (error) {
+      const delayMs = isWindowsLockError(error) ? EMPTY_DIR_CLEANUP_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      await sleepMs(delayMs);
+    }
+  }
+}
+
+export async function isSameTrackedDirectory(entry: CreatedDirectory): Promise<boolean> {
+  try {
+    const currentStat = await lstatBigIntWithWindowsRetry(entry.path);
+    return currentStat.isDirectory() && currentStat.dev === entry.dev && currentStat.ino === entry.ino;
+  } catch {
+    return false;
+  }
+}
+
+export async function removeTrackedDirectory(entry: CreatedDirectory): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const currentStat = await fs.promises.lstat(entry.path, { bigint: true });
+      if (!currentStat.isDirectory() || currentStat.dev !== entry.dev || currentStat.ino !== entry.ino) {
+        return;
+      }
+      await fs.promises.rmdir(entry.path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return;
+      const delayMs = isWindowsLockError(error) ? EMPTY_DIR_CLEANUP_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      await sleepMs(delayMs);
+    }
+  }
+}
+
+export async function unlinkWithWindowsRetry(
+  filePath: string,
+  beforeAttempt?: () => Promise<boolean>,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    if (beforeAttempt !== undefined && !(await beforeAttempt())) return;
+    try {
+      await fs.promises.unlink(filePath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return;
+      const delayMs = isWindowsLockError(error) ? EMPTY_DIR_CLEANUP_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      await sleepMs(delayMs);
+    }
+  }
+}
+
+export async function createDirectoriesTracking(directory: string): Promise<CreatedDirectory[]> {
+  const resolved = path.resolve(directory);
+  const missing: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const stat = await fs.promises.stat(current);
+      if (!stat.isDirectory() && missing.length === 0) {
+        missing.push(current);
+      }
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") throw error;
+      missing.push(current);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  const created: CreatedDirectory[] = [];
+  for (let i = missing.length - 1; i >= 0; i--) {
+    const dir = missing[i]!;
+    let createdNow = false;
+    try {
+      await fs.promises.mkdir(dir);
+      createdNow = true;
+      const createdStat = await lstatBigIntWithWindowsRetry(dir);
+      created.push({ path: dir, dev: createdStat.dev, ino: createdStat.ino });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!createdNow && code === "EEXIST") {
+        const stat = await fs.promises.stat(dir).catch(() => undefined);
+        if (stat?.isDirectory()) continue;
+      }
+      await removeEmptyDirectories(created);
+      throw error;
+    }
+  }
+  return created;
+}
+
+export async function removeEmptyDirectories(directories: readonly CreatedDirectory[]): Promise<void> {
+  for (let i = directories.length - 1; i >= 0; i--) {
+    try {
+      await removeTrackedDirectory(directories[i]!);
+    } catch {
+      // Ignore: directory may now contain other entries or remain locked.
+    }
+  }
+}
+
 const WINDOWS_RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "UNKNOWN"]);
 
 const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
@@ -99,33 +218,6 @@ async function readVerifiedRegularFile(
     return { buffer: current, stat };
   } finally {
     await handle.close();
-  }
-}
-
-async function copyRegularFileNonBlocking(
-  sourcePath: string,
-  targetPath: string,
-  createExclusive: boolean,
-): Promise<void> {
-  const { buffer, stat: sourceStat } = await readRegularFileBuffer(sourcePath, sourcePath);
-  const mode = sourceStat.mode & 0o7777;
-  const nonBlockFlag = typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
-  const openFlags = createExclusive
-    ? fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | nonBlockFlag
-    : fs.constants.O_WRONLY | nonBlockFlag;
-  const dstHandle = await fs.promises.open(targetPath, openFlags, mode & 0o777);
-  try {
-    const dstStat = await dstHandle.stat();
-    if (!dstStat.isFile()) {
-      throw new Error(`${targetPath} is not a regular file.`);
-    }
-    if (!createExclusive) {
-      await dstHandle.truncate(0);
-    }
-    await dstHandle.writeFile(buffer);
-    await dstHandle.chmod(mode);
-  } finally {
-    await dstHandle.close();
   }
 }
 
@@ -240,29 +332,34 @@ export async function writeTextFileAtomic(
   expectedOriginal?: Buffer | string | null,
   expectedStat?: { size: number; mtimeMs: number },
 ): Promise<void> {
+  if (signal !== undefined) throwIfAborted(signal);
+  const verifyUnchanged =
+    expectedOriginal !== undefined
+      ? () => verifyTargetUnchanged(filePath, expectedOriginal)
+      : expectedStat !== undefined
+        ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
+        : undefined;
+  if (!existed && verifyUnchanged !== undefined) {
+    await verifyUnchanged();
+    if (signal !== undefined) throwIfAborted(signal);
+  }
   const directory = path.dirname(filePath);
-  await fs.promises.mkdir(directory, { recursive: true });
+  const createdDirs = await createDirectoriesTracking(directory);
   const tempPath = path.join(
     directory,
     `.${path.basename(filePath)}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`,
   );
-  const existingMode =
-    existed && process.platform !== "win32"
-      ? (await fs.promises.stat(filePath)).mode & 0o7777
-      : undefined;
   let renamed = false;
   try {
+    const existingMode =
+      existed && process.platform !== "win32"
+        ? (await fs.promises.stat(filePath)).mode & 0o7777
+        : undefined;
     await fs.promises.writeFile(tempPath, content, {
       encoding: "utf8",
       ...(existingMode === undefined ? {} : { mode: existingMode }),
     });
     if (existingMode !== undefined) await fs.promises.chmod(tempPath, existingMode);
-    const verifyUnchanged =
-      expectedOriginal !== undefined
-        ? () => verifyTargetUnchanged(filePath, expectedOriginal)
-        : expectedStat !== undefined
-          ? () => verifyTargetStatUnchanged(filePath, expectedStat, signal)
-          : undefined;
     await renameWithWindowsRetry(tempPath, filePath, {
       verifyBeforeFirstAttempt: true,
       signal,
@@ -272,12 +369,11 @@ export async function writeTextFileAtomic(
   } finally {
     if (!renamed) {
       try {
-        await fs.promises.unlink(tempPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          // Best-effort temp cleanup.
-        }
+        await unlinkWithWindowsRetry(tempPath);
+      } catch {
+        // Best-effort temp cleanup.
       }
+      await removeEmptyDirectories(createdDirs);
     }
   }
 }
@@ -352,30 +448,43 @@ export async function commitPendingWrites(
     backupPath?: string;
   }
   const staged: StagedWrite[] = [];
+  const createdDirs: CreatedDirectory[] = [];
+  const verifiedModes = new Map<PendingFileWrite, number>();
   let committedCount = 0;
   const removeIfPresent = async (filePath: string | undefined): Promise<void> => {
     if (filePath === undefined) return;
-    try {
-      await fs.promises.unlink(filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    await unlinkWithWindowsRetry(filePath);
   };
   try {
+    // Verify all targets and check cancellation before creating any new directories or staging files.
     for (const file of pending) {
+      if (signal !== undefined) throwIfAborted(signal);
+      checkPath?.(file.filePath);
+      if (!file.existed) {
+        await verifyTargetUnchanged(file.filePath, null);
+      } else {
+        const expectedOriginal =
+          file.originalBytes ?? file.loadOriginalBytes?.() ?? file.original;
+        const verified = await readVerifiedRegularFile(file.filePath, expectedOriginal);
+        verifiedModes.set(file, verified!.stat.mode & 0o7777);
+      }
+    }
+    for (const file of pending) {
+      if (signal !== undefined) throwIfAborted(signal);
       checkPath?.(file.filePath);
       const entry: StagedWrite = { file };
       staged.push(entry);
       const directory = path.dirname(file.filePath);
       const token = `${process.pid}.${NodeCrypto.randomUUID()}`;
+      const verifiedMode = verifiedModes.get(file);
       if (!file.deleted) {
-        await fs.promises.mkdir(directory, { recursive: true });
+        createdDirs.push(...(await createDirectoriesTracking(directory)));
         entry.tempPath = path.join(
           directory,
           `.${path.basename(file.filePath)}.${token}.tmp`,
         );
         const existingMode = file.mode ?? (file.existed && process.platform !== "win32"
-          ? (await fs.promises.stat(file.filePath)).mode & 0o7777
+          ? (verifiedMode !== undefined ? verifiedMode : (await fs.promises.stat(file.filePath)).mode & 0o7777)
           : undefined);
         const writePayload = file.bytes ?? file.loadBytes?.() ?? file.text;
         await fs.promises.writeFile(entry.tempPath, writePayload, {
@@ -389,21 +498,22 @@ export async function commitPendingWrites(
           directory,
           `.${path.basename(file.filePath)}.${token}.bak`,
         );
-        const expectedOriginal =
-          file.originalBytes ?? file.loadOriginalBytes?.() ?? file.original;
         if (process.platform === "win32") {
-          await readVerifiedRegularFile(file.filePath, expectedOriginal);
           await fs.promises.copyFile(file.filePath, entry.backupPath);
         } else {
-          const verified = await readVerifiedRegularFile(file.filePath, expectedOriginal);
-          const backupMode = verified!.stat.mode & 0o7777;
+          const backupMode = verifiedMode!;
+          const expectedOriginal =
+            file.originalBytes ?? file.loadOriginalBytes?.() ?? file.original;
+          const backupBytes = Buffer.isBuffer(expectedOriginal)
+            ? expectedOriginal
+            : Buffer.from(expectedOriginal, "utf8");
           const backupHandle = await fs.promises.open(
             entry.backupPath,
             fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
             backupMode & 0o777,
           );
           try {
-            await backupHandle.writeFile(verified!.buffer);
+            await backupHandle.writeFile(backupBytes);
             await backupHandle.chmod(backupMode);
           } finally {
             await backupHandle.close();
@@ -488,26 +598,16 @@ export async function commitPendingWrites(
             const concurrentChange =
               rollbackError instanceof Error &&
               rollbackError.message.startsWith("Aborted edit for ");
+            preservedBackups.add(backupPath);
             if (concurrentChange) {
-              preservedBackups.add(backupPath);
               rollbackFailures.push(
                 `${entry.file.filePath} (skipped rollback because file changed concurrently; backup preserved at ${backupPath})`,
               );
             } else {
-              try {
-                await verifyRollbackTarget();
-                if (process.platform === "win32") {
-                  await fs.promises.copyFile(backupPath, entry.file.filePath);
-                } else {
-                  await copyRegularFileNonBlocking(backupPath, entry.file.filePath, entry.file.deleted);
-                }
-              } catch {
-                // Preserve the backup file so the original contents are not lost if rollback fails.
-                preservedBackups.add(backupPath);
-                rollbackFailures.push(
-                  `${entry.file.filePath} (rollback failed; backup preserved at ${backupPath})`,
-                );
-              }
+              // Do not fall back to non-atomic in-place overwrite, which could leave a half-written file.
+              rollbackFailures.push(
+                `${entry.file.filePath} (rollback failed; backup preserved at ${backupPath})`,
+              );
             }
           }
         }
@@ -553,6 +653,7 @@ export async function commitPendingWrites(
         // Best-effort cleanup; keep the original error below.
       }
     }
+    await removeEmptyDirectories(createdDirs);
     if (rollbackFailures.length > 0) {
       throw new PartialRollbackError(
         `${errorMessage(error)} Partial rollback warning — could not restore: ${rollbackFailures.join("; ")}.`,

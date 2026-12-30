@@ -212,16 +212,20 @@ export class GitBackupProject {
     }
   }
 
-  async setProjectLimit(linked: LinkedLayout | undefined, base: number, limit: number): Promise<void> {
+  async setProjectLimit(linked: LinkedLayout | undefined, base: number, limit: number, signal?: AbortSignal): Promise<void> {
     const old = await this.projectLimit(linked);
     const directory = path.join(this.storage, "limits");
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = path.join(directory, randomUUID());
+    let renamed = false;
     try {
       await fs.writeFile(temporary, JSON.stringify({ base, limit: Math.max(limit, old?.base === base ? old.limit : 0) }), { mode: 0o600, flag: "wx" });
-      await fs.rename(temporary, path.join(directory, this.repositoryKey(linked)));
+      await renameWithWindowsRetry(temporary, path.join(directory, this.repositoryKey(linked)), { signal });
+      renamed = true;
     } finally {
-      await fs.rm(temporary, { force: true });
+      if (!renamed) {
+        await fs.rm(temporary, { force: true }).catch(() => {});
+      }
     }
   }
 
@@ -484,10 +488,10 @@ export class GitBackupProject {
       }
       await fs.writeFile(path.join(temporary, "backup.json"), JSON.stringify(backup), { mode: 0o600 });
       throwIfAborted(signal);
-      await fs.rename(temporary, this.backupDirectory(backup));
+      await renameWithWindowsRetry(temporary, this.backupDirectory(backup), { signal });
       return backup;
     } finally {
-      await fs.rm(temporary, { recursive: true, force: true });
+      await fs.rm(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }).catch(() => {});
     }
   }
 

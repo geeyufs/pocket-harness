@@ -18,14 +18,16 @@ export async function acquireLockAsync(
 
 const LOCK_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
 
-const TRANSIENT_LOCK_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+const TRANSIENT_LOCK_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
 
 function isTransientLockError(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
-  return TRANSIENT_LOCK_CODES.has(code);
+  const err = error as NodeJS.ErrnoException | undefined;
+  const code = err?.code ?? "";
+  return TRANSIENT_LOCK_CODES.has(code) || err?.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO;
 }
 
-async function retryWhileLockedAsync<T>(operation: () => Promise<T>): Promise<T> {
+export async function retryWhileLockedAsync<T>(operation: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await operation();

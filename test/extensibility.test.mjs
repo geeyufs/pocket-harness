@@ -13,9 +13,14 @@ import {
   discoverCommands,
   discoverNestedSkills,
   discoverSkills,
+  downloadRemoteSkill,
   expandCustomCommand,
+  fetchRemoteSkillCatalogState,
   loadSkill,
   loadSkillsByPaths,
+  parseSkillFile,
+  remoteCatalogHash,
+  remoteSkillsCacheRoot,
 } from "../dist/extensibility.js";
 import { buildSystemPrompt, discoverNestedInstructions } from "../dist/prompt.js";
 import { SessionStore } from "../dist/sessionStore.js";
@@ -4837,16 +4842,18 @@ test("upward/configured/remote skill round-three regressions: case-alias manifes
     assert.equal(reloadedAlias?.body.trim(), "VALID-ALIAS-BODY");
 
     // Finding 5: Failure deleting backupDir after successful rename does NOT fail the skill call.
-    fsBuiltin.rmSync = (target, ...rest) => {
+    const originalPromisesRm = fsBuiltin.promises.rm;
+    let backupCleanupInjected = false;
+    fsBuiltin.promises.rm = async (target, ...rest) => {
       if (String(target).includes(".old-")) {
+        backupCleanupInjected = true;
         throw new Error("simulated backup cleanup EBUSY");
       }
-      return originalRmSync(target, ...rest);
+      return originalPromisesRm.call(fsBuiltin.promises, target, ...rest);
     };
-    syncBuiltinESMExports();
     const refreshWithCleanupError = await executeTool("skill", { id: "alias-skill" }, makeCtx());
-    fsBuiltin.rmSync = originalRmSync;
-    syncBuiltinESMExports();
+    fsBuiltin.promises.rm = originalPromisesRm;
+    assert.equal(backupCleanupInjected, true);
     assert.equal(refreshWithCleanupError.isError, false);
     assert.match(refreshWithCleanupError.output, /VALID-ALIAS-BODY/u);
 
@@ -5122,6 +5129,95 @@ test("remote skill cache fallback enforces typed transient errors, reachable omi
     await new Promise((resolve) => catalogServer.close(resolve));
     await model.close();
     removeDir(ws);
+    removeDir(dataDir);
+  }
+});
+
+test("remote skill refreshes serialize concurrent downloads without leftover backups and retry transient Windows locks", async (t) => {
+  const dataDir = tempDir("remote-skill-concurrent");
+  let version = 1;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/index.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        skills: [
+          {
+            name: "sync-skill",
+            description: "Concurrent remote skill",
+            files: ["SKILL.md", "notes.txt"],
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url === "/sync-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end(`---\nname: sync-skill\ndescription: Concurrent remote skill\n---\nBody v${version}\n`);
+      return;
+    }
+    if (req.url === "/sync-skill/notes.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(`Companion v${version}\n`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const catalogUrl = `http://127.0.0.1:${server.address().port}/`;
+  try {
+    let policyRetryInjected = false;
+    if (process.platform === "win32") {
+      const origRenameSync = fsBuiltin.renameSync;
+      t.mock.method(fsBuiltin, "renameSync", (from, to) => {
+        if (!policyRetryInjected && String(to).includes(".catalog-policy")) {
+          policyRetryInjected = true;
+          throw Object.assign(new Error("EBUSY: simulated policy lock"), { code: "EBUSY" });
+        }
+        return origRenameSync.call(fsBuiltin, from, to);
+      });
+    }
+    const fetched = await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(fetched.entries.length, 1);
+    if (process.platform === "win32") assert.equal(policyRetryInjected, true);
+    const [entry] = fetched.entries;
+
+    // Seed an existing cached copy first, then run 4 concurrent refreshes at once.
+    const first = await downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true });
+    assert.match(first.body, /Body v1/u);
+
+    version = 2;
+    const swapRetries = new Set();
+    if (process.platform === "win32") {
+      const origAsyncRename = fsBuiltin.promises.rename;
+      t.mock.method(fsBuiltin.promises, "rename", async (from, to) => {
+        const key = path.basename(String(to)).includes(".old-") ? "backup" :
+          path.basename(String(from)).includes(".stage-") ? "publish" : undefined;
+        if (key && !swapRetries.has(key)) {
+          swapRetries.add(key);
+          throw Object.assign(new Error("EBUSY: simulated skill swap lock"), { code: "EBUSY" });
+        }
+        return origAsyncRename.call(fsBuiltin.promises, from, to);
+      });
+    }
+    const results = await Promise.all([
+      downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true }),
+      downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true }),
+      downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true }),
+      downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true }),
+    ]);
+    assert.equal(results.length, 4);
+    for (const skill of results) {
+      assert.match(skill.body, /Body v2/u);
+    }
+    if (process.platform === "win32") {
+      assert.deepEqual(swapRetries, new Set(["backup", "publish"]));
+    }
+    const catalogDir = path.join(remoteSkillsCacheRoot(dataDir), remoteCatalogHash(catalogUrl));
+    const entries = fs.readdirSync(catalogDir);
+    assert.deepEqual(entries, ["sync-skill"], `expected no leftover backup or stage directories, got ${JSON.stringify(entries)}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     removeDir(dataDir);
   }
 });

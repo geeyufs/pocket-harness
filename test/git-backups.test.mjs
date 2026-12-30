@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { promises as nativeFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import { tmpdir } from "node:os";
@@ -869,4 +870,33 @@ test("extra timed backups do not run when disabled by default", async (t) => {
   } finally {
     await stop();
   }
+});
+
+test("Git backup completion and per-project size limits retry transient Windows locks", { skip: process.platform !== "win32" }, async (t) => {
+  const f = await fixture(t);
+  const run = await f.makeSession();
+  const project = await findGitBackupProject(run.session.workspace, f.dataDir);
+  assert.ok(project);
+  const rename = nativeFs.rename;
+  const injected = new Set();
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    const dest = String(to);
+    const key = dest.includes(`${path.sep}limits${path.sep}`) ? "limit" :
+      path.basename(String(from)).startsWith(".writing-") ? "backup" : undefined;
+    if (key && !injected.has(key)) {
+      injected.add(key);
+      throw Object.assign(new Error("Simulated Windows lock"), { code: "EBUSY" });
+    }
+    return rename(from, to);
+  });
+
+  await project.withLock([undefined], new AbortController().signal, async () => {
+    await project.setProjectLimit(undefined, 1024, 4096);
+    const limit = await project.projectLimit(undefined);
+    assert.deepEqual(limit, { base: 1024, limit: 4096 });
+  });
+
+  await prompt(run, "Capture backup through transient lock");
+  assert.equal((await backups(run)).length, 1);
+  assert.deepEqual(injected, new Set(["limit", "backup"]));
 });

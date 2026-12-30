@@ -127,7 +127,7 @@ export async function backupGitBeforeTurn(rt: AgentRuntime, session: AgentSessio
       ]);
       let newLimit = increase;
       if (choice === "project") {
-        await project.withLock([linked], signal, () => project.setProjectLimit(linked, base, increase));
+        await project.withLock([linked], signal, () => project.setProjectLimit(linked, base, increase, signal));
       } else if (choice === "harness") {
         newLimit = await saveHarnessLimit(increase, signal);
         if (usesSavedLimit) rt.config.gitBackupMaxMb = newLimit;

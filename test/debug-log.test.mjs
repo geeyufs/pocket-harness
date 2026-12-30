@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -196,6 +196,61 @@ test("log files rotate into a single .1 backup at maxBytes and recover if the di
     fs.rmSync(dir, { recursive: true, force: true });
     writeSessionsLog(dir, "after-delete", "session", 220);
     assert.match(fs.readFileSync(logPath, "utf8"), /after-delete/u);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("log rotation retries brief locks and backs off on persistent locks instead of hammering every write", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-log-retry-"));
+  const logPath = path.join(dir, "sessions.log");
+  const backupPath = `${logPath}.1`;
+  const origRenameSync = fs.renameSync;
+  try {
+    // 1. Brief transient EBUSY during rotation succeeds on retry.
+    writeSessionsLog(dir, "seed-" + "a".repeat(160), "session", 200);
+    let transientFailures = 0;
+    t.mock.method(fs, "renameSync", (from, to) => {
+      if (String(from) === logPath && transientFailures < 2) {
+        transientFailures += 1;
+        throw Object.assign(new Error("EBUSY: brief viewer lock"), { code: "EBUSY" });
+      }
+      return origRenameSync.call(fs, from, to);
+    });
+    writeSessionsLog(dir, "trigger-rotate-" + "b".repeat(80), "session", 200);
+    assert.equal(transientFailures, 2);
+    assert.ok(fs.existsSync(backupPath), "rotation should succeed after transient lock clears");
+    assert.match(fs.readFileSync(backupPath, "utf8"), /seed-/u);
+    assert.match(fs.readFileSync(logPath, "utf8"), /trigger-rotate-/u);
+
+    // 2. Persistent EBUSY triggers backoff so subsequent log lines do not retry rotation on every write.
+    t.mock.restoreAll();
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "pocket-log-backoff-"));
+    const logPath2 = path.join(dir2, "sessions.log");
+    try {
+      writeSessionsLog(dir2, "seed-" + "c".repeat(160), "session", 200);
+      let renameAttempts = 0;
+      t.mock.method(fs, "renameSync", (from, to) => {
+        if (String(from) === logPath2) {
+          renameAttempts += 1;
+          throw Object.assign(new Error("EBUSY: persistent viewer lock"), { code: "EBUSY" });
+        }
+        return origRenameSync.call(fs, from, to);
+      });
+      writeSessionsLog(dir2, "line-1-" + "d".repeat(80), "session", 200);
+      const attemptsAfterFirst = renameAttempts;
+      assert.equal(attemptsAfterFirst, 4, "expected 1 initial attempt + 3 brief retries");
+      for (let i = 2; i <= 5; i++) {
+        writeSessionsLog(dir2, `line-${i}-` + "e".repeat(80), "session", 200);
+      }
+      assert.equal(renameAttempts, attemptsAfterFirst, "subsequent writes during backoff must not keep hammering renameSync");
+      const contents = fs.readFileSync(logPath2, "utf8");
+      for (let i = 1; i <= 5; i++) {
+        assert.match(contents, new RegExp(`line-${i}-`, "u"));
+      }
+    } finally {
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

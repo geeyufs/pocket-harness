@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { rewriteJournalAtomicAsync, syncParentDirAsync, truncateFileAsync } from "./io.js";
+import { retryWhileLockedAsync, rewriteJournalAtomicAsync, syncParentDirAsync, truncateFileAsync } from "./io.js";
 import { applyJournalRecord, computeFingerprints } from "./journal.js";
 import { type ArrayFingerprints, MAX_SNAPSHOT_CACHE_SESSIONS, SESSION_ID_PATTERN, SessionNotFoundError, type SessionSummary, SNAPSHOT_GENERATION_KEY, type StoredSession } from "./types.js";
 import { isValidJournalRecord, markLastTranscriptEntryPersisted, messageHasAttachment, metaFromSession, parseStoredSession, parseSummaryFile, summaryFromSession, transcriptEntryHasAttachment } from "./validation.js";
@@ -25,25 +25,26 @@ export class SessionStoreSummaries {
   }
 
   async writeSummaryAsync(id: string, session: StoredSession, sourceSignature: string): Promise<boolean> {
+    const target = this.rt.paths.summaryPath(id);
+    const tempPath = `${target}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
+    let renamed = false;
     try {
-      const target = this.rt.paths.summaryPath(id);
-      const tempPath = `${target}.${process.pid}.${NodeCrypto.randomUUID()}.tmp`;
       const text = JSON.stringify({ ...summaryFromSession(session), sourceSignature });
       await this.rt.paths.ensureSessionsDirAsync();
       await fs.promises.writeFile(tempPath, text, "utf8");
-      try {
-        await fs.promises.rename(tempPath, target);
-      } catch {
-        await fs.promises.writeFile(target, text, "utf8");
-        try {
-          await fs.promises.unlink(tempPath);
-        } catch {
-          // The temp file may already be gone.
-        }
-      }
+      await retryWhileLockedAsync(() => fs.promises.rename(tempPath, target));
+      renamed = true;
       return true;
     } catch {
       return false;
+    } finally {
+      if (!renamed) {
+        try {
+          await retryWhileLockedAsync(() => fs.promises.unlink(tempPath));
+        } catch {
+          // The temp file may already be gone or never created.
+        }
+      }
     }
   }
 

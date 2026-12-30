@@ -1,6 +1,8 @@
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
+import { acquireBakeryLock } from "../fileLock.js";
+import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { webFetchSiteKey } from "../tools/web/html.js";
 import { executeWebHttpRequest, isTransientWebError, WebHttpError } from "../tools/web/http.js";
 import type { SkillInfo } from "./commandsSkills.js";
@@ -10,6 +12,27 @@ const MAX_REMOTE_SKILL_BYTES = 512 * 1024;
 const MAX_REMOTE_CATALOG_BYTES = 512 * 1024;
 const MAX_REMOTE_SKILLS_PER_CATALOG = 200;
 const MAX_FILES_PER_REMOTE_SKILL = 32;
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
+const SYNC_RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function renameSyncWithWindowsRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException | undefined;
+      const retryable =
+        process.platform === "win32" &&
+        (TRANSIENT_FS_CODES.has(err?.code ?? "") || err?.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO);
+      const delayMs = retryable ? SYNC_RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
+}
 
 export interface RemoteSkillCatalogEntry {
   id: string;
@@ -117,22 +140,49 @@ function readCachePolicyFile(dataDir: string, filename: string): string | undefi
   }
 }
 
+function removeFileWithRetrySync(filePath: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (error) {
+      const err = error as NodeJS.ErrnoException | undefined;
+      if (err?.code === "ENOENT") return;
+      const retryable =
+        process.platform === "win32" &&
+        (TRANSIENT_FS_CODES.has(err?.code ?? "") || err?.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO);
+      const delayMs = retryable ? SYNC_RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
+}
+
 function writeCachePolicyFile(dataDir: string, filename: string, content: string): void {
   const dir = cachePolicyDir(dataDir);
   fs.mkdirSync(dir, { recursive: true });
   if (!fs.lstatSync(dir).isDirectory()) throw new Error("Invalid remote skill policy directory.");
   const dest = path.join(dir, filename);
   const temp = path.join(dir, `.${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`);
+  let renamed = false;
   try {
     fs.writeFileSync(temp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
-    fs.renameSync(temp, dest);
+    renameSyncWithWindowsRetry(temp, dest);
+    renamed = true;
   } finally {
-    try {
-      fs.rmSync(temp, { force: true });
-    } catch {
-      // Best-effort cleanup after a failed write.
+    if (!renamed) {
+      try {
+        removeFileWithRetrySync(temp);
+      } catch {
+        // Best-effort cleanup after a failed write.
+      }
     }
   }
+}
+
+function skillSwapLockPath(dataDir: string, hash: string, skillDirName: string): string {
+  const skillHash = crypto.createHash("sha256").update(skillDirName.toLowerCase()).digest("hex");
+  return path.join(cachePolicyDir(dataDir), `skill-${hash}-${skillHash}.lock`);
 }
 
 function writeCatalogPolicy(dataDir: string, hash: string, entries: readonly RemoteSkillCatalogEntry[]): void {
@@ -562,42 +612,59 @@ export async function downloadRemoteSkill(
       fs.writeFileSync(dest, toWrite);
     }
 
-    if (fs.existsSync(targetDir)) {
-      const targetStat = fs.lstatSync(targetDir);
-      if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
-        fs.rmSync(targetDir, { force: true });
-      } else {
-        fs.renameSync(targetDir, backupDir);
-        movedOldToBackup = true;
+    // Serialize concurrent refreshes of the same remote skill across sessions/processes.
+    const policyDir = cachePolicyDir(options.dataDir);
+    await fs.promises.mkdir(policyDir, { recursive: true });
+    const releaseLock = await acquireBakeryLock(skillSwapLockPath(options.dataDir, catalogHash, entry.skillDirName), {
+      lockTimeoutMs: 10_000,
+      lockStaleMs: 30_000,
+      signal,
+      timeoutMessage: `Timed out waiting to update cached remote skill "${entry.id}".`,
+    });
+    try {
+      currentCatalogPolicy();
+      if (fs.existsSync(targetDir)) {
+        const targetStat = fs.lstatSync(targetDir);
+        if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+          await fs.promises.rm(targetDir, { force: true });
+        } else {
+          await renameWithWindowsRetry(targetDir, backupDir, { signal });
+          movedOldToBackup = true;
+        }
       }
-    }
-    fs.renameSync(stageDir, targetDir);
-    if (movedOldToBackup) {
-      movedOldToBackup = false;
-      try {
-        fs.rmSync(backupDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup after successful publication.
+      await renameWithWindowsRetry(stageDir, targetDir, { signal });
+      if (movedOldToBackup) {
+        movedOldToBackup = false;
+        try {
+          await fs.promises.rm(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        } catch {
+          // Best-effort cleanup after successful publication.
+        }
       }
+      removeFileWithRetrySync(path.join(cachePolicyDir(options.dataDir), deniedFile));
+    } catch (error) {
+      if (movedOldToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
+        try {
+          await renameWithWindowsRetry(backupDir, targetDir);
+          movedOldToBackup = false;
+        } catch {
+          // Ignore rollback failures.
+        }
+      }
+      throw error;
+    } finally {
+      releaseLock();
     }
   } catch (error) {
     try {
-      if (fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true });
+      if (fs.existsSync(stageDir)) {
+        await fs.promises.rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+      }
     } catch {
       // Ignore staging cleanup failures.
-    }
-    if (movedOldToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
-      try {
-        fs.renameSync(backupDir, targetDir);
-      } catch {
-        // Ignore rollback failures.
-      }
     }
     throw error;
   }
 
-  if (readCachePolicyFile(options.dataDir, deniedFile) !== undefined) {
-    fs.rmSync(path.join(cachePolicyDir(options.dataDir), deniedFile), { force: true });
-  }
   return { ...parsed, path: path.join(targetDir, "SKILL.md") };
 }

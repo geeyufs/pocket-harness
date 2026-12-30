@@ -2028,3 +2028,84 @@ test("journal appends, journal repairs, and rewind cursor checkpoints flush to d
     removeDir(dataDir);
   }
 });
+
+test("media attachments and summary caches retry transient locks, and failed summary updates never overwrite in place or leak temp files", async () => {
+  const dataDir = tempDir("attach-summary-retries");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "retry-media-1";
+    const imgData = Buffer.from("fake-image-payload-for-retry").toString("base64");
+    const origRename = fs.promises.rename;
+    const origWriteFile = fs.promises.writeFile;
+
+    // 1. Transient EBUSY on new attachment blob rename and summary cache rename both retry and succeed.
+    let attachBlocked = false;
+    let summaryBlocked = false;
+    fs.promises.rename = async (from, to) => {
+      const dest = String(to);
+      if (!attachBlocked && dest.includes(`${id}.attachments`)) {
+        attachBlocked = true;
+        throw Object.assign(new Error("EBUSY: attachment blob locked"), { code: "EBUSY" });
+      }
+      if (!summaryBlocked && dest.endsWith(`${id}.json.meta`)) {
+        summaryBlocked = true;
+        throw Object.assign(new Error("EBUSY: summary locked"), { code: "EBUSY" });
+      }
+      return origRename.call(fs.promises, from, to);
+    };
+    try {
+      const session = makeSession(id, {
+        title: "Original Summary",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "attached" },
+              { type: "image", data: imgData, mimeType: "image/png" },
+            ],
+          },
+        ],
+      });
+      await store.saveAsync(session);
+    } finally {
+      fs.promises.rename = origRename;
+    }
+    assert.equal(attachBlocked, true);
+    assert.equal(summaryBlocked, true);
+    const loaded = await store.loadAsync(id);
+    assert.equal(loaded.messages[0].content[1].data, imgData);
+    const summaryPath = path.join(dataDir, "sessions", `${id}.json.meta`);
+    const summaryBefore = fs.readFileSync(summaryPath, "utf8");
+    assert.equal(JSON.parse(summaryBefore).title, "Original Summary");
+
+    // 2. Persistent summary rename failure must NOT overwrite .json.meta in place and must clean up .tmp.
+    let directOverwriteAttempted = false;
+    fs.promises.rename = async (from, to) => {
+      if (String(to) === summaryPath) {
+        throw Object.assign(new Error("EBUSY: persistent summary lock"), { code: "EBUSY" });
+      }
+      return origRename.call(fs.promises, from, to);
+    };
+    fs.promises.writeFile = async (target, ...args) => {
+      if (String(target) === summaryPath) directOverwriteAttempted = true;
+      return origWriteFile.call(fs.promises, target, ...args);
+    };
+    try {
+      await store.saveAsync({
+        ...loaded,
+        title: "Updated Title",
+        updatedAt: "2026-01-01T00:00:10.000Z",
+      });
+    } finally {
+      fs.promises.rename = origRename;
+      fs.promises.writeFile = origWriteFile;
+    }
+    assert.equal(directOverwriteAttempted, false, "failed summary rename must not fall back to overwriting target in place");
+    assert.equal(fs.readFileSync(summaryPath, "utf8"), summaryBefore, "existing summary file must remain untouched");
+    const leftovers = fs.readdirSync(path.join(dataDir, "sessions")).filter((name) => name.includes(".json.meta.") && name.endsWith(".tmp"));
+    assert.deepEqual(leftovers, [], "failed summary update must not leave temporary files behind");
+    assert.equal((await store.loadAsync(id)).title, "Updated Title");
+  } finally {
+    removeDir(dataDir);
+  }
+});

@@ -1,4 +1,4 @@
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
 
 export const DEBUG_LOG_FILE = "debug.log";
@@ -6,8 +6,59 @@ export const SESSIONS_LOG_FILE = "sessions.log";
 export const DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_TRACKED_DIRS = 256;
 const ROTATE_LOCK_STALE_MS = 10_000;
+const TRANSIENT_ROTATE_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+const WINDOWS_USER_MAPPED_SECTION_ERRNO = -4094;
+const ROTATE_RETRY_DELAYS_MS = [10, 25, 50] as const;
+const INITIAL_ROTATE_BACKOFF_MS = 1_000;
+const MAX_ROTATE_BACKOFF_MS = 30_000;
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 const ensuredDirs = new Set<string>();
+const rotationBackoff = new Map<string, { until: number; delayMs: number }>();
+
+function isTransientRotateError(error: unknown): boolean {
+  const err = error as NodeJS.ErrnoException | undefined;
+  return TRANSIENT_ROTATE_CODES.has(err?.code ?? "") || err?.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO;
+}
+
+function renameLogWithRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const delayMs = isTransientRotateError(error) ? ROTATE_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
+}
+
+function removeFileWithRetrySync(filePath: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+      const delayMs = isTransientRotateError(error) ? ROTATE_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined) throw error;
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
+}
+
+function recordRotationFailure(filePath: string): void {
+  const previous = rotationBackoff.get(filePath);
+  const nextDelayMs = previous === undefined
+    ? INITIAL_ROTATE_BACKOFF_MS
+    : Math.min(previous.delayMs * 2, MAX_ROTATE_BACKOFF_MS);
+  if (rotationBackoff.size >= MAX_TRACKED_DIRS && !rotationBackoff.has(filePath)) {
+    const oldest = rotationBackoff.keys().next().value;
+    if (oldest !== undefined) rotationBackoff.delete(oldest);
+  }
+  rotationBackoff.set(filePath, { until: Date.now() + nextDelayMs, delayMs: nextDelayMs });
+}
 
 function ensureDirOnce(dataDir: string): void {
   if (ensuredDirs.has(dataDir)) return;
@@ -81,23 +132,37 @@ function tryAcquireRotateLock(lockPath: string): boolean {
 }
 
 function rotateLogFileIfNeeded(filePath: string, lineBytes: number, maxBytes: number): void {
-  if (maxBytes <= 0) return;
+  if (maxBytes <= 0) {
+    rotationBackoff.delete(filePath);
+    return;
+  }
   const currentSize = fileSizeOrZero(filePath);
-  if (currentSize <= 0 || currentSize + lineBytes <= maxBytes) return;
+  if (currentSize <= 0 || currentSize + lineBytes <= maxBytes) {
+    rotationBackoff.delete(filePath);
+    return;
+  }
+  const backoff = rotationBackoff.get(filePath);
+  if (backoff !== undefined && Date.now() < backoff.until) return;
   const lockPath = `${filePath}.rotate.lock`;
   if (!tryAcquireRotateLock(lockPath)) return;
   try {
     // Re-check size inside the lock so two processes cannot double-rotate and discard .1.
     const lockedSize = fileSizeOrZero(filePath);
-    if (lockedSize <= 0 || lockedSize + lineBytes <= maxBytes) return;
+    if (lockedSize <= 0 || lockedSize + lineBytes <= maxBytes) {
+      rotationBackoff.delete(filePath);
+      return;
+    }
     // Never delete .1 before rename; renameSync replaces .1 atomically when possible and
     // preserves the existing backup untouched if the source or destination is locked.
-    fs.renameSync(filePath, `${filePath}.1`);
+    renameLogWithRetry(filePath, `${filePath}.1`);
+    rotationBackoff.delete(filePath);
   } catch {
-    // If another process holds the file open, keep appending rather than losing logs or .1.
+    // If another process holds the file open, back off before retrying rotation rather than
+    // hammering the filesystem on every subsequent log line.
+    recordRotationFailure(filePath);
   } finally {
     try {
-      fs.rmSync(lockPath, { force: true });
+      removeFileWithRetrySync(lockPath);
     } catch {
       // Ignore best-effort lock cleanup errors.
     }

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { MAX_TURN_FILE_CHECKPOINT_BYTES, TURN_FILE_HISTORY_LIMIT, TURN_FILE_ID, parseTurnFileCheckpoint, type TurnFileCheckpoint } from "../turnFiles.js";
 import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "../shellOutput.js";
 import type { WireContentPart, WireMessage } from "../types.js";
-import { ensureDirDurableAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
+import { ensureDirDurableAsync, retryWhileLockedAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
 import { ARRAY_FIELDS, ATTACHMENT_REF_PATTERN, ATTACHMENT_REF_PREFIX, ATTACHMENT_REF_SCAN, type JournalRecord, MAX_SESSION_IMAGE_BYTES, SESSION_ID_PATTERN, SessionAttachmentLimitError, SessionNotFoundError, SNAPSHOT_GENERATION_KEY, type TranscriptEntry } from "./types.js";
 import { decodeAttachmentData, mapSessionAttachments, parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
@@ -194,11 +194,11 @@ export class SessionStoreAttachments {
           await handle.writeFile(bytes);
           if (this.rt.snapshotFsync) await handle.sync();
         } finally { await handle.close(); }
-        await fs.promises.rename(temp, target);
+        await retryWhileLockedAsync(() => fs.promises.rename(temp, target));
         renamed = true;
       } finally {
         if (!renamed) {
-          try { await fs.promises.unlink(temp); } catch { /* Renamed or never created. */ }
+          try { await retryWhileLockedAsync(() => fs.promises.unlink(temp)); } catch { /* Renamed or never created. */ }
         }
       }
     }

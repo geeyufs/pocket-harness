@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
+import { modelTotalContextWindow } from "../catalog.js";
 import { DEFAULT_INLINE_IMAGE_TARGET_BYTES, DEFAULT_INLINE_IMAGE_TRIGGER_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
-import { formatPostCompactionLiveState, inlineImageBytes, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
+import { effectiveContextWindow, estimateTokens, formatPostCompactionLiveState, inlineImageBytes, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
 import {
   collectAmbientInstructions,
   fetchConfiguredRemoteInstructions,
@@ -12,7 +13,7 @@ import {
   renderInstructionUpdate,
   type InstructionFile,
 } from "../instructions.js";
-import { formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
+import { effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, hasExplicitExtraBodyOutputLimit, isContextOverflowError, isCreditOutputLimitError, isExplicitContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isOutputLimitError, isOutputLimitFieldRejectedError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
 import { RequestBodyLimitError } from "../llm/errors.js";
 import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
@@ -37,8 +38,74 @@ function copyHistoryForPayloadReduction(session: AgentSession): AgentSession {
   };
 }
 
+const AUTO_MAX_OUTPUT_WINDOW_MARGIN = 256;
+const MIN_AUTO_MAX_OUTPUT_TOKENS = 256;
+const MAX_AUTO_OUTPUT_LIMIT_RETRIES = 3;
+
 export class PromptRunner {
   constructor(private readonly rt: AgentRuntime) {}
+
+  private resolveAutoMaxOutputTokens(
+    requestConfig: HarnessConfig,
+    session: AgentSession,
+    requestSession: AgentSession,
+    tools: readonly ToolDefinition[],
+    localRequestTokens: number,
+    liveStateTokens: number,
+    wireModel: string,
+    requestCap: number | undefined,
+    disabled: boolean,
+  ): number | undefined {
+    if (
+      disabled ||
+      hasExplicitExtraBodyOutputLimit(requestConfig.extraBody) ||
+      effectiveRequestMaxOutputTokens(requestConfig) !== undefined
+    ) {
+      return undefined;
+    }
+    const learned =
+      session.learnedMaxOutputTokens?.model === wireModel
+        ? session.learnedMaxOutputTokens
+        : undefined;
+    if (learned?.disabled === true) return undefined;
+    const isSessionModel = wireModel === session.model;
+    const catalogMaxOutput = isSessionModel
+      ? (session.maxOutputTokens ?? requestConfig.modelCatalog?.[wireModel]?.maxOutputTokens)
+      : requestConfig.modelCatalog?.[wireModel]?.maxOutputTokens;
+    if (
+      typeof catalogMaxOutput !== "number" ||
+      !Number.isFinite(catalogMaxOutput) ||
+      catalogMaxOutput < 1
+    ) {
+      return undefined;
+    }
+    const ceiling = Math.min(
+      Math.floor(catalogMaxOutput),
+      learned?.tokens !== undefined ? Math.floor(learned.tokens) : Number.POSITIVE_INFINITY,
+      requestCap !== undefined ? Math.floor(requestCap) : Number.POSITIVE_INFINITY,
+    );
+    if (!Number.isFinite(ceiling) || ceiling < 1) return undefined;
+    const totalWindow = isSessionModel
+      ? this.rt.context.effectiveTotalWindow(requestSession)
+      : (requestConfig.contextWindow ??
+          modelTotalContextWindow(requestConfig.modelCatalog?.[wireModel]) ??
+          effectiveContextWindow(undefined, undefined));
+    if (totalWindow === undefined || !Number.isFinite(totalWindow) || totalWindow < 1) {
+      return ceiling;
+    }
+    const estimatedInputTokens =
+      Math.max(
+        localRequestTokens,
+        this.rt.context.currentContextTokens(requestSession, tools, localRequestTokens),
+      ) + liveStateTokens;
+    const safetyMargin = Math.min(
+      AUTO_MAX_OUTPUT_WINDOW_MARGIN,
+      Math.floor(totalWindow * 0.02),
+    );
+    const remainingWindow = Math.floor(totalWindow - estimatedInputTokens - safetyMargin);
+    if (remainingWindow < MIN_AUTO_MAX_OUTPUT_TOKENS) return undefined;
+    return Math.max(1, Math.min(ceiling, remainingWindow));
+  }
 
   private prepareProactiveImageReduction(
     session: AgentSession,
@@ -218,6 +285,11 @@ export class PromptRunner {
         let promptCacheKeyFallbackUsed = false;
         let promptCacheKeyFallbackWasGeneric = false;
         let trailingSystemFallbackUsed = false;
+        let autoOutputLimitRetries = 0;
+        let autoOutputLimitDisabled = false;
+        let autoOutputContextFallbackUsed = false;
+        let requestAutoMaxOutputCap: number | undefined;
+        let requestAutoCapIsModelLimit = false;
         let committedLiveState: string | undefined;
         let partialReply: { messageIndex: number; transcriptIndex: number } | undefined;
         while (result === undefined) {
@@ -390,7 +462,7 @@ export class PromptRunner {
             sendAutoReasoningInclude
               ? { ...baseCallConfig, includeEncryptedReasoning: true }
               : baseCallConfig;
-          const modelCallConfig: HarnessConfig =
+          const promptCacheCallConfig: HarnessConfig =
             sendAutoPromptCacheKey || hasExplicitPromptCacheKey
               ? includeCallConfig
               : { ...includeCallConfig, sendPromptCacheKey: false };
@@ -411,6 +483,32 @@ export class PromptRunner {
             : undefined;
           const needLiveState =
             liveState !== undefined && (!useResponsesChain || liveState !== previousLiveState);
+          const uncountedLiveStateParts = [
+            compactionLiveState === undefined && unreadNotices.length > 0
+              ? unreadNotices.join("\n\n")
+              : undefined,
+            accessModeLiveState,
+          ].filter((entry): entry is string => entry !== undefined);
+          const liveStateTokens =
+            needLiveState && uncountedLiveStateParts.length > 0
+              ? estimateTokens(uncountedLiveStateParts.join("\n\n"))
+              : 0;
+          const wireModel = sentRequestModel(requestConfig);
+          const autoMaxTokens = this.resolveAutoMaxOutputTokens(
+            requestConfig,
+            session,
+            requestSession,
+            tools,
+            localRequestTokens,
+            liveStateTokens,
+            wireModel,
+            requestAutoMaxOutputCap,
+            autoOutputLimitDisabled,
+          );
+          const modelCallConfig: HarnessConfig =
+            autoMaxTokens === undefined
+              ? promptCacheCallConfig
+              : { ...promptCacheCallConfig, maxTokens: autoMaxTokens };
           const sendTrailingLiveState =
             needLiveState && session.trailingSystemDisabled !== true;
           const attachLiveStateToTail =
@@ -501,6 +599,9 @@ export class PromptRunner {
             if (promptCacheKeyFallbackWasGeneric) {
               session.promptCacheKeyDisabled = true;
             }
+            if (requestAutoCapIsModelLimit && autoMaxTokens !== undefined) {
+              session.learnedMaxOutputTokens = { model: wireModel, tokens: autoMaxTokens };
+            }
             if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
             if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
@@ -569,6 +670,95 @@ export class PromptRunner {
                 `Provider rejected trailing system message; attaching live session state to the tail message instead: ${errorMessage(error)}`,
               );
               continue;
+            }
+            if (
+              autoMaxTokens !== undefined &&
+              !emittedOutput &&
+              isCreditOutputLimitError(error)
+            ) {
+              requestAutoCapIsModelLimit = false;
+              if (autoOutputLimitRetries < MAX_AUTO_OUTPUT_LIMIT_RETRIES) {
+                const namedLimit = extractMaxOutputLimit(error);
+                const halved = Math.floor(autoMaxTokens / 2);
+                const nextLimit =
+                  namedLimit !== undefined && namedLimit >= 1 && namedLimit < autoMaxTokens
+                    ? namedLimit
+                    : halved >= MIN_AUTO_MAX_OUTPUT_TOKENS && halved < autoMaxTokens
+                      ? halved
+                      : undefined;
+                autoOutputLimitRetries += 1;
+                if (nextLimit !== undefined) {
+                  requestAutoMaxOutputCap = nextLimit;
+                  host.debug?.(
+                    `Provider credit limit rejected auto max output tokens (${autoMaxTokens}); retrying this request with ${nextLimit} tokens: ${errorMessage(error)}`,
+                  );
+                } else {
+                  autoOutputLimitDisabled = true;
+                  host.debug?.(
+                    `Provider credit limit rejected auto max output tokens (${autoMaxTokens}); retrying this request without an explicit output limit: ${errorMessage(error)}`,
+                  );
+                }
+                continue;
+              }
+              if (!autoOutputLimitDisabled) {
+                autoOutputLimitDisabled = true;
+                host.debug?.(
+                  `Provider credit limit rejected auto max output tokens (${autoMaxTokens}) after ${autoOutputLimitRetries} retries; retrying this request without an explicit output limit: ${errorMessage(error)}`,
+                );
+                continue;
+              }
+            }
+            if (
+              autoMaxTokens !== undefined &&
+              !emittedOutput &&
+              isOutputLimitFieldRejectedError(error)
+            ) {
+              autoOutputLimitDisabled = true;
+              session.learnedMaxOutputTokens = { model: wireModel, disabled: true };
+              host.debug?.(
+                `Provider rejected the injected output limit field (${autoMaxTokens}); disabling automatic output limits for ${wireModel}: ${errorMessage(error)}`,
+              );
+              continue;
+            }
+            if (
+              autoMaxTokens !== undefined &&
+              !emittedOutput &&
+              isOutputLimitError(error)
+            ) {
+              if (autoOutputLimitRetries < MAX_AUTO_OUTPUT_LIMIT_RETRIES) {
+                const namedLimit = extractMaxOutputLimit(error);
+                const halved = Math.floor(autoMaxTokens / 2);
+                const nextLimit =
+                  namedLimit !== undefined && namedLimit >= 1 && namedLimit < autoMaxTokens
+                    ? namedLimit
+                    : halved >= MIN_AUTO_MAX_OUTPUT_TOKENS && halved < autoMaxTokens
+                      ? halved
+                      : undefined;
+                autoOutputLimitRetries += 1;
+                if (nextLimit !== undefined) {
+                  requestAutoMaxOutputCap = nextLimit;
+                  requestAutoCapIsModelLimit = true;
+                  if (namedLimit !== undefined && nextLimit === namedLimit) {
+                    session.learnedMaxOutputTokens = { model: wireModel, tokens: namedLimit };
+                  }
+                  host.debug?.(
+                    `Provider rejected auto max output tokens (${autoMaxTokens}); retrying with ${nextLimit} tokens: ${errorMessage(error)}`,
+                  );
+                } else {
+                  autoOutputLimitDisabled = true;
+                  host.debug?.(
+                    `Provider rejected auto max output tokens (${autoMaxTokens}); retrying this request without an explicit output limit: ${errorMessage(error)}`,
+                  );
+                }
+                continue;
+              }
+              if (!autoOutputLimitDisabled) {
+                autoOutputLimitDisabled = true;
+                host.debug?.(
+                  `Provider rejected auto max output tokens (${autoMaxTokens}) after ${autoOutputLimitRetries} retries; retrying this request without an explicit output limit: ${errorMessage(error)}`,
+                );
+                continue;
+              }
             }
             if (
               useResponsesChain &&
@@ -646,8 +836,22 @@ export class PromptRunner {
               );
               continue;
             }
+            const explicitContextOverflow = isExplicitContextOverflowError(error);
+            if (
+              autoMaxTokens !== undefined &&
+              !autoOutputContextFallbackUsed &&
+              partialReply === undefined &&
+              explicitContextOverflow
+            ) {
+              autoOutputContextFallbackUsed = true;
+              autoOutputLimitDisabled = true;
+              host.debug?.(
+                `Model reported context overflow while sending auto max output tokens (${autoMaxTokens}); retrying once without an explicit output limit before compacting: ${errorMessage(error)}`,
+              );
+              continue;
+            }
             const localLimitError = error instanceof RequestBodyLimitError ? error : undefined;
-            const providerLimitError = error instanceof LlmError && error.status === 413 ? error : undefined;
+            const providerLimitError = !explicitContextOverflow && error instanceof LlmError && error.status === 413 ? error : undefined;
             const payloadTooLarge = localLimitError !== undefined || providerLimitError !== undefined;
             if (
               payloadTooLarge &&
@@ -742,6 +946,20 @@ export class PromptRunner {
                 continue;
               }
             }
+            if (
+              autoMaxTokens !== undefined &&
+              !autoOutputContextFallbackUsed &&
+              !payloadTooLarge &&
+              partialReply === undefined &&
+              isContextOverflowError(error)
+            ) {
+              autoOutputContextFallbackUsed = true;
+              autoOutputLimitDisabled = true;
+              host.debug?.(
+                `Model reported context overflow while sending auto max output tokens (${autoMaxTokens}); retrying once without an explicit output limit before compacting: ${errorMessage(error)}`,
+              );
+              continue;
+            }
             // A 413 can come from a request size limit before the model sees the prompt.
             if (payloadTooLarge || partialReply !== undefined || overflowRecoveries >= 1 || !isContextOverflowError(error)) throw error;
             overflowRecoveries += 1;
@@ -775,6 +993,9 @@ export class PromptRunner {
               { deferCommit: payloadRetry !== undefined },
             );
             if (!reduced) throw error;
+            autoOutputLimitDisabled = false;
+            autoOutputContextFallbackUsed = false;
+            requestAutoMaxOutputCap = undefined;
           }
         }
         if (result === undefined) {

@@ -956,12 +956,14 @@ export class SessionManager {
     session.contextWindow = sessionCfg.contextWindow ?? modelInputLimit(savedModelMeta);
     session.totalContextWindow =
       sessionCfg.contextWindow ?? modelTotalContextWindow(savedModelMeta);
+    session.maxOutputTokens = savedModelMeta?.maxOutputTokens;
     session.supportsImages = undefined;
     session.supportsPdf = undefined;
     session.supportsAudio = undefined;
     session.inputModalities = undefined;
     session.supportedEfforts = undefined;
     session.compactionOutputCap = undefined;
+    session.learnedMaxOutputTokens = undefined;
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
     session.providerPromptToolsFingerprint = undefined;

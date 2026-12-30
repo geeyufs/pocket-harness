@@ -47,6 +47,34 @@ export function errorClassificationMessage(error: LlmError): string {
   return error.classificationText ?? error.message;
 }
 
+const OUTPUT_LIMIT_FIELD_PATTERN =
+  /max[_ -]?(?:output[_ -]|completion[_ -])?tokens?/i;
+
+const OUTPUT_LIMIT_FIELD_REJECTED_PATTERN =
+  /extra_forbidden|extra inputs? (?:are|is) not permitted|unknown (?:field|parameter|property|argument)|unrecognized (?:field|parameter|property|argument)|unexpected (?:field|parameter|property|argument)|unsupported (?:field|parameter|property|argument)|disallowed (?:field|parameter|property|argument)|(?:field|parameter|property|argument)[^.]{0,30}not allowed|not allowed as a (?:field|parameter|property|argument)/i;
+
+export function isOutputLimitFieldRejectedError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (error.status !== undefined && error.status !== 400 && error.status !== 422) {
+    return false;
+  }
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
+  return OUTPUT_LIMIT_FIELD_PATTERN.test(text) && OUTPUT_LIMIT_FIELD_REJECTED_PATTERN.test(text);
+}
+
+export function isCreditOutputLimitError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (error.status !== 402) return false;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
+  const mentionsAffordability =
+    /can only afford|only afford|more credits|insufficient credits|fewer max[_ -]?(?:output[_ -]|completion[_ -])?tokens?/i.test(
+      text,
+    );
+  const mentionsTokens =
+    /tokens?|max[_ -]?(?:output[_ -]|completion[_ -])?tokens?/i.test(text);
+  return mentionsAffordability && mentionsTokens;
+}
+
 function matchesOutputLimit(error: LlmError): boolean {
   if (error.status !== undefined && error.status !== 400 && error.status !== 422) {
     return false;
@@ -57,10 +85,24 @@ function matchesOutputLimit(error: LlmError): boolean {
       text,
     );
   const mentionsBound =
-    /<=|less than|at most|maximum|limit|too (?:large|big|high)|exceed|invalid|unsupported|must be|not supported|reduce/i.test(
+    /<=|less than|at most|maximum|limit|too (?:large|big|high)|exceed|invalid|unsupported|must be|not supported|reduce|extra_forbidden|extra inputs? (?:are|is) not permitted|unknown (?:field|parameter|property)|unrecognized|not allowed|disallowed/i.test(
       text,
     );
   return mentionsOutput && mentionsBound;
+}
+
+export function isExplicitContextOverflowError(error: unknown): boolean {
+  if (!(error instanceof LlmError)) return false;
+  if (error.status === 401 || error.status === 403) return false;
+  const text = `${error.code ?? ""} ${errorClassificationMessage(error)}`;
+  if (error.status === 413) {
+    return /context[_ -]?(?:length|window)|prompt[_ -]?tokens?|maximum context|exceeds?[^.]*context|too many tokens|(?<!(?:output|completion)[_ -])token[_ -]?limit/i.test(
+      text,
+    );
+  }
+  return /context[_ -]?(?:length|window)|prompt (?:is )?too long|prompt[_ -]?tokens?|maximum context|exceeds?[^.]*context|input[^.]*too (?:large|long)|input length/i.test(
+    text,
+  );
 }
 
 const CONTEXT_OVERFLOW_MESSAGE =
@@ -279,9 +321,10 @@ export function extractMaxOutputLimit(error: unknown): number | undefined {
   if (!(error instanceof LlmError)) return undefined;
   const text = errorClassificationMessage(error);
   const patterns = [
+    /(?:can only afford|only afford)[^0-9]{0,30}(\d[\d,]*)/iu,
+    /(?:<=?|at most|maximum of|limit of|max(?:imum)? is|must be at most|greater than (?:the )?(?:maximum|limit)(?: of)?|exceeds? (?:the )?(?:maximum|limit)(?: of)?|no more than|values? above)[^0-9]{0,30}(\d[\d,]*)/iu,
+    /(\d[\d,]*)\s+(?:is the\s+)?(?:max(?:imum)?|allowed)\s+(?:output\s+|completion\s+)?tokens?/iu,
     /(?:max_tokens|max_completion_tokens|max_output_tokens|max output tokens?|maximum (?:number of )?output tokens?|output token limit|output limit)[^0-9]{0,60}(\d[\d,]*)/iu,
-    /(?:<=?|at most|maximum of|limit of|max(?:imum)? is|must be at most)[^0-9]{0,30}(\d[\d,]*)\s*(?:output\s+)?tokens?/iu,
-    /(\d[\d,]*)\s+(?:is the\s+)?(?:max(?:imum)?|allowed)\s+(?:output\s+)?tokens?/iu,
   ];
   for (const pattern of patterns) {
     const match = pattern.exec(text);

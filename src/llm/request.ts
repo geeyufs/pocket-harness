@@ -40,6 +40,18 @@ const EXTRA_BODY_MAX_OUTPUT_KEYS = [
   "max_tokens",
 ] as const;
 
+export function hasExplicitExtraBodyOutputLimit(
+  extraBody: Record<string, unknown> | undefined,
+): boolean {
+  if (extraBody === undefined) return false;
+  for (const key of EXTRA_BODY_MAX_OUTPUT_KEYS) {
+    if (Object.hasOwn(extraBody, key) && extraBody[key] !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function effectiveRequestMaxOutputTokens(
   config: Pick<HarnessConfig, "apiStyle" | "maxTokens" | "extraBody">,
 ): number | undefined {

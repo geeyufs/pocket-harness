@@ -361,7 +361,9 @@ test("compaction clamps by the catalog output limit and retries with smaller bud
     state.requests = [];
     core.setSessionModel(hinted.session, "other-model");
     assert.equal(hinted.session.compactionOutputCap, undefined);
+    assert.equal(hinted.session.maxOutputTokens, undefined);
     core.setSessionModel(hinted.session, "fake-model");
+    hinted.session.maxOutputTokens = 2048;
     hinted.session.messages = [
       { role: "user", content: "Switched work" },
       { role: "assistant", content: "Switched done" },

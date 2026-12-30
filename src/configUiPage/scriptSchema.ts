@@ -78,7 +78,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
 
   const MODEL_GLOBAL_FALLBACK_FIELDS = [
     { key: "contextWindow", label: "Global Context Window Override (tokens)", type: "number", placeholder: "Use per-model or provider value", help: "Only set this if you want to override the context window for every model." },
-    { key: "maxTokens", label: "Global Request Output Limit (tokens)", type: "number", placeholder: "Use provider default", help: "Output limit to send on model requests. Leave blank to let the provider choose. Extra request body fields can override it." },
+    { key: "maxTokens", label: "Global Request Output Limit (tokens)", type: "number", placeholder: "Use model catalog limit (or provider default)", help: "Output limit to send on model requests. Leave blank to use the model's listed output limit when available, or the provider default. Extra request body fields can override it." },
     {
       key: "temperature",
       label: "Global Temperature",

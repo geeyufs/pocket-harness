@@ -531,9 +531,11 @@ export class ContextUsageManager {
   currentContextTokens(
     session: AgentSession,
     tools: readonly ToolDefinition[],
+    localTokens?: number,
   ): number {
     if (!this.hasValidProviderMeasurement(session, tools)) {
-      return this.estimatedContextTokens(session, tools);
+      const base = localTokens ?? this.localContextTokens(session, tools);
+      return base * Math.max(1, session.tokenEstimateRatio ?? 1);
     }
     const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;

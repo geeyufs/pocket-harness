@@ -211,6 +211,7 @@ export interface AgentSession {
   inputModalities?: readonly string[];
   supportedEfforts?: readonly ReasoningEffort[];
   compactionOutputCap?: { model: string; tokens: number };
+  learnedMaxOutputTokens?: { model: string; tokens?: number; disabled?: boolean };
   historySummary?: string;
   lastCompaction?: CompactionMetadata;
   contextUsedTokens?: number;

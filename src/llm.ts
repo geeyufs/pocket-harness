@@ -1,8 +1,9 @@
-export { LlmError, isContextOverflowError, isOutputLimitError, isExplicitPreviousResponseIdError, isExplicitTrailingSystemRejectionError, isTrailingSystemRejectionError, isExplicitPromptCacheKeyRejectionError, isPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isReasoningIncludeRejectionError, isPreviousResponseIdError, isModelUnavailableError, extractMaxOutputLimit } from "./llm/errors.js";
+export { LlmError, isContextOverflowError, isExplicitContextOverflowError, isOutputLimitError, isOutputLimitFieldRejectedError, isCreditOutputLimitError, isExplicitPreviousResponseIdError, isExplicitTrailingSystemRejectionError, isTrailingSystemRejectionError, isExplicitPromptCacheKeyRejectionError, isPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isReasoningIncludeRejectionError, isPreviousResponseIdError, isModelUnavailableError, extractMaxOutputLimit } from "./llm/errors.js";
 export { toTokenUsage, addTokenUsage, totalPromptTokens } from "./llm/stream.js";
 export type { LlmToolCall, LlmUsage, LlmResult, LlmDelta } from "./llm/stream.js";
 export {
   effectiveRequestMaxOutputTokens,
+  hasExplicitExtraBodyOutputLimit,
   providerRequestHeaders,
   providerUrl,
   stripExtraBodyOutputLimits,

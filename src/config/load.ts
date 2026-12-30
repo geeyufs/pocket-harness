@@ -275,7 +275,7 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `summarySkillsTotalTokens: ${config.summarySkillsTotalTokens ?? "(8% of window)"}`,
     `summarySkillMaxTokens: ${config.summarySkillMaxTokens ?? "(4% of window)"}`,
     `maxSteps:           ${config.maxSteps ?? "unlimited"} (completed agent steps per prompt)`,
-    `maxTokens:          ${config.maxTokens ?? "(provider default)"}`,
+    `maxTokens:          ${config.maxTokens ?? "(model catalog limit, or provider default)"}`,
     `temperature:        ${config.temperature ?? "(provider default)"}`,
     `requestTimeoutMs:   ${config.requestTimeoutMs}`,
     `shellTimeoutMs:     ${config.shellTimeoutMs}`,

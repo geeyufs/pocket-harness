@@ -5221,3 +5221,126 @@ test("remote skill refreshes serialize concurrent downloads without leftover bac
     removeDir(dataDir);
   }
 });
+
+test("remote skills cache prunes removed skills/catalogs safely, keeps policy on locked removals, preserves active sessions, and cleans dot-skills and stale temps", async (t) => {
+  const dataDir = tempDir("remote-skills-cache-prune");
+  let mode = "all";
+  const server = http.createServer((req, res) => {
+    if (req.url === "/cat-a/index.json") {
+      if (mode === "offline") {
+        res.writeHead(503);
+        res.end("unavailable");
+        return;
+      }
+      const skills = mode === "all"
+        ? [
+            { name: "keep-skill", description: "Kept skill", files: ["SKILL.md"] },
+            { name: "drop-skill", description: "Dropped skill", files: ["SKILL.md"] },
+            { name: ".dot-skill", description: "Dot-prefixed skill", files: ["SKILL.md"] },
+          ]
+        : [{ name: "keep-skill", description: "Kept skill", files: ["SKILL.md"] }];
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ skills }));
+      return;
+    }
+    if (req.url === "/cat-a/keep-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: keep-skill\ndescription: Kept skill\n---\nKEEP\n");
+      return;
+    }
+    if (req.url === "/cat-a/drop-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: drop-skill\ndescription: Dropped skill\n---\nDROP\n");
+      return;
+    }
+    if (req.url === "/cat-a/.dot-skill/SKILL.md") {
+      res.writeHead(200, { "Content-Type": "text/markdown" });
+      res.end("---\nname: .dot-skill\ndescription: Dot-prefixed skill\n---\nDOT\n");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const catalogUrl = `http://127.0.0.1:${server.address().port}/cat-a/`;
+  const catalogHash = remoteCatalogHash(catalogUrl);
+  const catalogDir = path.join(remoteSkillsCacheRoot(dataDir), catalogHash);
+  const policyFile = path.join(remoteSkillsCacheRoot(dataDir), ".catalog-policy", `${catalogHash}.json`);
+
+  try {
+    // 1. Download all three skills (including dot-prefixed) into the cache.
+    const initial = await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(initial.entries.length, 3);
+    for (const entry of initial.entries) {
+      await downloadRemoteSkill(entry, parseSkillFile, { dataDir, allowLocalWebRequests: true });
+    }
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(catalogDir, "drop-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(catalogDir, ".dot-skill", "SKILL.md")), true);
+
+    // Plant an old abandoned .stage-* dir and a valid skill whose name contains ".old-" to verify exact matching.
+    const staleStage = path.join(catalogDir, ".keep-skill.stage-1-0123456789ab");
+    fs.mkdirSync(staleStage, { recursive: true });
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(staleStage, oldTime, oldTime);
+
+    mode = "offline";
+    const offline = await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(offline.statusByHash[catalogHash], "unavailable");
+    assert.equal(fs.existsSync(staleStage), false);
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(catalogDir, "drop-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(catalogDir, ".dot-skill", "SKILL.md")), true);
+
+    // 2. Removing drop-skill and .dot-skill upstream deletes both cached directories while keeping keep-skill.
+    mode = "only-keep";
+    const refreshed = await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(refreshed.statusByHash[catalogHash], "ok");
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(catalogDir, "drop-skill")), false);
+    assert.equal(fs.existsSync(path.join(catalogDir, ".dot-skill")), false);
+
+    // 2b. A skill excluded by saved policy whose initial removal was skipped is cleaned up even on an offline refresh.
+    const leftoverRemoved = path.join(catalogDir, "drop-skill");
+    fs.mkdirSync(leftoverRemoved, { recursive: true });
+    fs.writeFileSync(path.join(leftoverRemoved, "SKILL.md"), "---\nname: drop-skill\n---\nOLD\n");
+    mode = "offline";
+    await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(fs.existsSync(leftoverRemoved), false);
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+
+    // 2c. A malformed/truncated catalog policy file blocks loading but does NOT erase valid cached skills on reload/offline refresh.
+    const validPolicyText = fs.readFileSync(policyFile, "utf8");
+    fs.writeFileSync(policyFile, "{truncated");
+    await fetchRemoteSkillCatalogState([catalogUrl], { dataDir, allowLocalWebRequests: true });
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+    fs.writeFileSync(policyFile, validPolicyText);
+
+    // 3. Another session's preserveSkills keeps this catalog intact when the new session has no catalogs.
+    await fetchRemoteSkillCatalogState([], { dataDir, preserveSkills: [catalogUrl], allowLocalWebRequests: true });
+    assert.equal(fs.existsSync(path.join(catalogDir, "keep-skill", "SKILL.md")), true);
+    assert.equal(fs.existsSync(policyFile), true);
+
+    // 4. If removing an unconfigured catalog fails due to a lock, its policy file MUST remain on disk so revoked skills stay denied.
+    const origRm = fsBuiltin.promises.rm;
+    t.mock.method(fsBuiltin.promises, "rm", async (target, ...rest) => {
+      if (String(target) === fs.realpathSync.native(catalogDir)) {
+        throw Object.assign(new Error("EBUSY: catalog locked"), { code: "EBUSY" });
+      }
+      return origRm.call(fsBuiltin.promises, target, ...rest);
+    });
+    await fetchRemoteSkillCatalogState([], { dataDir, allowLocalWebRequests: true });
+    assert.equal(fs.existsSync(catalogDir), true);
+    assert.equal(fs.existsSync(policyFile), true);
+    t.mock.restoreAll();
+
+    // 5. Once unlocked, removing the catalog from settings deletes both the cache directory and its policy file.
+    const removed = await fetchRemoteSkillCatalogState([], { dataDir, allowLocalWebRequests: true });
+    assert.deepEqual(removed.entries, []);
+    assert.equal(fs.existsSync(catalogDir), false);
+    assert.equal(fs.existsSync(policyFile), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(dataDir);
+  }
+});

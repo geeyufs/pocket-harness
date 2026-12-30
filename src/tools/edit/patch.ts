@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { abortError, throwIfAborted } from "../../abort.js";
 import type { ToolContext } from "../../types.js";
 import { booleanArg, stringArg, textContent, ToolInputError } from "../common.js";
 import { createGitRevisionRepoResolver, lookupGitTreeEntry, parseGitRevisionArg, readGitRevisionTextFile, toGitRepoRelativePathLexical } from "../git/exec.js";
@@ -659,7 +660,7 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
     },
   );
   const paths = fileList.map((file) => file.filePath);
-  const runWithProtection = async (runWrite: () => Promise<void>) => {
+  const runWithProtection = async (runWrite: (options?: { bypassCheckpoint?: boolean }) => Promise<void>) => {
     const protection = context.deletionProtection;
     if (protection === undefined) return runWrite();
     const deletions = new Map(fileList.filter((file) =>
@@ -679,15 +680,43 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       }
     }, runWrite);
   };
-  const write = async () => {
+  const write = async (options?: { bypassCheckpoint?: boolean }) => {
     validateEditTargets(context, paths);
+    if (options?.bypassCheckpoint === true && fileList.every((file) => file.deleted)) {
+      for (const file of fileList) {
+        throwIfAborted(context.signal);
+        const expected = file.originalBytes ?? Buffer.from(file.original, "utf8");
+        if (!(await readRegularFileBuffer(file.filePath, file.filePath)).buffer.equals(expected)) {
+          throw new Error(`Path changed after preview: ${file.filePath}`);
+        }
+      }
+      let deleted = 0;
+      for (const file of fileList) {
+        try {
+          throwIfAborted(context.signal);
+          const expected = file.originalBytes ?? Buffer.from(file.original, "utf8");
+          if (!(await readRegularFileBuffer(file.filePath, file.filePath)).buffer.equals(expected)) {
+            throw new Error(`Path changed after preview: ${file.filePath}`);
+          }
+          await fs.promises.unlink(file.filePath);
+          deleted++;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          if (deleted === 0) throw error;
+          const message = `Deleted ${deleted} file(s) before stopping at ${JSON.stringify(file.filePath)}: ${error instanceof Error ? error.message : String(error)}`;
+          if (context.signal.aborted) throw abortError(message);
+          throw new Error(message, { cause: error });
+        }
+      }
+      return;
+    }
     await commitPendingWrites(fileList, context.signal);
   };
-  const prepared = preparedEdit(context, paths, () => runWithProtection(write), result);
+  const prepared = preparedEdit(context, paths, () => runWithProtection((options) => write(options)), result);
   if (context.deletionProtection !== undefined) {
     prepared.commitWithCheckpoint = async (record) => {
       validateEditTargets(context, paths);
-      await runWithProtection(() => record(write));
+      await runWithProtection((options) => (options?.bypassCheckpoint ? write(options) : record(() => write())));
     };
   }
   return prepared;

@@ -79,14 +79,14 @@ test("subagent index cleans up markers on delete without cached summary and on r
     fs.unlinkSync(path.join(sessions, "delete-child.json.meta"));
     const reader = new SessionStore(dataDir, { snapshotFsync: false });
     await reader.deleteAsync("delete-child");
-    assert.deepEqual(fs.readdirSync(path.join(sessions, ".subagents-v1", "parent")), []);
+    assert.equal(fs.existsSync(path.join(sessions, ".subagents-v1", "parent")), false);
 
     await writer.saveAsync({
       id: "moved-child", cwd: dataDir, additionalDirectories: [], createdAt: now, updatedAt: now,
       messages: [], transcript: [], subagentParentSessionId: "parent",
     });
     await writer.updateAsync("moved-child", (saved) => { saved.subagentParentSessionId = "new-parent"; });
-    assert.deepEqual(fs.readdirSync(path.join(sessions, ".subagents-v1", "parent")), []);
+    assert.equal(fs.existsSync(path.join(sessions, ".subagents-v1", "parent")), false);
     assert.deepEqual((await reader.listSubagentSessionsAsync("new-parent")).map(({ id }) => id), ["moved-child"]);
   } finally {
     removeDir(dataDir);
@@ -2105,6 +2105,164 @@ test("media attachments and summary caches retry transient locks, and failed sum
     const leftovers = fs.readdirSync(path.join(dataDir, "sessions")).filter((name) => name.includes(".json.meta.") && name.endsWith(".tmp"));
     assert.deepEqual(leftovers, [], "failed summary update must not leave temporary files behind");
     assert.equal((await store.loadAsync(id)).title, "Updated Title");
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("deleteAsync stages atomically so a locked supporting folder keeps the conversation loadable, and cleans empty subagent folders", async () => {
+  const dataDir = tempDir("delete-order-and-locks");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "ph-locked-delete";
+    const childId = "ph-locked-child";
+    const imgData = Buffer.from("attached-image-bytes").toString("base64");
+    await store.saveAsync(makeSession(id, {
+      title: "Parent",
+      messages: [{ role: "user", content: [{ type: "image", data: imgData, mimeType: "image/png" }] }],
+    }));
+    await store.saveAsync(makeSession(childId, { title: "Child", subagentParentSessionId: id }));
+    const sessionsDir = path.join(dataDir, "sessions");
+    const tempImgDir = store.tempImageDirectory(id);
+    const shellDir = store.shellOutputDirectory(id);
+    fs.mkdirSync(tempImgDir, { recursive: true });
+    fs.writeFileSync(path.join(tempImgDir, "img.png"), "bytes");
+    fs.mkdirSync(shellDir, { recursive: true });
+    fs.writeFileSync(path.join(shellDir, "out.log"), "output");
+
+    // Deleting subagents cleans the empty parent subagent index directory.
+    await store.deleteSubagentSessionsAsync(id);
+    assert.equal(fs.existsSync(path.join(sessionsDir, ".subagents-v1", id)), false);
+
+    // A persistent lock on one supporting folder rolls back staged moves BEFORE unlinking anything.
+    const origRename = fs.promises.rename;
+    fs.promises.rename = async (from, to) => {
+      if (String(from) === tempImgDir) {
+        throw Object.assign(new Error("EBUSY: temp images locked"), { code: "EBUSY" });
+      }
+      return origRename.call(fs.promises, from, to);
+    };
+    try {
+      await assert.rejects(() => store.deleteAsync(id), /EBUSY/u);
+    } finally {
+      fs.promises.rename = origRename;
+    }
+    // The conversation remains listed AND fully loadable with its attachments and supporting folders intact.
+    assert.equal(store.exists(id), true);
+    assert.equal((await store.listAsync()).some((s) => s.id === id), true);
+    const loaded = await store.loadAsync(id);
+    assert.equal(loaded.messages[0].content[0].data, imgData);
+    assert.equal(fs.existsSync(shellDir), true);
+
+    // Deleting a session whose ID is a prefix of another session must NOT erase the other session's interrupted staging folder,
+    // and a failed retry on the same session must NOT purge its earlier staging before its live snapshot moves.
+    const prefixId = "ph-locked";
+    await store.saveAsync(makeSession(prefixId, { title: "Prefix" }));
+    const interruptedStaging = path.join(sessionsDir, `.deleting-${id}-00000000-0000-4000-8000-000000000001`);
+    fs.mkdirSync(path.join(interruptedStaging, "attachments"), { recursive: true });
+    fs.writeFileSync(path.join(interruptedStaging, "attachments", "keep"), "data");
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(interruptedStaging, oldTime, oldTime);
+    assert.equal(await store.deleteAsync(prefixId), true);
+    assert.equal(fs.existsSync(interruptedStaging), true);
+
+    const snapshotPath = path.join(sessionsDir, `${id}.json`);
+    fs.promises.rename = async (from, to) => {
+      if (String(from) === snapshotPath) {
+        throw Object.assign(new Error("EBUSY: snapshot locked"), { code: "EBUSY" });
+      }
+      return origRename.call(fs.promises, from, to);
+    };
+    try {
+      await assert.rejects(() => store.deleteAsync(id), /EBUSY/u);
+    } finally {
+      fs.promises.rename = origRename;
+    }
+    assert.equal(fs.existsSync(interruptedStaging), true);
+
+    // Once the lock clears, retrying deleteAsync removes both the locked folder, the main file, and its own abandoned staging.
+    assert.equal(await store.deleteAsync(id), true);
+    assert.equal(store.exists(id), false);
+    assert.equal(fs.existsSync(tempImgDir), false);
+    assert.equal(fs.existsSync(shellDir), false);
+    assert.equal(fs.existsSync(interruptedStaging), false);
+    assert.deepEqual(fs.readdirSync(sessionsDir).filter((n) => n.startsWith(".deleting-")), []);
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("attachment cleanup clears crashed temporary rewind files, continues past locked files, and cleans invalidated locked cursors", async () => {
+  const dataDir = tempDir("prune-rewind-temps-and-locks");
+  try {
+    const store = new SessionStore(dataDir, { snapshotFsync: false });
+    const id = "ph-prune-resilience";
+    const imgA = Buffer.from("image-a").toString("base64");
+    const imgB = Buffer.from("image-b").toString("base64");
+    const imgCursorOnly = Buffer.from("cursor-only-image").toString("base64");
+    await store.saveAsync(makeSession(id, {
+      messages: [
+        { role: "user", content: [{ type: "image", data: imgA, mimeType: "image/png" }] },
+        { role: "user", content: [{ type: "image", data: imgB, mimeType: "image/png" }] },
+      ],
+    }));
+    await store.saveCursorAsync(id, "cur-1", {
+      messages: [{ role: "user", content: [{ type: "image", data: imgCursorOnly, mimeType: "image/png" }] }],
+    });
+    const sessionsDir = path.join(dataDir, "sessions");
+    const attachDir = path.join(sessionsDir, `${id}.attachments`);
+    const cursorDir = path.join(sessionsDir, `${id}.cursors`);
+    const chunkDir = path.join(sessionsDir, `${id}.cursor-chunks`);
+
+    // Plant crashed temporary rewind files in both .cursors and .cursor-chunks.
+    const staleCursorTmp = path.join(cursorDir, "cur-1.json.1234.abc.deadbeef.tmp");
+    const fakeHash = "a".repeat(64);
+    const staleChunkTmp = path.join(chunkDir, `${fakeHash}.json.1234.abc.deadbeef.tmp`);
+    fs.writeFileSync(staleCursorTmp, "partial");
+    fs.writeFileSync(staleChunkTmp, "partial");
+
+    // Lock cur-1.json during deleteCursorAsync so the cursor unlink fails, then verify cleanup after unlock.
+    const cursorPath = path.join(cursorDir, "cur-1.json");
+    const origUnlink = fs.promises.unlink;
+    fs.promises.unlink = async (target) => {
+      if (String(target) === cursorPath) {
+        throw Object.assign(new Error("EBUSY: locked cursor"), { code: "EBUSY" });
+      }
+      return origUnlink.call(fs.promises, target);
+    };
+    try {
+      await assert.rejects(() => store.deleteCursorAsync(id, "cur-1"), /EBUSY/u);
+    } finally {
+      fs.promises.unlink = origUnlink;
+    }
+    // Invalidated cursor cannot be loaded, and its chunk/attachment are already unreferenced.
+    await assert.rejects(() => store.loadCursorAsync(id, "cur-1"), { code: "ENOENT" });
+    assert.deepEqual(fs.readdirSync(chunkDir).filter((n) => n.endsWith(".json")), []);
+
+    // Lock one attachment file while removing both attachments from the session.
+    const hashes = fs.readdirSync(attachDir).filter((name) => /^[a-f0-9]{64}$/u.test(name)).sort();
+    assert.equal(hashes.length, 2);
+    const [lockedHash, unlockedHash] = hashes;
+    fs.promises.unlink = async (target) => {
+      if (String(target) === path.join(attachDir, lockedHash)) {
+        throw Object.assign(new Error("EBUSY: locked attachment"), { code: "EBUSY" });
+      }
+      return origUnlink.call(fs.promises, target);
+    };
+    try {
+      const loaded = await store.loadAsync(id);
+      await store.saveAsync({ ...loaded, messages: [], updatedAt: "2026-01-01T00:00:10.000Z" });
+    } finally {
+      fs.promises.unlink = origUnlink;
+    }
+
+    // Even though lockedHash failed to unlink, unlockedHash, both crashed rewind .tmp files, and the unlocked cur-1.json + marker were cleaned up.
+    assert.equal(fs.existsSync(path.join(attachDir, lockedHash)), true);
+    assert.equal(fs.existsSync(path.join(attachDir, unlockedHash)), false);
+    assert.equal(fs.existsSync(staleCursorTmp), false);
+    assert.equal(fs.existsSync(staleChunkTmp), false);
+    assert.equal(fs.existsSync(cursorPath), false);
+    assert.equal(fs.existsSync(`${cursorPath}.deleted`), false);
   } finally {
     removeDir(dataDir);
   }

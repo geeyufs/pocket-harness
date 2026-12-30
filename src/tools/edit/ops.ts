@@ -629,7 +629,11 @@ export async function prepareFileDeletion(args: Record<string, unknown>, context
       ? {}
       : {
           commitWithCheckpoint: (record) =>
-            context.deletionProtection!.protect(groups, (entry) => verifyDeleteEntry(workspace, entry), () => record(commit)),
+            context.deletionProtection!.protect(
+              groups,
+              (entry) => verifyDeleteEntry(workspace, entry),
+              (options) => (options?.bypassCheckpoint ? commit() : record(commit)),
+            ),
         }),
   };
 }

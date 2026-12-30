@@ -191,6 +191,7 @@ export interface HarnessConfig {
   recycleBinEnabled?: boolean;
   recycleBinDays?: number;
   recycleBinMaxFileMb?: number;
+  recycleBinMaxMb?: number;
   instructions?: string[];
   skills?: string[];
   liveInstructionUpdates?: boolean;

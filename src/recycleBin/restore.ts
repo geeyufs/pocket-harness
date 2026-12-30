@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { BYTES_PER_MB } from "../config/types.js";
+import { removeTree } from "../fsCleanup.js";
 import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { canonicalizeForContainment, pathIsWithinRoot } from "../workspace.js";
 import { sameEntry } from "./deletion.js";
-import { copyItem, isGitPath, statIfPresent, type BinBatch, type BinCapture, type BinContext, type BinItem, type RecycleBin } from "./store.js";
+import { copyItem, isGitPath, statIfPresent, type BinBatch, type BinCapture, type BinContext, type BinItem, type RecycleBin, type StagedEviction } from "./store.js";
 
 export interface SelectedItem {
   batch: BinBatch;
@@ -144,6 +146,7 @@ export async function restore(
   context: BinContext,
   days: number,
   assertIdle: () => Promise<void>,
+  maxTotalBytes?: number,
 ): Promise<string[]> {
   const staged: Array<{
     item: RestorePlanItem;
@@ -155,6 +158,14 @@ export async function restore(
   }> = [];
   const createdParents: string[] = [];
   const backups: BinBatch[] = [];
+  const byBatch = new Map<BinBatch, Set<string>>();
+  for (const { batch, item } of plan) {
+    const ids = byBatch.get(batch) ?? new Set<string>();
+    ids.add(item.id);
+    byBatch.set(batch, ids);
+  }
+  let eviction: StagedEviction | undefined;
+  let restoreCleanup: string | undefined;
   const notices: string[] = [];
   const verifyAll = async () => {
     for (const { item, state } of plan) {
@@ -185,7 +196,29 @@ export async function restore(
       backupsByProject.set(project, captures);
     }
     if (backupsByProject.size > 0) {
-      await bin.prune(days, Date.now(), new Set(plan.map(({ batch }) => batch.directory)));
+      const backupBytes = [...backupsByProject.values()].flat().reduce((sum, item) => sum + item.bytes, 0);
+      const restoredBytes = plan.reduce((sum, { item }) => sum + item.bytes, 0);
+      if (maxTotalBytes !== undefined && backupBytes > maxTotalBytes) {
+        const sizeMb = Number((backupBytes / BYTES_PER_MB).toFixed(2));
+        const limitMb = Number((maxTotalBytes / BYTES_PER_MB).toFixed(2));
+        throw new Error(
+          `The current items (${sizeMb} MB) exceed the Recycle Bin total size limit of ${limitMb} MB and cannot be backed up. Raise the Recycle Bin total size limit or choose Replace instead.`,
+        );
+      }
+      if (maxTotalBytes === undefined) {
+        await bin.prune(days, Date.now(), new Set(plan.map(({ batch }) => batch.directory)));
+      } else {
+        eviction = await bin.stageEviction(days, Date.now(), new Set(plan.map(({ batch }) => batch.directory)), {
+          maxTotalBytes,
+          reserveBytes: backupBytes - restoredBytes,
+        });
+        if (!eviction.canFit) {
+          const limitMb = Number((maxTotalBytes / BYTES_PER_MB).toFixed(2));
+          throw new Error(
+            `Could not free enough space within the Recycle Bin total size limit of ${limitMb} MB to back up the current items. Raise the Recycle Bin total size limit or choose Replace instead.`,
+          );
+        }
+      }
       for (const [project, captures] of backupsByProject) {
         backups.push(await bin.capture({ ...context, project }, captures, verifyAll));
       }
@@ -245,6 +278,9 @@ export async function restore(
       });
       stage.installed = true;
     }
+    if (eviction !== undefined) {
+      restoreCleanup = await bin.saveRestoreCleanup(byBatch);
+    }
   } catch (error) {
     for (const stage of staged.toReversed()) {
       const target = stage.item.item.original;
@@ -275,12 +311,13 @@ export async function restore(
           });
         }
         if (stage.installed && (await destinationState(rollback, bin)).digest !== stage.installedDigest) throw changed(target);
-        await fs.rm(stage.dir, { recursive: true, force: true });
+        await removeTree(stage.dir);
       } catch {
         notices.push(`Restore rollback needs attention at ${stage.dir}.`);
       }
     }
     for (const directory of createdParents.toReversed()) await fs.rmdir(directory).catch(() => {});
+    await eviction?.rollback();
     if (notices.length === 0) {
       for (const backup of backups) {
         await bin.removeBatch(backup.directory).catch(() => {
@@ -303,18 +340,20 @@ export async function restore(
         continue;
       }
     }
-    await fs.rm(stage.dir, { recursive: true, force: true }).catch(() => {
+    await removeTree(stage.dir).catch(() => {
       notices.push(`Temporary files from the restore remain at ${stage.dir}.`);
     });
   }
-  const byBatch = new Map<BinBatch, Set<string>>();
-  for (const { batch, item } of plan) {
-    const ids = byBatch.get(batch) ?? new Set<string>();
-    ids.add(item.id);
-    byBatch.set(batch, ids);
-  }
-  for (const [batch, ids] of byBatch) {
-    await bin.consume(batch, ids).catch(() => notices.push("Restored items could not be removed from the Recycle Bin."));
+  await eviction?.commit();
+  const notifyCleanupFailure = () => {
+    notices.push("Restored items could not be removed from the Recycle Bin.");
+  };
+  if (restoreCleanup !== undefined) {
+    await bin.finishRestoreCleanup(restoreCleanup).catch(notifyCleanupFailure);
+  } else {
+    for (const [batch, ids] of byBatch) {
+      await bin.consume(batch, ids).catch(notifyCleanupFailure);
+    }
   }
   return notices;
 }

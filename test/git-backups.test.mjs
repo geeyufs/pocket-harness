@@ -900,3 +900,101 @@ test("Git backup completion and per-project size limits retry transient Windows 
   assert.equal((await backups(run)).length, 1);
   assert.deepEqual(injected, new Set(["limit", "backup"]));
 });
+
+test("Git backup pruning cleans abandoned .writing/.pruning folders before save, skips locked backups without failing the new backup, and handles read-only folders", async (t) => {
+  const f = await fixture(t, { gitBackupRetention: 1 });
+  const run = await f.makeSession();
+  await prompt(run, "First backup");
+  const [first] = await backups(run);
+  assert.ok(first);
+
+  const commit = git(f.repo, "rev-parse", "HEAD");
+  git(f.repo, "branch", "second-branch", commit);
+  await prompt(run, "Second backup");
+  const [second] = await backups(run);
+  assert.ok(second && second !== first);
+
+  // Locate the checkout backup storage directory and seed abandoned .writing-* and .pruning-* folders.
+  const project = await findGitBackupProject(run.session.workspace, f.dataDir);
+  assert.ok(project);
+  const storageRoot = path.join(f.dataDir, "git-backups");
+  const checkoutDirName = (await fs.readdir(storageRoot)).find((name) => /^[0-9a-f]{64}$/u.test(name));
+  assert.ok(checkoutDirName);
+  const checkoutDir = path.join(storageRoot, checkoutDirName);
+  const abandonedWrite = path.join(checkoutDir, ".writing-crashed");
+  await fs.mkdir(path.join(abandonedWrite, "entry", "objects"), { recursive: true });
+  await fs.writeFile(path.join(abandonedWrite, "entry", "objects", "blob"), "partial git history");
+  const abandonedPrune = path.join(checkoutDir, ".pruning-interrupted");
+  await fs.mkdir(abandonedPrune, { recursive: true });
+  await fs.writeFile(path.join(abandonedPrune, "leftover"), "partial delete");
+
+  // Save directly (without calling prune) and verify abandoned folders are cleaned before save creates a new backup.
+  git(f.repo, "branch", "pre-save-clean-branch", commit);
+  await project.withLock([undefined], new AbortController().signal, async () => {
+    await project.save(undefined, new AbortController().signal, { limitBytes: 100 * 1_000_000 });
+  });
+  await assert.rejects(fs.access(abandonedWrite), { code: "ENOENT" });
+  await assert.rejects(fs.access(abandonedPrune), { code: "ENOENT" });
+
+  // Raise retention to 2 and create a third backup so we have two old backups to prune later.
+  run.session.config.gitBackupRetention = 2;
+  git(f.repo, "branch", "third-branch", commit);
+  await prompt(run, "Third backup");
+  const afterThird = await backups(run);
+  assert.equal(afterThird.length, 2);
+  const [third, older] = afterThird;
+
+  // Lower retention back to 1, plant another abandoned folder, make `third` read-only on POSIX (or simulate EACCES on Windows),
+  // and lock `older` during prune rename.
+  run.session.config.gitBackupRetention = 1;
+  const abandoned2 = path.join(checkoutDir, ".writing-crashed-2");
+  await fs.mkdir(abandoned2, { recursive: true });
+  await fs.writeFile(path.join(abandoned2, "partial"), "leftover");
+  if (process.platform !== "win32") {
+    await fs.chmod(path.join(checkoutDir, third, "entry"), 0o555);
+  }
+
+  const origRename = nativeFs.rename;
+  const origRm = nativeFs.rm;
+  const origChmod = nativeFs.chmod;
+  let chmodCalledOnPruned = false;
+  let eaccesInjected = false;
+  let thirdStagingPath;
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    const src = String(from);
+    if (src.endsWith(older)) {
+      throw Object.assign(new Error("Simulated persistent lock on older backup"), { code: "EBUSY" });
+    }
+    if (src.endsWith(third)) {
+      thirdStagingPath = String(to);
+    }
+    return origRename.call(nativeFs, from, to);
+  });
+  if (process.platform === "win32") {
+    t.mock.method(nativeFs, "rm", async (target, options) => {
+      if (thirdStagingPath && String(target) === thirdStagingPath && !eaccesInjected) {
+        eaccesInjected = true;
+        throw Object.assign(new Error("Simulated EACCES on read-only folder"), { code: "EACCES" });
+      }
+      return origRm.call(nativeFs, target, options);
+    });
+    t.mock.method(nativeFs, "chmod", async (target, mode) => {
+      if (thirdStagingPath && String(target).startsWith(thirdStagingPath)) chmodCalledOnPruned = true;
+      return origChmod.call(nativeFs, target, mode);
+    });
+  }
+
+  git(f.repo, "branch", "fourth-branch", commit);
+  const host = makeHost();
+  const reply = await prompt(run, "Fourth backup", host);
+  // Must NOT report that the new backup failed when only pruning an old locked folder failed.
+  assert.doesNotMatch(reply, /Git backup could not be completed/u);
+  if (process.platform === "win32") {
+    assert.equal(eaccesInjected, true);
+    assert.equal(chmodCalledOnPruned, true);
+  }
+  // The abandoned folder and `third` were cleaned up even though `older` stayed locked.
+  await assert.rejects(fs.access(abandoned2), { code: "ENOENT" });
+  const remaining = await backups(run);
+  assert.ok(remaining.length === 2 && remaining.includes(older) && !remaining.includes(third));
+});

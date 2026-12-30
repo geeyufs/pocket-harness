@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
+import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { throwIfAborted } from "../abort.js";
 import { MAX_GIT_BACKUP_MB } from "../config/types.js";
 import { acquireBakeryLock } from "../fileLock.js";
+import { isTransientWindowsLockError, removeTree } from "../fsCleanup.js";
 import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { canonicalizeForContainment, pathIsWithinRoot, type Workspace } from "../workspace.js";
 import { GIT_BACKUP_ID } from "./id.js";
@@ -254,7 +255,8 @@ export class GitBackupProject {
             backup.hasShared !== ((await statIfPresent(path.join(folder, "shared")))?.isDirectory() === true)) continue;
         backups.push(backup);
       } catch (error) {
-        if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (error instanceof SyntaxError || code === "ENOENT" || isTransientWindowsLockError(error)) continue;
         throw error;
       }
     }
@@ -278,10 +280,61 @@ export class GitBackupProject {
     return result;
   }
 
+  private async cleanAbandonedCheckout(directory: string, minAgeMs: number): Promise<void> {
+    if (!samePath(directory, canonicalizeForContainment(directory))) return;
+    if (!(await statIfPresent(directory))?.isDirectory()) return;
+    let entries;
+    try {
+      entries = await fs.readdir(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    for (const entry of entries) {
+      const isAbandonedDir = entry.isDirectory() && (entry.name.startsWith(".writing-") || entry.name.startsWith(".pruning-"));
+      const isAbandonedWorktree = entry.isFile() && entry.name.startsWith(".worktree-");
+      if (!isAbandonedDir && !isAbandonedWorktree) continue;
+      const fullPath = path.join(directory, entry.name);
+      try {
+        if (minAgeMs > 0) {
+          const stat = await statIfPresent(fullPath);
+          if (stat === undefined) continue;
+          const mtimeMs = Number(stat.mtimeNs / 1_000_000n);
+          if (now - mtimeMs < minAgeMs) continue;
+        }
+        await removeTree(fullPath);
+      } catch {
+        // Skip locked abandoned entries and retry on the next cleanup pass.
+      }
+    }
+  }
+
+  private async cleanAbandonedRepository(linked: LinkedLayout | undefined): Promise<void> {
+    await this.cleanAbandonedCheckout(this.directory, 0);
+    const members = this.checkouts(linked);
+    if ((await statIfPresent(members))?.isDirectory()) {
+      for (const checkout of await fs.readdir(members).catch(() => [])) {
+        if (!PATH_ID.test(checkout)) continue;
+        const checkoutDir = path.join(this.storage, checkout);
+        if (samePath(checkoutDir, this.directory)) continue;
+        await this.cleanAbandonedCheckout(checkoutDir, 60_000);
+      }
+    }
+  }
+
   async prune(retention: number, current: GitBackup): Promise<void> {
+    await this.cleanAbandonedRepository(current.linked);
     const others = (await this.listRepository(current.linked)).filter((backup) => backup.id !== current.id);
     for (const backup of others.sort(newestFirst).slice(retention - 1)) {
-      await fs.rm(this.backupDirectory(backup), { recursive: true, force: true });
+      const target = this.backupDirectory(backup);
+      if (!samePath(target, canonicalizeForContainment(target))) continue;
+      const staging = path.join(path.dirname(target), `.pruning-${randomUUID()}`);
+      try {
+        await fs.rename(target, staging);
+        await removeTree(staging);
+      } catch {
+        // Skip locked backups so remaining expired backups can still be pruned.
+      }
     }
   }
 
@@ -406,6 +459,7 @@ export class GitBackupProject {
     if (linked !== undefined && sharedStat !== undefined) sources.push(["shared", linked.common]);
     if (sources.length === 0) return undefined;
 
+    await this.cleanAbandonedRepository(linked);
     const existingBackups = await this.listCheckout(this.directory);
     const matchesLayout = (item: GitBackup | undefined): item is GitBackup =>
       item !== undefined && item.linked?.common === linked?.common && item.linked?.admin === linked?.admin;
@@ -466,7 +520,7 @@ export class GitBackupProject {
       }
       if (copyDigest !== captured.digest && usedReuse &&
           (await inventory(sources, signal, { locks: "ignore" })).state === captured.state) {
-        for (const [, target] of copies) await fs.rm(target, { recursive: true, force: true });
+        for (const [, target] of copies) await removeTree(target);
         copies = await stageCopies(false);
         copyDigest = (await inventory(copies, signal, { content: true })).digest;
       }
@@ -491,7 +545,7 @@ export class GitBackupProject {
       await renameWithWindowsRetry(temporary, this.backupDirectory(backup), { signal });
       return backup;
     } finally {
-      await fs.rm(temporary, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }).catch(() => {});
+      await removeTree(temporary).catch(() => {});
     }
   }
 
@@ -642,7 +696,7 @@ export class GitBackupProject {
       for (const item of staged) {
         if (preserved.includes(item.directory)) continue;
         try {
-          await fs.rm(item.directory, { recursive: true, force: true });
+          await removeTree(item.directory);
         } catch {
           preserved.push(item.directory);
         }

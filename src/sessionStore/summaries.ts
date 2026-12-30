@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { rmdirIfEmpty } from "../fsCleanup.js";
 import { retryWhileLockedAsync, rewriteJournalAtomicAsync, syncParentDirAsync, truncateFileAsync } from "./io.js";
 import { applyJournalRecord, computeFingerprints } from "./journal.js";
 import { type ArrayFingerprints, MAX_SNAPSHOT_CACHE_SESSIONS, SESSION_ID_PATTERN, SessionNotFoundError, type SessionSummary, SNAPSHOT_GENERATION_KEY, type StoredSession } from "./types.js";
@@ -403,8 +404,16 @@ export class SessionStoreSummaries {
     if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
     const directory = path.join(this.rt.subagentIndexDir, parentId);
     const marker = path.join(directory, id);
-    await fs.promises.mkdir(directory, { recursive: true });
-    await fs.promises.writeFile(marker, "", { flag: "a", mode: 0o600 });
+    for (let attempt = 0; ; attempt++) {
+      await fs.promises.mkdir(directory, { recursive: true });
+      try {
+        await fs.promises.writeFile(marker, "", { flag: "a", mode: 0o600 });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && attempt < 2) continue;
+        throw error;
+      }
+    }
     if (this.rt.snapshotFsync) {
       await syncParentDirAsync(marker);
       await syncParentDirAsync(directory);
@@ -412,10 +421,16 @@ export class SessionStoreSummaries {
     }
   }
 
+  async removeEmptySubagentIndexDirAsync(parentId: string | undefined): Promise<void> {
+    if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
+    await rmdirIfEmpty(path.join(this.rt.subagentIndexDir, parentId)).catch(() => {});
+  }
+
   async removeSubagentIndexEntryAsync(parentId: string | undefined, id: string): Promise<void> {
     if (parentId === undefined || !SESSION_ID_PATTERN.test(parentId)) return;
     // Lookups also verify ownership, so a failed cleanup can only leave an unused marker.
-    await fs.promises.unlink(path.join(this.rt.subagentIndexDir, parentId, id)).catch(() => {});
+    await retryWhileLockedAsync(() => fs.promises.unlink(path.join(this.rt.subagentIndexDir, parentId, id))).catch(() => {});
+    await this.removeEmptySubagentIndexDirAsync(parentId);
   }
 
   async readSubagentIndexGroupAsync(group: string): Promise<string[]> {
@@ -445,6 +460,9 @@ export class SessionStoreSummaries {
       if (!retainedIds.has(child.id)) {
         await this.rt.mutations.deleteAsync(child.id);
       }
+    }
+    if (retainedIds.size === 0) {
+      await this.removeEmptySubagentIndexDirAsync(parentId);
     }
   }
 }

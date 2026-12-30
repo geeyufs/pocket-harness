@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ensureDirDurableAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
+import { ensureDirDurableAsync, retryWhileLockedAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
 import { ARRAY_FIELDS, type CursorManifest } from "./types.js";
 import { parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
@@ -22,6 +22,10 @@ export class SessionStoreCursors {
   async loadCursorAsync(id: string, cursorId: string): Promise<unknown> {
     const target = this.rt.paths.cursorPath(id, cursorId);
     return await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
+      const invalidated = await fs.promises.access(`${target}.deleted`).then(() => true, () => false);
+      if (invalidated) {
+        throw Object.assign(new Error(`Cursor checkpoint ${cursorId} was deleted.`), { code: "ENOENT" });
+      }
       const raw: unknown = JSON.parse(await fs.promises.readFile(target, "utf8"));
       const manifest = parseCursorManifest(raw);
       const checkpoint = { ...manifest.data };
@@ -88,6 +92,21 @@ export class SessionStoreCursors {
         if (this.rt.snapshotFsync && lastChunkPath !== undefined) {
           await syncParentDirAsync(lastChunkPath);
         }
+        const marker = `${target}.deleted`;
+        const hadDeletedMarker = await fs.promises.access(marker).then(() => true, () => false);
+        if (hadDeletedMarker) {
+          // Remove the old invalidated checkpoint before clearing its tombstone so a failed write cannot resurrect it.
+          try {
+            await retryWhileLockedAsync(() => fs.promises.unlink(target));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          try {
+            await retryWhileLockedAsync(() => fs.promises.unlink(marker));
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+        }
         const persisted: CursorManifest = { __pocketHarnessCursor: 1, data, arrays };
         await writeSnapshotAtomicAsync(target, JSON.stringify(persisted), this.rt.snapshotFsync, false, 0o600);
         if (this.rt.snapshotFsync) {
@@ -128,10 +147,25 @@ export class SessionStoreCursors {
 
   async deleteCursorAsync(id: string, cursorId: string): Promise<void> {
     const target = this.rt.paths.cursorPath(id, cursorId);
+    const marker = `${target}.deleted`;
     await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
-      try { await fs.promises.unlink(target); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      let unlinkError: unknown;
+      try {
+        await retryWhileLockedAsync(() => fs.promises.unlink(target));
+        await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          unlinkError = error;
+          await fs.promises.writeFile(marker, "", { mode: 0o600 }).catch(() => {});
+        } else {
+          await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
+        }
+      }
       this.rt.cursorReferences.delete(target);
+      if (unlinkError !== undefined) {
+        await this.rt.attachments.pruneAttachmentsAsync(id).catch(() => {});
+        throw unlinkError;
+      }
       await this.rt.attachments.pruneAttachmentsAsync(id);
     }));
   }

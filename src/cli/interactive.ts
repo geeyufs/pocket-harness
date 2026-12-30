@@ -234,8 +234,9 @@ export async function runOneShot(
 export async function runInteractive(loaded: LoadedConfig, options: CliOptions): Promise<void> {
   await assertConfigured(loaded.config, loaded.issues);
   const runtime = await loadRuntimeModules();
-  const core = createCore(loaded, runtime, options.fullAccess, () => [session]);
-  let session: AgentSession =
+  let session: AgentSession;
+  const core = createCore(loaded, runtime, options.fullAccess, () => session === undefined ? [] : [session]);
+  session =
     options.resume === undefined
       ? await core.newSession(options.cwd)
       : await loadSessionForCli(core, options.resume, options.cwd, options.cwdExplicit, core.config.fullAccess === true);

@@ -394,6 +394,7 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
         { key: "recycleBinEnabled", label: "Enable Recycle Bin", type: "boolean", defaultVal: true },
         { key: "recycleBinDays", label: "Days to Keep", type: "number", step: 1, min: 1, max: 30, placeholder: "1", help: "Applies to all items in the shared Recycle Bin." },
         { key: "recycleBinMaxFileMb", label: "Maximum Size per File", type: "number", step: "any", min: 0, placeholder: "Unlimited", help: "In MB. Leave blank for unlimited." },
+        { key: "recycleBinMaxMb", label: "Maximum Total Size", type: "number", step: "any", min: 0, placeholder: "Unlimited", help: "In MB. Oldest recycled items are removed automatically to stay within this limit. Leave blank for unlimited." },
       ],
     },
     {

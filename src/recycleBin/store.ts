@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
+import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { acquireBakeryLock } from "../fileLock.js";
+import { removeTree, rmdirIfEmpty } from "../fsCleanup.js";
 import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { canonicalizeForContainment, pathIsWithinRoot } from "../workspace.js";
 
@@ -87,9 +88,12 @@ export function binPath(dataDir: string): string {
 const records = ".items.json";
 const sourceList = "source";
 const consumePrefix = ".consuming-";
+const evictingPrefix = ".evicting-";
 const consumePayloads = "payloads";
 const batchFolderPattern = /^\d{2}-\d{2}-\d{2}\.\d{3} \([0-9a-f-]{36}\)$/u;
 const abandonedFolderPattern = /^\.(?:writing-[a-z0-9]{6}|pruning-[0-9a-f-]{36})$/iu;
+const restoreCleanupPattern = /^\.restored-[0-9a-f-]{36}$/u;
+const restoreCleanupSchema = z.array(z.object({ directory: absolutePath, ids: z.array(z.uuid()).min(1) }));
 
 async function readTrackingRecord(directory: string): Promise<BatchRecord | undefined> {
   try {
@@ -135,6 +139,67 @@ async function directories(parent: string): Promise<string[]> {
   }
 }
 
+function parseDamagedFolderTimestamp(directory: string): number | undefined {
+  const timestamp = path.basename(directory);
+  const date = path.basename(path.dirname(path.dirname(directory)));
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(date);
+  const timeMatch = /^(\d{2})-(\d{2})-(\d{2})\.(\d{3}) \(/u.exec(timestamp);
+  if (dateMatch === null || timeMatch === null) return undefined;
+  const parsed = new Date(
+    Number(dateMatch[1]),
+    Number(dateMatch[2]) - 1,
+    Number(dateMatch[3]),
+    Number(timeMatch[1]),
+    Number(timeMatch[2]),
+    Number(timeMatch[3]),
+    Number(timeMatch[4]),
+  ).getTime();
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+async function damagedBatchTimestamp(directory: string): Promise<number> {
+  const record = await readTrackingRecord(directory);
+  if (record !== undefined) {
+    const parsed = Date.parse(record.at);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const fromPath = parseDamagedFolderTimestamp(directory);
+  if (fromPath !== undefined) return fromPath;
+  const stat = await statIfPresent(directory).catch(() => undefined);
+  return stat === undefined ? 0 : Number(stat.mtimeNs / 1_000_000n);
+}
+
+async function measureDirectoryBytes(directory: string): Promise<number> {
+  let total = 0;
+  const visit = async (target: string): Promise<void> => {
+    const stat = await statIfPresent(target).catch(() => undefined);
+    if (stat === undefined || stat.isSymbolicLink()) return;
+    if (stat.isFile()) {
+      total += Number(stat.size);
+      return;
+    }
+    if (!stat.isDirectory()) return;
+    let names: string[];
+    try {
+      names = await fs.readdir(target);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      await visit(path.join(target, name));
+    }
+  };
+  await visit(directory);
+  return total;
+}
+
+export interface StagedEviction {
+  readonly canFit: boolean;
+  readonly remainingBytes: number;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+}
+
 export class RecycleBin {
   readonly root: string;
 
@@ -161,6 +226,16 @@ export class RecycleBin {
     });
     try {
       await this.recoverInterruptedConsumes();
+      await this.recoverInterruptedEvictions();
+      for (const name of await directories(this.root)) {
+        if (restoreCleanupPattern.test(name)) {
+          await this.finishRestoreCleanup(path.join(this.root, name)).catch(() => {});
+        } else if (/^\.restore-writing-[a-z0-9]{6}$/iu.test(name)) {
+          const temporary = path.join(this.root, name);
+          this.assertManagedPath(temporary);
+          await removeTree(temporary).catch(() => {});
+        }
+      }
       return await action();
     } finally {
       release();
@@ -203,41 +278,269 @@ export class RecycleBin {
   }
 
   // Call with the bin lock held so a hidden batch never belongs to an operation still in progress.
-  async prune(days: number, now = Date.now(), protectedBatches: ReadonlySet<string> = new Set()): Promise<void> {
+  async prune(
+    days: number,
+    now = Date.now(),
+    protectedBatches: ReadonlySet<string> = new Set(),
+    options?: { maxTotalBytes?: number; reserveBytes?: number },
+  ): Promise<{ remainingBytes: number }> {
+    let lockedHiddenBytes = 0;
+    const activeConsumes = new Set<string>();
     for await (const { threadDir } of this.threadDirectories()) {
       for (const name of await directories(threadDir)) {
+        if (name.startsWith(consumePrefix)) {
+          activeConsumes.add(path.join(threadDir, name.slice(consumePrefix.length)));
+          if (options?.maxTotalBytes !== undefined) {
+            lockedHiddenBytes += await measureDirectoryBytes(path.join(threadDir, name));
+          }
+          continue;
+        }
+        if (name.startsWith(evictingPrefix)) {
+          if (options?.maxTotalBytes !== undefined) {
+            lockedHiddenBytes += await measureDirectoryBytes(path.join(threadDir, name));
+          }
+          continue;
+        }
         if (!abandonedFolderPattern.test(name)) continue;
-        await this.removeBatch(path.join(threadDir, name)).catch(() => {
+        const hiddenDir = path.join(threadDir, name);
+        try {
+          await this.removeBatch(hiddenDir);
+        } catch {
           // Retry on the next cleanup pass if a file is still locked.
-        });
+          if (options?.maxTotalBytes !== undefined) {
+            lockedHiddenBytes += await measureDirectoryBytes(hiddenDir);
+          }
+        }
+      }
+    }
+    const pruneEntry = async (
+      directory: string,
+    ): Promise<{ status: "removed" } | { status: "staged_locked"; staging: string } | { status: "locked" }> => {
+      const staging = path.join(path.dirname(directory), `.pruning-${randomUUID()}`);
+      let renamed = false;
+      try {
+        // Keep partially removed batches out of the listing, and retry their cleanup later.
+        this.assertManagedPath(directory);
+        await fs.rename(directory, staging);
+        renamed = true;
+        await this.removeBatch(staging);
+        return { status: "removed" };
+      } catch {
+        // A locked or inaccessible batch must not block other batches or new captures.
+        return renamed ? { status: "staged_locked", staging } : { status: "locked" };
+      }
+    };
+    const cutoff = now - days * 86_400_000;
+    const { batches, damaged } = await this.scan();
+    const survivingBatches: Array<{ batch: BinBatch; locked: boolean }> = [];
+    for (const batch of batches) {
+      if (!protectedBatches.has(batch.directory) && (Date.parse(batch.at) <= cutoff || batch.items.length === 0)) {
+        const outcome = await pruneEntry(batch.directory);
+        if (outcome.status === "removed") continue;
+        if (outcome.status === "staged_locked") {
+          lockedHiddenBytes += batch.items.reduce((sum, item) => sum + item.bytes, 0);
+          continue;
+        }
+        survivingBatches.push({ batch, locked: true });
+        continue;
+      }
+      survivingBatches.push({ batch, locked: false });
+    }
+    const survivingDamaged: Array<{ directory: string; at: number; locked: boolean }> = [];
+    for (const directory of damaged) {
+      const at = await damagedBatchTimestamp(directory);
+      if (activeConsumes.has(directory)) {
+        survivingDamaged.push({ directory, at, locked: true });
+        continue;
+      }
+      if (!protectedBatches.has(directory) && at <= cutoff) {
+        const outcome = await pruneEntry(directory);
+        if (outcome.status === "removed") continue;
+        if (outcome.status === "staged_locked") {
+          if (options?.maxTotalBytes !== undefined) {
+            lockedHiddenBytes += await measureDirectoryBytes(outcome.staging);
+          }
+          continue;
+        }
+        survivingDamaged.push({ directory, at, locked: true });
+        continue;
+      }
+      survivingDamaged.push({ directory, at, locked: false });
+    }
+    let totalBytes = lockedHiddenBytes;
+    const candidates: Array<{ directory: string; at: number; bytes: number }> = [];
+    for (const { batch, locked } of survivingBatches) {
+      const bytes = batch.items.reduce((sum, item) => sum + item.bytes, 0);
+      totalBytes += bytes;
+      if (!locked && !protectedBatches.has(batch.directory)) {
+        const parsed = Date.parse(batch.at);
+        candidates.push({ directory: batch.directory, at: Number.isFinite(parsed) ? parsed : 0, bytes });
+      }
+    }
+    for (const entry of survivingDamaged) {
+      const bytes = options?.maxTotalBytes !== undefined ? await measureDirectoryBytes(entry.directory) : 0;
+      totalBytes += bytes;
+      if (!entry.locked && !protectedBatches.has(entry.directory)) {
+        candidates.push({ directory: entry.directory, at: entry.at, bytes });
+      }
+    }
+    // A locked restore may still have a duplicate payload. Retry its specific cleanup
+    // before permanently evicting other batches to make room for that duplicate.
+    if (options?.maxTotalBytes !== undefined && !(await directories(this.root)).some((name) => restoreCleanupPattern.test(name))) {
+      const budget = Math.max(0, options.maxTotalBytes - (options.reserveBytes ?? 0));
+      if (totalBytes > budget) {
+        candidates.sort((a, b) => a.at - b.at || a.directory.localeCompare(b.directory));
+        for (const candidate of candidates) {
+          if (totalBytes <= budget) break;
+          if ((await pruneEntry(candidate.directory)).status === "removed") {
+            totalBytes -= candidate.bytes;
+          }
+        }
+      }
+    }
+    return { remainingBytes: totalBytes };
+  }
+
+  // Two-phase eviction for operations that must not lose older batches if capture or commit fails.
+  async stageEviction(
+    days: number,
+    now = Date.now(),
+    protectedBatches: ReadonlySet<string> = new Set(),
+    options: { maxTotalBytes: number; reserveBytes?: number },
+  ): Promise<StagedEviction> {
+    let lockedHiddenBytes = 0;
+    const activeConsumes = new Set<string>();
+    for await (const { threadDir } of this.threadDirectories()) {
+      for (const name of await directories(threadDir)) {
+        if (name.startsWith(consumePrefix)) {
+          activeConsumes.add(path.join(threadDir, name.slice(consumePrefix.length)));
+          lockedHiddenBytes += await measureDirectoryBytes(path.join(threadDir, name));
+          continue;
+        }
+        if (name.startsWith(evictingPrefix)) {
+          lockedHiddenBytes += await measureDirectoryBytes(path.join(threadDir, name));
+          continue;
+        }
+        if (!abandonedFolderPattern.test(name)) continue;
+        const hiddenDir = path.join(threadDir, name);
+        try {
+          await this.removeBatch(hiddenDir);
+        } catch {
+          lockedHiddenBytes += await measureDirectoryBytes(hiddenDir);
+        }
       }
     }
     const cutoff = now - days * 86_400_000;
-    for (const batch of await this.list()) {
-      if (protectedBatches.has(batch.directory)) continue;
-      if (Date.parse(batch.at) > cutoff && batch.items.length !== 0) continue;
-      const staging = path.join(path.dirname(batch.directory), `.pruning-${randomUUID()}`);
-      try {
-        // Keep partially removed batches out of the listing, and retry their cleanup later.
-        this.assertManagedPath(batch.directory);
-        await fs.rename(batch.directory, staging);
-        await this.removeBatch(staging);
-      } catch {
-        // A locked or inaccessible batch must not block other batches or new captures.
+    const { batches, damaged } = await this.scan();
+    let totalBytes = lockedHiddenBytes;
+    const candidates: Array<{ directory: string; at: number; bytes: number }> = [];
+    for (const batch of batches) {
+      const bytes = batch.items.reduce((sum, item) => sum + item.bytes, 0);
+      totalBytes += bytes;
+      if (!protectedBatches.has(batch.directory)) {
+        const parsed = Date.parse(batch.at);
+        const expired = parsed <= cutoff || batch.items.length === 0;
+        candidates.push({ directory: batch.directory, at: expired ? -1 : (Number.isFinite(parsed) ? parsed : 0), bytes });
+      }
+    }
+    for (const directory of damaged) {
+      const at = await damagedBatchTimestamp(directory);
+      const bytes = await measureDirectoryBytes(directory);
+      totalBytes += bytes;
+      if (!protectedBatches.has(directory) && !activeConsumes.has(directory)) {
+        candidates.push({ directory, at: at <= cutoff ? -1 : at, bytes });
+      }
+    }
+    const budget = Math.max(0, options.maxTotalBytes - (options.reserveBytes ?? 0));
+    const staged: Array<{ original: string; staging: string; bytes: number }> = [];
+    let projectedBytes = totalBytes;
+    if (projectedBytes > budget) {
+      candidates.sort((a, b) => a.at - b.at || a.directory.localeCompare(b.directory));
+      for (const candidate of candidates) {
+        if (projectedBytes <= budget) break;
+        const staging = path.join(path.dirname(candidate.directory), `${evictingPrefix}${path.basename(candidate.directory)}`);
+        try {
+          this.assertManagedPath(candidate.directory);
+          await fs.rename(candidate.directory, staging);
+          staged.push({ original: candidate.directory, staging, bytes: candidate.bytes });
+          projectedBytes -= candidate.bytes;
+        } catch {
+          // Locked candidate cannot be evicted; try the next oldest.
+        }
+      }
+    }
+    const rollback = async (): Promise<void> => {
+      const remaining: Array<{ original: string; staging: string; bytes: number }> = [];
+      for (const item of staged.toReversed()) {
+        try {
+          await renameWithWindowsRetry(item.staging, item.original);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            // Leave under .evicting-* so recoverInterruptedEvictions restores it when the lock clears.
+            remaining.push(item);
+          }
+        }
+      }
+      staged.length = 0;
+      staged.push(...remaining.toReversed());
+    };
+    if (projectedBytes > budget) {
+      await rollback();
+      return { canFit: false, remainingBytes: totalBytes, commit: async () => {}, rollback: async () => {} };
+    }
+    return {
+      canFit: true,
+      remainingBytes: projectedBytes,
+      commit: async () => {
+        for (const item of staged) {
+          const pruning = path.join(path.dirname(item.staging), `.pruning-${randomUUID()}`);
+          try {
+            await renameWithWindowsRetry(item.staging, pruning);
+            await this.removeBatch(pruning);
+          } catch {
+            // Committed items remain under .pruning-* (or .evicting-* if rename failed) for later recovery/cleanup.
+          }
+        }
+        staged.length = 0;
+      },
+      rollback,
+    };
+  }
+
+  async removePendingStaging(): Promise<void> {
+    for await (const { threadDir } of this.threadDirectories()) {
+      for (const name of await directories(threadDir)) {
+        if (!name.startsWith(evictingPrefix) && !name.startsWith(consumePrefix)) continue;
+        await this.removeBatch(path.join(threadDir, name));
       }
     }
   }
 
   async removeBatch(directory: string): Promise<void> {
     this.assertManagedPath(directory);
-    await fs.rm(directory, { recursive: true, force: true });
+    await removeTree(directory);
     const thread = path.dirname(directory);
     for (const folder of [thread, path.dirname(thread)]) {
-      try {
-        await fs.rmdir(folder);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+      await rmdirIfEmpty(folder);
+    }
+  }
+
+  private async recoverInterruptedEvictions(): Promise<void> {
+    for await (const { threadDir } of this.threadDirectories()) {
+      for (const name of await directories(threadDir)) {
+        if (!name.startsWith(evictingPrefix)) continue;
+        const batchName = name.slice(evictingPrefix.length);
+        if (!batchFolderPattern.test(batchName)) continue;
+        const staging = path.join(threadDir, name);
+        const original = path.join(threadDir, batchName);
+        try {
+          this.assertManagedPath(staging);
+          this.assertManagedPath(original);
+          if (await statIfPresent(original)) continue;
+          await renameWithWindowsRetry(staging, original);
+        } catch {
+          // Preserve under .evicting-* until the lock clears so it is never deleted as .pruning-*.
+        }
       }
     }
   }
@@ -289,10 +592,69 @@ export class RecycleBin {
       await fs.writeFile(stagedSource, sourceText(record), { flag: "wx", mode: 0o600 });
       await renameWithWindowsRetry(stagedSource, path.join(directory, sourceList));
     }
-    await fs.rm(staging, { recursive: true, force: true });
+    await removeTree(staging);
   }
 
-  async consume(batch: BinBatch, ids: ReadonlySet<string>): Promise<number> {
+  async saveRestoreCleanup(byBatch: ReadonlyMap<BinBatch, ReadonlySet<string>>): Promise<string> {
+    const staging = await fs.mkdtemp(path.join(this.root, ".restore-writing-"));
+    const directory = path.join(this.root, ".restored-" + randomUUID());
+    try {
+      const entries = [...byBatch].map(([batch, ids]) => ({ directory: batch.directory, ids: [...ids] }));
+      await fs.writeFile(path.join(staging, records), JSON.stringify(entries), { flag: "wx", mode: 0o600 });
+      await renameWithWindowsRetry(staging, directory);
+      return directory;
+    } finally {
+      await removeTree(staging).catch(() => {});
+    }
+  }
+
+  async finishRestoreCleanup(cleanup: string): Promise<void> {
+    this.assertManagedPath(cleanup);
+    const record = path.join(cleanup, records);
+    this.assertManagedPath(record);
+    if (!await statIfPresent(record)) {
+      await removeTree(cleanup);
+      return;
+    }
+    const entries = restoreCleanupSchema.parse(JSON.parse(await fs.readFile(record, "utf8")));
+    let pending = false;
+    for (const { directory, ids } of entries) {
+      try {
+        const [date, thread, batch, extra] = path.relative(this.root, directory).split(path.sep);
+        if (!date || !/^\d{4}-\d{2}-\d{2}$/u.test(date) || !thread || thread.startsWith(".") ||
+            !batch || !batchFolderPattern.test(batch) || extra !== undefined) {
+          throw new Error("Invalid Recycle Bin restore cleanup location.");
+        }
+        this.assertManagedPath(directory);
+        const consuming = path.join(path.dirname(directory), consumePrefix + batch);
+        if (await statIfPresent(consuming)) {
+          pending = true;
+          continue;
+        }
+        const live = await readBatchRecord(directory);
+        if (live !== undefined) {
+          const count = await this.consume({ ...live, directory }, new Set(ids), { transactional: true });
+          if (await statIfPresent(consuming)) {
+            pending = true;
+          } else if (count === live.items.length) {
+            await this.removeBatch(directory);
+          }
+        } else if (await statIfPresent(directory)) {
+          throw new Error("The batch's tracking record could not be verified.");
+        }
+      } catch {
+        pending = true;
+      }
+    }
+    if (pending) throw new Error("Restored items could not be removed from the Recycle Bin.");
+    await removeTree(cleanup);
+  }
+
+  async consume(
+    batch: BatchRecord & { directory: string },
+    ids: ReadonlySet<string>,
+    options?: { transactional?: boolean },
+  ): Promise<number> {
     const selected = batch.items.filter((item) => ids.has(item.id));
     if (selected.length === 0) return 0;
     this.assertManagedPath(batch.directory);
@@ -300,7 +662,7 @@ export class RecycleBin {
     if (live === undefined || JSON.stringify(live) !== JSON.stringify(batchSchema.parse(batch))) {
       throw new Error("The batch changed. Refresh the Recycle Bin and try again.");
     }
-    if (selected.length === batch.items.length) {
+    if (selected.length === batch.items.length && options?.transactional !== true) {
       await this.removeBatch(batch.directory);
     } else {
       const staging = path.join(path.dirname(batch.directory), consumePrefix + path.basename(batch.directory));
@@ -344,8 +706,8 @@ export class RecycleBin {
       await renameWithWindowsRetry(tempRecord, recordFile);
       await renameWithWindowsRetry(tempSource, sourceFile);
     } finally {
-      await fs.rm(tempRecord, { force: true });
-      await fs.rm(tempSource, { force: true });
+      await fs.rm(tempRecord, { force: true }).catch(() => {});
+      await fs.rm(tempSource, { force: true }).catch(() => {});
     }
   }
 
@@ -385,7 +747,7 @@ export class RecycleBin {
       });
       return { ...record, date, thread, timestamp, directory };
     } finally {
-      await fs.rm(temporary, { recursive: true, force: true });
+      await removeTree(temporary).catch(() => {});
     }
   }
 }

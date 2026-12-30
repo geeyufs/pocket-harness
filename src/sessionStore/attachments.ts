@@ -46,7 +46,15 @@ export class SessionStoreAttachments {
     const directory = this.rt.paths.turnFileDirectory(id);
     await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
       for (const expired of (await this.turnFileIds(id)).slice(TURN_FILE_HISTORY_LIMIT)) {
-        await fs.promises.unlink(path.join(directory, `${expired}.json`)).catch(() => {});
+        await retryWhileLockedAsync(() => fs.promises.unlink(path.join(directory, `${expired}.json`))).catch(() => {});
+      }
+      let entries: string[];
+      try { entries = await fs.promises.readdir(directory); }
+      catch { return; }
+      for (const name of entries) {
+        if (/\.json\.[^/\\]+\.tmp$/u.test(name)) {
+          await retryWhileLockedAsync(() => fs.promises.unlink(path.join(directory, name))).catch(() => {});
+        }
       }
     }));
   }
@@ -382,9 +390,14 @@ export class SessionStoreAttachments {
       }
       return cached;
     };
+    const deletedCursorNames = new Set<string>();
+    for (const name of cursorNames) {
+      const deletedMatch = /^(.+\.json)\.deleted$/u.exec(name);
+      if (deletedMatch !== null) deletedCursorNames.add(deletedMatch[1]!);
+    }
     const referencedChunks = new Set<string>();
     for (const name of cursorNames) {
-      if (!name.endsWith(".json")) continue;
+      if (!name.endsWith(".json") || deletedCursorNames.has(name)) continue;
       const cursor = await scanCursorFile(path.join(cursors, name), false);
       if (cursor === undefined) continue;
       for (const hash of cursor.references) referenced.add(hash);
@@ -395,9 +408,29 @@ export class SessionStoreAttachments {
       if (chunk === undefined) throw new Error("Cursor checkpoint chunk is missing.");
       for (const reference of chunk.references) referenced.add(reference);
     }
+    const unlinkBestEffort = async (file: string): Promise<boolean> => {
+      try {
+        await retryWhileLockedAsync(() => fs.promises.unlink(file));
+        return true;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    };
     for (const name of names) {
       if ((/^[a-f0-9]{64}$/u.test(name) && !referenced.has(name)) || /^\.[a-f0-9]{64}\.[a-f0-9-]+\.tmp$/u.test(name)) {
-        await fs.promises.unlink(path.join(dir, name));
+        await unlinkBestEffort(path.join(dir, name));
+      }
+    }
+    for (const name of deletedCursorNames) {
+      const cursorFile = path.join(cursors, name);
+      if (await unlinkBestEffort(cursorFile)) {
+        this.rt.cursorReferences.delete(cursorFile);
+        await unlinkBestEffort(`${cursorFile}.deleted`);
+      }
+    }
+    for (const name of cursorNames) {
+      if (/\.json\.[^/\\]+\.tmp$/u.test(name)) {
+        await unlinkBestEffort(path.join(cursors, name));
       }
     }
     let chunkNames: string[] = [];
@@ -405,10 +438,12 @@ export class SessionStoreAttachments {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     for (const name of chunkNames) {
       const match = /^([a-f0-9]{64})\.json$/u.exec(name);
-      if (match !== null && !referencedChunks.has(match[1]!)) {
+      const isStaleTemp = /^[a-f0-9]{64}\.json\.[^/\\]+\.tmp$/u.test(name);
+      if ((match !== null && !referencedChunks.has(match[1]!)) || isStaleTemp) {
         const file = path.join(this.rt.paths.cursorChunkDir(id), name);
-        await fs.promises.unlink(file);
-        this.rt.cursorReferences.delete(file);
+        if (await unlinkBestEffort(file)) {
+          this.rt.cursorReferences.delete(file);
+        }
       }
     }
   }

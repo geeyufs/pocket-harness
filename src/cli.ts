@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { APP_TITLE, VERSION } from "./version.js";
 import { parseArgs, USAGE } from "./cli/args.js";
 import { runInteractive, runOneShot, runSessions } from "./cli/interactive.js";
-import type { HarnessConfig } from "./config.js";
+import { BYTES_PER_MB, type HarnessConfig } from "./config/types.js";
 
 if (process.platform === "win32") {
   process.env.NoDefaultCurrentDirectoryInExePath = "1";
@@ -15,7 +15,8 @@ async function pruneRecycleBin(config: HarnessConfig): Promise<void> {
     if (!fs.existsSync(path.resolve(config.dataDir, "recycle-bin"))) return;
     const { RecycleBin } = await import("./recycleBin/store.js");
     const bin = new RecycleBin(config.dataDir);
-    await bin.locked(() => bin.prune(config.recycleBinDays ?? 1));
+    const maxTotalBytes = config.recycleBinMaxMb === undefined ? undefined : config.recycleBinMaxMb * BYTES_PER_MB;
+    await bin.locked(() => bin.prune(config.recycleBinDays ?? 1, Date.now(), new Set(), { maxTotalBytes }));
   } catch (error) {
     process.stderr.write(`Could not remove expired Recycle Bin items: ${error instanceof Error ? error.message : String(error)}\n`);
   }

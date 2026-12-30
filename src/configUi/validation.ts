@@ -65,6 +65,7 @@ export const ALL_CONFIG_KEYS = [
   "recycleBinEnabled",
   "recycleBinDays",
   "recycleBinMaxFileMb",
+  "recycleBinMaxMb",
   "instructions",
   "skills",
   "liveInstructionUpdates",
@@ -866,6 +867,7 @@ export function validateAndSanitizePatch(
   checkBoolean("recycleBinEnabled");
   checkNumber("recycleBinDays", { integer: true, min: 1, max: 30 });
   checkNumber("recycleBinMaxFileMb", { min: 0, max: MAX_RECYCLE_FILE_MB });
+  checkNumber("recycleBinMaxMb", { min: 0, max: MAX_RECYCLE_FILE_MB });
 
   if (errors.length === 0) {
     errors.push(

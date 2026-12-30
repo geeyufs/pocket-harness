@@ -330,7 +330,9 @@ test("Settings still validates Recycle Bin options and the browser lists and emp
   assert.equal((await save({ recycleBinDays: 1.5 })).status, 400);
   assert.equal((await save({ recycleBinMaxFileMb: -1 })).status, 400);
   assert.equal((await save({ recycleBinMaxFileMb: 1e100 })).status, 400);
-  const saved = await save({ ...initial.scopes.personal.values, recycleBinDays: 30, recycleBinEnabled: false, recycleBinMaxFileMb: null });
+  assert.equal((await save({ recycleBinMaxMb: -1 })).status, 400);
+  assert.equal((await save({ recycleBinMaxMb: 1e100 })).status, 400);
+  const saved = await save({ ...initial.scopes.personal.values, recycleBinDays: 30, recycleBinEnabled: false, recycleBinMaxFileMb: null, recycleBinMaxMb: 250 });
   assert.equal(saved.status, 200);
   assert.equal((await save({ recycleBinDays: 3 })).status, 409);
   const savedGlobal = await fetch(new URL(settings, server.url), {
@@ -340,7 +342,7 @@ test("Settings still validates Recycle Bin options and the browser lists and emp
   });
   assert.equal(savedGlobal.status, 200);
   const configState = await (await get("/api/config")).json();
-  assert.deepEqual(configState.scopes.personal.values, { model: "unrelated-model", recycleBinDays: 30, recycleBinEnabled: false });
+  assert.deepEqual(configState.scopes.personal.values, { model: "unrelated-model", recycleBinDays: 30, recycleBinEnabled: false, recycleBinMaxMb: 250 });
   assert.deepEqual(configState.scopes.project.values, { recycleBinDays: 7 });
   const route = "/api/recycle-bin?session=test";
   const { batches } = await (await get(route)).json();
@@ -531,7 +533,7 @@ test("the browser observes a background job in another Pocket Harness process", 
   assert.equal(await fs.readFile(original, "utf8"), "archive me");
 });
 
-test("damaged batches are flagged and preserved during new deletions and scoped empty", async t => {
+test("damaged batches are flagged and preserved during new deletions and scoped empty, and expire automatically after retention", async t => {
   const f = await fixture(t);
   const original = path.join(f.cwd, "note");
   const context = { session: f.session.id, project: f.cwd };
@@ -539,15 +541,21 @@ test("damaged batches are flagged and preserved during new deletions and scoped 
   const damaged = [];
   for (const badRecord of ["{", JSON.stringify({ context }), undefined]) {
     const batch = await f.bin.locked(() => f.bin.capture(context, [{ original, bytes: 15, kind: "file" }],
-      () => {}, new Date(Date.now() - 2 * 86_400_000)));
+      () => {}, new Date()));
     const record = path.join(batch.directory, ".items.json");
     if (badRecord === undefined) await fs.unlink(record);
     else await fs.writeFile(record, badRecord);
     damaged.push(batch.directory);
   }
+  // Also plant an expired damaged batch older than the 1-day retention period.
+  const expiredDamaged = await f.bin.locked(() => f.bin.capture(context, [{ original, bytes: 15, kind: "file" }],
+    () => {}, new Date(Date.now() - 2 * 86_400_000)));
+  await fs.unlink(path.join(expiredDamaged.directory, ".items.json"));
+
   f.tool("delete_file", { path: "note" });
-  await f.prompt("Delete note with damaged older batches");
+  await f.prompt("Delete note with damaged batches");
   await assert.rejects(fs.access(original), { code: "ENOENT" });
+  await assert.rejects(fs.access(expiredDamaged.directory), { code: "ENOENT" });
   const { api, page } = await openBin(f);
   assert.match(page, /recover files from these locations/u);
   const state = await (await api()).json();
@@ -621,13 +629,13 @@ test("Recycle Bin retries Windows sharing violations while saving and restoring"
   assert.deepEqual(failedMoves, new Set(["publish", "displace", "install"]));
 });
 
-test("renamed and unrecorded payloads are preserved through retention and scoped empty", async t => {
+test("renamed and unrecorded payloads are preserved within retention and scoped empty, then expired after retention", async t => {
   const f = await fixture(t);
   const original = path.join(f.cwd, "note");
   const context = { session: f.session.id, project: f.cwd };
   await fs.writeFile(original, "archived");
   const capture = () => f.bin.capture(context, [{ original, bytes: 8, kind: "file" }],
-    () => {}, new Date(Date.now() - 2 * 86_400_000));
+    () => {}, new Date());
   const [missing, extra] = await f.bin.locked(async () => [await capture(), await capture()]);
   const renamed = path.join(missing.directory, "renamed");
   const unrecorded = path.join(extra.directory, "unrecorded");
@@ -642,6 +650,9 @@ test("renamed and unrecorded payloads are preserved through retention and scoped
   assert.match(assistantText(host), /Kept 2 damaged batch/u);
   assert.equal(await fs.readFile(renamed, "utf8"), "archived");
   assert.equal(await fs.readFile(unrecorded, "utf8"), "recoverable");
+  // Once past retention, pruning removes damaged batches automatically.
+  await f.bin.locked(() => f.bin.prune(1, Date.now() + 2 * 86_400_000));
+  assert.deepEqual((await f.bin.scan()).damaged, []);
 });
 
 test("a locked expired batch does not block listings or new deletions and is retried later", async t => {
@@ -1078,4 +1089,366 @@ test("damaged crash files in the shared activity folder do not block commands, b
   child.stderr.on("data", chunk => { stderr += chunk; });
   const [code, signal] = await once(child, "exit");
   assert.equal(code, 0, `child exited with code=${code} signal=${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+});
+
+test("Recycle Bin total size limit defaults to unlimited, evicts oldest batches when configured, and prompts when a deletion exceeds the total limit or runs out of space", async t => {
+  const inherited = Object.entries(process.env).filter(([key]) => key.toUpperCase().startsWith("POCKET_HARNESS_"));
+  for (const [key] of inherited) delete process.env[key];
+  try {
+    const defaults = loadConfig({ noConfig: true }).config;
+    assert.equal(defaults.recycleBinMaxMb, undefined);
+    assert.equal(defaults.recycleBinMaxFileMb, undefined);
+  } finally {
+    Object.assign(process.env, Object.fromEntries(inherited));
+  }
+
+  // Configure a 10-byte total Recycle Bin limit (0.00001 MB).
+  const f = await fixture(t, { recycleBinMaxMb: 0.00001 });
+  const statusHost = makeHost();
+  await f.prompt("/recycle-bin status", statusHost);
+  assert.match(assistantText(statusHost), /Maximum total size is 0\.00001 MB/u);
+
+  // 1. Deleting files within the total limit evicts the oldest recycled batches automatically.
+  const first = path.join(f.cwd, "a.txt");
+  const second = path.join(f.cwd, "b.txt");
+  const third = path.join(f.cwd, "c.txt");
+  await fs.writeFile(first, "12345");
+  await fs.writeFile(second, "67890");
+  await fs.writeFile(third, "abcde");
+  f.tool("delete_file", { path: "a.txt" });
+  await f.prompt("Delete first");
+  await delay(15);
+  f.tool("delete_file", { path: "b.txt" });
+  await f.prompt("Delete second");
+  assert.equal((await f.bin.list()).length, 2);
+  await delay(15);
+  f.tool("delete_file", { path: "c.txt" });
+  await f.prompt("Delete third");
+  const afterEvict = await f.bin.list();
+  assert.equal(afterEvict.length, 2);
+  const keptNames = afterEvict.flatMap((b) => b.items.map((item) => item.name)).sort();
+  assert.deepEqual(keptNames, ["b.txt", "c.txt"]);
+
+  // 2. Deleting a file larger than the total Recycle Bin limit asks before mutating anything.
+  const huge = path.join(f.cwd, "huge.txt");
+  await fs.writeFile(huge, "0123456789abcdef"); // 16 bytes > 10-byte total limit
+  f.tool("delete_file", { path: "huge.txt" });
+  const declineHost = makeHost("cancel");
+  await f.prompt("Decline huge deletion", declineHost);
+  assert.equal(declineHost.questions.length, 1);
+  assert.match(declineHost.questions[0].request.message, /exceed the Recycle Bin total size limit/u);
+  const refusal = f.calls.at(-1).messages.at(-1).content;
+  assert.match(refusal, /The user explicitly said not to delete these items/u);
+  assert.doesNotMatch(refusal, /recycle[ -]bin/iu);
+  assert.equal(await fs.readFile(huge, "utf8"), "0123456789abcdef");
+  // Existing recycled batches were NOT evicted because the huge deletion didn't fit.
+  assert.equal((await f.bin.list()).length, 2);
+
+  // Confirming permanent deletion deletes huge.txt without adding it to the Recycle Bin.
+  f.tool("delete_file", { path: "huge.txt" });
+  const confirmHost = makeHost("delete");
+  await f.prompt("Confirm huge permanent deletion", confirmHost);
+  assert.equal(confirmHost.questions.length, 1);
+  await assert.rejects(fs.access(huge), { code: "ENOENT" });
+  assert.equal((await f.bin.list()).length, 2);
+
+  // 3. Cancelling after ENOSPC preserves both the workspace file and existing recycled batches.
+  const cancelSpaceFile = path.join(f.cwd, "cancel-space.txt");
+  await fs.writeFile(cancelSpaceFile, "hello");
+  const origCapture = RecycleBin.prototype.capture;
+  let captureFailMode = "enospc";
+  t.mock.method(RecycleBin.prototype, "capture", async function (...args) {
+    if (captureFailMode === "enospc") {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    }
+    return origCapture.apply(this, args);
+  });
+  f.tool("delete_file", { path: "cancel-space.txt" });
+  const cancelSpaceHost = makeHost("cancel");
+  await f.prompt("Cancel when Recycle Bin drive is full", cancelSpaceHost);
+  assert.equal(cancelSpaceHost.questions.length, 1);
+  assert.match(cancelSpaceHost.questions[0].request.message, /Not enough disk space/u);
+  assert.equal(await fs.readFile(cancelSpaceFile, "utf8"), "hello");
+  assert.equal((await f.bin.list()).length, 2);
+
+  // 4. Confirming permanent deletion after ENOSPC succeeds even if writing a turn checkpoint also hits ENOSPC.
+  const diskFullFile = path.join(f.cwd, "nospace.txt");
+  await fs.writeFile(diskFullFile, "hello");
+  const origSaveTurnFiles = SessionStore.prototype.saveTurnFiles;
+  let checkpointEnospcHit = false;
+  t.mock.method(SessionStore.prototype, "saveTurnFiles", async function (...args) {
+    if (captureFailMode === "enospc") {
+      checkpointEnospcHit = true;
+      throw Object.assign(new Error("ENOSPC: turn checkpoint disk full"), { code: "ENOSPC" });
+    }
+    return origSaveTurnFiles.apply(this, args);
+  });
+  f.tool("delete_file", { path: "nospace.txt" });
+  const noSpaceHost = makeHost("delete");
+  await f.prompt("Delete when Recycle Bin drive is full", noSpaceHost);
+  assert.equal(noSpaceHost.questions.length, 1);
+  assert.equal(checkpointEnospcHit, false, "confirmed permanent deletion on ENOSPC should bypass turn checkpoint write");
+  await assert.rejects(fs.access(diskFullFile), { code: "ENOENT" });
+
+  // Delete-only apply_patch also succeeds when confirming permanent deletion on a full volume without writing a .bak copy.
+  const patchFile = path.join(f.cwd, "patch-nospace.txt");
+  await fs.writeFile(patchFile, "original\n");
+  const origCopyFile = nativeFs.copyFile;
+  let patchBakAttempted = false;
+  t.mock.method(nativeFs, "copyFile", async (src, dst, ...rest) => {
+    if (String(dst).endsWith(".bak")) {
+      patchBakAttempted = true;
+      throw Object.assign(new Error("ENOSPC: backup disk full"), { code: "ENOSPC" });
+    }
+    return origCopyFile.call(nativeFs, src, dst, ...rest);
+  });
+  f.tool("apply_patch", { patch: deletedPatch("patch-nospace.txt") });
+  const patchNoSpaceHost = makeHost("delete");
+  await f.prompt("Delete via patch when drive is full", patchNoSpaceHost);
+  assert.equal(patchNoSpaceHost.questions.length, 1);
+  assert.equal(patchBakAttempted, false);
+  await assert.rejects(fs.access(patchFile), { code: "ENOENT" });
+  captureFailMode = "none";
+
+  // 5. A locked recycled batch that prevents staying under the total cap prompts without evicting other unlocked batches.
+  const lockedFile = path.join(f.cwd, "locked-next.txt");
+  await fs.writeFile(lockedFile, "1234567"); // 7 bytes; existing bin has two 5-byte batches (10 bytes total)
+  const existingBeforeLock = await f.bin.list();
+  // Lock only the newest batch (5 bytes); the older 5-byte batch is unlocked, so 5 + 7 = 12 > 10 still cannot fit.
+  const lockedBatchDir = existingBeforeLock[0].directory;
+  const origRename = nativeFs.rename;
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    if (String(from) === lockedBatchDir) {
+      throw Object.assign(new Error("EBUSY: batch locked"), { code: "EBUSY" });
+    }
+    return origRename.call(nativeFs, from, to);
+  });
+  f.tool("delete_file", { path: "locked-next.txt" });
+  const lockedPromptHost = makeHost("cancel");
+  await f.prompt("Try deleting when existing batches are locked", lockedPromptHost);
+  assert.equal(lockedPromptHost.questions.length, 1);
+  assert.match(lockedPromptHost.questions[0].request.message, /older recycled items are currently locked/u);
+  assert.equal(await fs.readFile(lockedFile, "utf8"), "1234567");
+  // Both existing batches (including the unlocked one!) survive when the user cancels.
+  assert.equal((await f.bin.list()).length, 2);
+
+  // 6. Reloading recycleBinMaxMb updates open sessions' shared cap immediately.
+  f.core.reloadConfig({ ...f.core.config, recycleBinMaxMb: 3 });
+  const reloadedStatus = makeHost();
+  await f.prompt("/recycle-bin status", reloadedStatus);
+  assert.match(assistantText(reloadedStatus), /Maximum total size is 3 MB/u);
+});
+
+test("Recycle Bin restore allows equal-size backup replacement without evicting unrelated batches, and rejects backups exceeding the cap", async t => {
+  const f = await fixture(t, { recycleBinMaxMb: 0.00001 }); // 10-byte cap
+  const file = path.join(f.cwd, "conflict.txt");
+  const other = path.join(f.cwd, "other.txt");
+  await fs.writeFile(file, "123456"); // 6 bytes
+  await fs.writeFile(other, "abc"); // 3 bytes
+  const batch = await f.bin.locked(() => f.bin.capture(
+    { session: f.session.id, project: f.cwd },
+    [{ original: file, kind: "file", bytes: 6 }],
+    () => {},
+  ));
+  await delay(15);
+  await f.bin.locked(() => f.bin.capture(
+    { session: f.session.id, project: f.cwd },
+    [{ original: other, kind: "file", bytes: 3 }],
+    () => {},
+  ));
+  // 1. Displaced file is 20 bytes > 10-byte cap -> rejected without evicting `other` or touching `file`.
+  await fs.writeFile(file, "01234567890123456789");
+  const [item] = batch.items;
+  const tooLargePlan = await prepareRestore(f.bin, [{ batch, item }]);
+  await assert.rejects(
+    () => f.bin.locked(() => restore(
+      f.bin,
+      tooLargePlan,
+      new Map([[item.id, "backup"]]),
+      { session: f.session.id, project: f.cwd },
+      1,
+      async () => {},
+      10,
+    )),
+    /exceed the Recycle Bin total size limit/u,
+  );
+  assert.equal(await fs.readFile(file, "utf8"), "01234567890123456789");
+  assert.equal((await f.bin.list()).length, 2);
+
+  // 2. If backup capture fails with ENOSPC, staged eviction rolls back so unrelated batches are not lost.
+  await fs.writeFile(file, "12345678"); // 8 bytes -> requires evicting `other` (3 bytes) to fit under 10-byte cap
+  const failPlan = await prepareRestore(f.bin, [{ batch, item }]);
+  const origCapture = RecycleBin.prototype.capture;
+  t.mock.method(RecycleBin.prototype, "capture", async function (...args) {
+    throw Object.assign(new Error("ENOSPC: restore backup disk full"), { code: "ENOSPC" });
+  });
+  await assert.rejects(
+    () => f.bin.locked(() => restore(
+      f.bin,
+      failPlan,
+      new Map([[item.id, "backup"]]),
+      { session: f.session.id, project: f.cwd },
+      1,
+      async () => {},
+      10,
+    )),
+    /ENOSPC/u,
+  );
+  RecycleBin.prototype.capture = origCapture;
+  assert.equal((await f.bin.list()).length, 2);
+
+  // 3. Displaced file is 6 bytes -> restoring 6-byte item and backing up 6-byte replacement leaves 9 bytes <= 10 without evicting `other`.
+  await fs.writeFile(file, "abcdef");
+  const fitPlan = await prepareRestore(f.bin, [{ batch, item }]);
+  await f.bin.locked(() => restore(
+    f.bin,
+    fitPlan,
+    new Map([[item.id, "backup"]]),
+    { session: f.session.id, project: f.cwd },
+    1,
+    async () => {},
+    10,
+  ));
+  assert.equal(await fs.readFile(file, "utf8"), "123456");
+  const afterRestore = await f.bin.list();
+  assert.equal(afterRestore.length, 2);
+  assert.deepEqual(afterRestore.flatMap((b) => b.items.map((i) => i.name)).sort(), ["conflict.txt", "other.txt"]);
+
+  // 4. Interrupted uncommitted eviction (.evicting-*) is restored on the next locked pass instead of being deleted.
+  const targetBatch = afterRestore[0];
+  const interruptedEvict = path.join(path.dirname(targetBatch.directory), `.evicting-${path.basename(targetBatch.directory)}`);
+  await fs.rename(targetBatch.directory, interruptedEvict);
+  await f.bin.locked(() => f.bin.prune(1));
+  assert.equal((await f.bin.list()).length, 2);
+  await assert.rejects(fs.access(interruptedEvict), { code: "ENOENT" });
+
+  // 5. Retention pruning does NOT destroy an expired batch while a sibling .consuming-* directory is still active.
+  const activeBatch = afterRestore[0];
+  const consumingDir = path.join(path.dirname(activeBatch.directory), `.consuming-${path.basename(activeBatch.directory)}`);
+  await fs.mkdir(path.join(consumingDir, "payloads"), { recursive: true });
+  await fs.writeFile(path.join(consumingDir, ".items.json"), await fs.readFile(path.join(activeBatch.directory, ".items.json")));
+  // Move payload into .consuming so batch looks damaged, and lock .consuming rename during recovery.
+  const payloadName = activeBatch.items[0].name;
+  await fs.rename(path.join(activeBatch.directory, payloadName), path.join(consumingDir, "payloads", payloadName));
+  const origRename = nativeFs.rename;
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    if (String(from).includes(".consuming-")) {
+      throw Object.assign(new Error("EBUSY: consuming payload locked"), { code: "EBUSY" });
+    }
+    return origRename.call(nativeFs, from, to);
+  });
+  await f.bin.locked(() => f.bin.prune(1, Date.now() + 2 * 86_400_000));
+  // Batch directory and its tracking record survive while .consuming-* is locked.
+  await fs.access(activeBatch.directory);
+  await fs.access(consumingDir);
+
+  // 6. Emptying the Recycle Bin while .consuming-* is locked fails BEFORE deleting the batch's tracking record.
+  const origRm = nativeFs.rm;
+  t.mock.method(nativeFs, "rm", async (target, opts) => {
+    if (String(target).includes(".consuming-")) {
+      throw Object.assign(new Error("EBUSY: consuming dir locked"), { code: "EBUSY" });
+    }
+    return origRm.call(nativeFs, target, opts);
+  });
+  const browserBin = new BrowserBin({
+    dataDir: () => f.dataDir,
+    days: () => 1,
+    maxTotalBytes: () => 10,
+    context: async () => ({ session: f.session.id, project: f.cwd }),
+    isBusy: async () => false,
+  });
+  await assert.rejects(() => browserBin.perform({ action: "empty" }, async () => {}), /EBUSY/u);
+  await fs.access(path.join(activeBatch.directory, ".items.json"));
+  t.mock.restoreAll();
+  await browserBin.perform({ action: "empty" }, async () => {});
+  await assert.rejects(fs.access(consumingDir), { code: "ENOENT" });
+  assert.deepEqual((await browserBin.list()).batches, []);
+});
+
+test("listing after a restore retries locked cleanup without evicting unrelated backups", async t => {
+  const f = await fixture(t);
+  const context = { session: f.session.id, project: f.cwd };
+  const target = path.join(f.cwd, "target.txt");
+  const unrelated = path.join(f.cwd, "unrelated.txt");
+  await fs.writeFile(target, "old");
+  await fs.writeFile(unrelated, "other");
+  const [older, source] = await f.bin.locked(async () => [
+    await f.bin.capture(context, [{ original: unrelated, kind: "file", bytes: 5 }], () => {}, new Date(Date.now() - 5_000)),
+    await f.bin.capture(context, [{ original: target, kind: "file", bytes: 3 }], () => {}),
+  ]);
+  await fs.writeFile(target, "newer");
+  const options = {
+    dataDir: () => f.dataDir,
+    days: () => 1,
+    maxTotalBytes: () => 10,
+    context: async () => context,
+    isBusy: async () => false,
+  };
+  const browser = new BrowserBin(options);
+  const [item] = source.items;
+  const prepared = await browser.perform({ action: "prepare", ids: [item.id] }, async () => {});
+  const rename = nativeFs.rename;
+  let locked = true;
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    if (locked && from === path.join(source.directory, item.name)) {
+      throw Object.assign(new Error("Cleanup payload is locked"), { code: "EBUSY" });
+    }
+    return rename(from, to);
+  });
+  const result = await browser.perform({
+    action: "restore", confirmation: prepared.confirmation, choices: { [item.id]: "backup" },
+  }, async () => {});
+  assert.deepEqual(result.notices, ["Restored items could not be removed from the Recycle Bin."]);
+  assert.equal(await fs.readFile(target, "utf8"), "old");
+
+  const reopened = new BrowserBin(options);
+  const pending = await reopened.list();
+  assert.equal(pending.batches.length, 3);
+  await fs.access(older.directory);
+  locked = false;
+  const recovered = await reopened.list();
+  assert.equal(recovered.batches.length, 2);
+  assert.equal(recovered.batches.some(batch => batch.items.some(saved => saved.id === item.id)), false);
+  await fs.access(older.directory);
+  await assert.rejects(fs.access(source.directory), { code: "ENOENT" });
+});
+
+test("Recycle Bin removes read-only folders cleanly when pruning", async t => {
+  const f = await fixture(t);
+  const folder = path.join(f.cwd, "readonly-dir");
+  await fs.mkdir(folder);
+  await fs.writeFile(path.join(folder, "file.txt"), "data");
+  const batch = await f.bin.locked(() => f.bin.capture(
+    { session: f.session.id, project: f.cwd },
+    [{ original: folder, kind: "folder", bytes: 4 }],
+    () => {},
+    new Date(Date.now() - 2 * 86_400_000),
+  ));
+  if (process.platform !== "win32") {
+    await fs.chmod(path.join(batch.directory, "readonly-dir"), 0o555);
+  }
+  const origRm = nativeFs.rm;
+  const origChmod = nativeFs.chmod;
+  let eaccesInjected = false;
+  let chmodCalled = false;
+  if (process.platform === "win32") {
+    t.mock.method(nativeFs, "rm", async (target, options) => {
+      if (String(target).includes(".pruning-") && !eaccesInjected) {
+        eaccesInjected = true;
+        throw Object.assign(new Error("Simulated POSIX EACCES on read-only folder"), { code: "EACCES" });
+      }
+      return origRm.call(nativeFs, target, options);
+    });
+    t.mock.method(nativeFs, "chmod", async (target, mode) => {
+      if (String(target).includes(".pruning-")) chmodCalled = true;
+      return origChmod.call(nativeFs, target, mode);
+    });
+  }
+  await f.bin.locked(() => f.bin.prune(1));
+  await assert.rejects(fs.access(batch.directory), { code: "ENOENT" });
+  assert.deepEqual(await f.bin.list(), []);
+  if (process.platform === "win32") {
+    assert.equal(eaccesInjected, true);
+    assert.equal(chmodCalled, true);
+  }
 });

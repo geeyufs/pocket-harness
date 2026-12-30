@@ -17,6 +17,7 @@ const operationSchema = z.discriminatedUnion("action", [
 export interface BrowserBinOptions {
   dataDir: () => string;
   days: () => number;
+  maxTotalBytes?: () => number | undefined;
   context: () => Promise<BinContext>;
   isBusy: (affected: readonly string[]) => Promise<boolean>;
 }
@@ -65,6 +66,7 @@ export class BrowserBin {
       }
       const { batches, damaged } = await bin.scan();
       if (action.action === "empty") {
+        await bin.removePendingStaging();
         let count = 0;
         for (const batch of batches) {
           await bin.removeBatch(batch.directory);
@@ -133,7 +135,7 @@ export class BrowserBin {
       try {
         const notices = await restore(bin, plan, choices, context, this.options.days(), async () => {
           if (await this.options.isBusy(affected)) throw new Error(RESTORE_BUSY);
-        });
+        }, this.options.maxTotalBytes?.());
         return { count: plan.length, skipped, notices };
       } finally {
         release();

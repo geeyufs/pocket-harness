@@ -1,6 +1,8 @@
+import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { appendJournalRecordAsync, snapshotSessionForSave, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
+import { removeTree, rmdirIfEmpty } from "../fsCleanup.js";
+import { appendJournalRecordAsync, retryWhileLockedAsync, snapshotSessionForSave, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
 import { buildJournalRecord, computeFingerprints } from "./journal.js";
 import { ARRAY_FIELDS, type JournalRecord, SESSION_ID_PATTERN, SessionConflictError, SessionNotFoundError, SNAPSHOT_GENERATION_KEY, type StoredSession } from "./types.js";
 import { hasSessionAttachments, markLastTranscriptEntryPersisted } from "./validation.js";
@@ -19,42 +21,103 @@ export class SessionStoreMutations {
         return false;
       }
       return await this.rt.paths.withLockAsync(id, async () => {
+        const snapshotFile = this.rt.paths.snapshotPath(id);
+        const cursorDir = path.join(this.rt.sessionsDir, `${id}.cursors`);
+        const cursorChunkDir = this.rt.paths.cursorChunkDir(id);
+        const entryMap = (targetId: string): Array<{ src: string; name: string; isSnapshot?: boolean }> => [
+          { src: path.join(this.rt.sessionsDir, `${targetId}.cursors`), name: "cursors" },
+          { src: this.rt.paths.cursorChunkDir(targetId), name: "cursor-chunks" },
+          { src: this.rt.paths.attachmentDir(targetId), name: "attachments" },
+          { src: this.rt.paths.shellOutputDirectory(targetId), name: "shell-output" },
+          { src: this.rt.paths.turnFileDirectory(targetId), name: "turn-files" },
+          { src: this.rt.paths.tempImageDirectory(targetId), name: "temp-images" },
+          { src: this.rt.paths.summaryPath(targetId), name: "summary" },
+          { src: this.rt.paths.journalPath(targetId), name: "journal" },
+          { src: this.rt.paths.snapshotPath(targetId), name: "snapshot", isSnapshot: true },
+        ];
+        // Sweep abandoned staging folders from earlier committed deletes without harming live sessions.
+        const ownDeletingPrefix = `.deleting-${id}-`;
+        const now = Date.now();
+        const sweepDeletingDirs = async (includeOwnPreSnapshot: boolean): Promise<void> => {
+          for (const name of await fs.promises.readdir(this.rt.sessionsDir).catch(() => [])) {
+            const match = /^\.deleting-(.+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.exec(name);
+            if (match === null) continue;
+            const targetId = match[1]!;
+            if (!SESSION_ID_PATTERN.test(targetId)) continue;
+            const dir = path.join(this.rt.sessionsDir, name);
+            try {
+              const stat = await fs.promises.lstat(dir);
+              if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+              const isOwn = targetId === id;
+              if (!isOwn && now - stat.mtimeMs < 60_000) continue;
+              const stagedSnapshot = await fs.promises.lstat(path.join(dir, "snapshot")).then(() => true, () => false);
+              const liveSnapshot = await fs.promises.lstat(this.rt.paths.snapshotPath(targetId)).then(
+                () => true,
+                (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+              );
+              if (stagedSnapshot || !liveSnapshot || (includeOwnPreSnapshot && isOwn)) {
+                await removeTree(dir);
+              }
+            } catch {
+              // Retry on a later cleanup pass if still locked.
+            }
+          }
+        };
+        await sweepDeletingDirs(false);
         const summary = await this.rt.summaries.tryReadCachedSummaryAsync(id);
         const parentId = summary === undefined
           ? (await this.rt.summaries.readCompositeLockedAsync(id, false, false).catch(() => undefined))?.state.subagentParentSessionId
           : summary.subagentParentSessionId;
+        const entries = entryMap(id);
+        const staging = path.join(this.rt.sessionsDir, `${ownDeletingPrefix}${NodeCrypto.randomUUID()}`);
+        let stagingCreated = false;
+        const moved: Array<{ src: string; dst: string }> = [];
         let removed = false;
         try {
-          await fs.promises.unlink(this.rt.paths.snapshotPath(id));
-          removed = true;
+          for (const entry of entries) {
+            try {
+              await fs.promises.lstat(entry.src);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+              throw error;
+            }
+            if (!stagingCreated) {
+              await fs.promises.mkdir(staging, { mode: 0o700 });
+              stagingCreated = true;
+            }
+            const dst = path.join(staging, entry.name);
+            try {
+              await retryWhileLockedAsync(() => fs.promises.rename(entry.src, dst));
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+              throw error;
+            }
+            moved.push({ src: entry.src, dst });
+            if (entry.isSnapshot) removed = true;
+          }
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          for (const item of moved.toReversed()) {
+            await retryWhileLockedAsync(() => fs.promises.rename(item.dst, item.src)).catch(() => {});
+          }
+          if (stagingCreated) await rmdirIfEmpty(staging).catch(() => {});
+          throw error;
         }
-        try {
-          await fs.promises.unlink(this.rt.paths.journalPath(id));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-        try {
-          await fs.promises.unlink(this.rt.paths.summaryPath(id));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        }
-        await Promise.all([
-          this.rt.summaries.removeSubagentIndexEntryAsync(parentId, id),
-          fs.promises.rm(path.join(this.rt.sessionsDir, `${id}.cursors`), { recursive: true, force: true }),
-          fs.promises.rm(this.rt.paths.cursorChunkDir(id), { recursive: true, force: true }),
-          fs.promises.rm(this.rt.paths.attachmentDir(id), { recursive: true, force: true }),
-          fs.promises.rm(this.rt.paths.shellOutputDirectory(id), { recursive: true, force: true }),
-          fs.promises.rm(this.rt.paths.turnFileDirectory(id), { recursive: true, force: true }),
-          fs.promises.rm(this.rt.paths.tempImageDirectory(id), { recursive: true, force: true }),
-        ]);
         this.rt.cache.delete(id);
         this.rt.cursors.clearPendingCursorDirSync(id);
         this.rt.largeStrings.clear();
         for (const cursor of this.rt.cursorReferences.keys()) {
-          if (path.dirname(cursor) === path.join(this.rt.sessionsDir, `${id}.cursors`) || path.dirname(cursor) === this.rt.paths.cursorChunkDir(id)) this.rt.cursorReferences.delete(cursor);
+          if (path.dirname(cursor) === cursorDir || path.dirname(cursor) === cursorChunkDir) {
+            this.rt.cursorReferences.delete(cursor);
+          }
         }
+        if (stagingCreated) {
+          await removeTree(staging).catch(() => {
+            // Left under .deleting-* and retried on the next delete pass.
+          });
+        }
+        await sweepDeletingDirs(true);
+        await this.rt.summaries.removeSubagentIndexEntryAsync(parentId, id);
+        await this.rt.summaries.removeEmptySubagentIndexDirAsync(id);
         return removed;
       });
     });

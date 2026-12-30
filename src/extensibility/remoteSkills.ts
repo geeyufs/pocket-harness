@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import fs from "node:fs";
 import * as path from "node:path";
 import { acquireBakeryLock } from "../fileLock.js";
+import { removeTree, rmdirIfEmpty, unlinkWithRetry } from "../fsCleanup.js";
 import { renameWithWindowsRetry } from "../tools/edit/atomic.js";
 import { webFetchSiteKey } from "../tools/web/html.js";
 import { executeWebHttpRequest, isTransientWebError, WebHttpError } from "../tools/web/http.js";
@@ -227,6 +228,28 @@ function readCatalogMemberPolicy(dataDir: string, hash: string, skillDirName: st
   return { allowed: false, disableModelInvocation: false };
 }
 
+function isExplicitlyDisallowedByPolicy(dataDir: string, hash: string, skillDirName: string): boolean {
+  try {
+    if (readCachePolicyFile(dataDir, denialFilename(hash, skillDirName)) !== undefined) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  try {
+    const saved = readCachePolicyFile(dataDir, `${hash}.json`);
+    if (saved === undefined) return false;
+    const members: unknown = JSON.parse(saved);
+    if (members === null || typeof members !== "object" || Array.isArray(members)) return false;
+    for (const value of Object.values(members as Record<string, unknown>)) {
+      if (typeof value !== "boolean") return false;
+    }
+    return !Object.hasOwn(members, skillDirName.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export function readRemoteSkillCachePolicy(dataDir: string, hash: string, skillDirName: string): {
   allowed: boolean;
   disableModelInvocation: boolean;
@@ -263,10 +286,311 @@ export interface RemoteSkillCatalogFetchResult {
   statusByHash: Record<string, RemoteSkillCatalogOutcome>;
 }
 
+export async function pruneRemoteSkillsCache(
+  dataDir: string,
+  configuredSkills: readonly string[] | undefined,
+  options?: {
+    preserveSkills?: readonly string[];
+    fetchedByHash?: ReadonlyMap<string, readonly RemoteSkillCatalogEntry[]>;
+    signal?: AbortSignal;
+    debug?: (message: string) => void;
+    staleTempMs?: number;
+  },
+): Promise<void> {
+  const cacheRoot = remoteSkillsCacheRoot(dataDir);
+  let rootStat: fs.Stats;
+  try {
+    rootStat = await fs.promises.lstat(cacheRoot);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+  let canonicalCacheRoot: string;
+  try {
+    canonicalCacheRoot = fs.realpathSync.native(cacheRoot);
+  } catch {
+    return;
+  }
+
+  const keptHashes = new Set(
+    [...(configuredSkills ?? []), ...(options?.preserveSkills ?? [])]
+      .map((entry) => entry.trim())
+      .filter(isSkillCatalogUrl)
+      .map(remoteCatalogHash),
+  );
+  const staleTempMs = options?.staleTempMs ?? 60_000;
+  const now = Date.now();
+  const isStale = async (target: string): Promise<boolean> => {
+    try {
+      const stat = await fs.promises.lstat(target);
+      return now - stat.mtimeMs >= staleTempMs;
+    } catch {
+      return false;
+    }
+  };
+  const canonicalizeContained = (target: string, parent: string): string | undefined => {
+    try {
+      const canonical = fs.realpathSync.native(target);
+      return pathWithin(canonical, parent) ? canonical : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const parseTempSwapSkillName = (name: string): string | undefined =>
+    /^\.(.+)\.(?:stage|old)-\d+-[0-9a-f]{12}$/u.exec(name)?.[1];
+  const isTempSwapEntry = (name: string): boolean => parseTempSwapSkillName(name) !== undefined;
+
+  const ensureSafePolicyDir = async (): Promise<string | undefined> => {
+    const dir = path.join(canonicalCacheRoot, ".catalog-policy");
+    let stat: fs.Stats | undefined;
+    try {
+      stat = await fs.promises.lstat(dir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+    if (stat === undefined) {
+      try {
+        await fs.promises.mkdir(dir, { recursive: false });
+        stat = await fs.promises.lstat(dir);
+      } catch {
+        return undefined;
+      }
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
+    return canonicalizeContained(dir, canonicalCacheRoot);
+  };
+  const acquireSafeSwapLock = async (
+    catalogHash: string,
+    skillName: string,
+    lockTimeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<(() => void) | undefined> => {
+    const safePolicyDir = await ensureSafePolicyDir();
+    if (safePolicyDir === undefined) return undefined;
+    const lockPath = path.join(safePolicyDir, path.basename(skillSwapLockPath(dataDir, catalogHash, skillName)));
+    const lockDir = `${lockPath}.d`;
+    if (!pathWithin(lockPath, safePolicyDir) || !pathWithin(lockDir, safePolicyDir)) return undefined;
+    const lockDirStat = await fs.promises.lstat(lockDir).catch(() => undefined);
+    if (lockDirStat?.isSymbolicLink()) return undefined;
+    return await acquireBakeryLock(lockPath, {
+      lockTimeoutMs,
+      lockStaleMs: 30_000,
+      signal: options?.signal,
+      timeoutMessage,
+    });
+  };
+
+  let rootEntries: fs.Dirent[];
+  try {
+    rootEntries = await fs.promises.readdir(canonicalCacheRoot, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+
+  for (const entry of rootEntries) {
+    if (options?.signal?.aborted) return;
+    if (entry.name === ".catalog-policy" || !/^[0-9a-f]{16}$/u.test(entry.name)) continue;
+    const catalogHash = entry.name;
+    const catalogDir = path.join(canonicalCacheRoot, catalogHash);
+    if (!pathWithin(catalogDir, canonicalCacheRoot)) continue;
+
+    if (entry.isSymbolicLink()) {
+      if (!keptHashes.has(catalogHash)) {
+        await unlinkWithRetry(catalogDir).catch(() => {});
+      }
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
+    const canonicalCatalogDir = canonicalizeContained(catalogDir, canonicalCacheRoot);
+    if (canonicalCatalogDir === undefined) continue;
+
+    if (!keptHashes.has(catalogHash)) {
+      await removeTree(canonicalCatalogDir).catch((error) => {
+        options?.debug?.(`Could not remove unconfigured remote skill cache ${catalogHash}: ${String(error)}`);
+      });
+      continue;
+    }
+
+    const fetchedEntries = options?.fetchedByHash?.get(catalogHash);
+    const allowedLower = fetchedEntries === undefined
+      ? undefined
+      : new Set(fetchedEntries.map((item) => item.skillDirName.toLowerCase()));
+    let skillEntries: fs.Dirent[];
+    try {
+      skillEntries = await fs.promises.readdir(canonicalCatalogDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const child of skillEntries) {
+      if (options?.signal?.aborted) return;
+      const childPath = path.join(canonicalCatalogDir, child.name);
+      if (!pathWithin(childPath, canonicalCatalogDir)) continue;
+      const isListed = allowedLower !== undefined && allowedLower.has(child.name.toLowerCase());
+      const tempSkillName = isListed ? undefined : parseTempSwapSkillName(child.name);
+      if (tempSkillName !== undefined) {
+        if (child.isSymbolicLink()) {
+          if (await isStale(childPath)) await unlinkWithRetry(childPath).catch(() => {});
+        } else if (await isStale(childPath)) {
+          const canonicalChild = canonicalizeContained(childPath, canonicalCatalogDir);
+          if (canonicalChild !== undefined) {
+            let releaseLock: (() => void) | undefined;
+            try {
+              releaseLock = await acquireSafeSwapLock(
+                catalogHash,
+                tempSkillName,
+                500,
+                `Timed out waiting to clean temporary directory for remote skill "${tempSkillName}".`,
+              );
+              if (releaseLock !== undefined && await isStale(canonicalChild)) {
+                await removeTree(canonicalChild).catch(() => {});
+              }
+            } catch {
+              // Skip if actively swapping and retry on the next pass.
+            } finally {
+              releaseLock?.();
+            }
+          }
+        }
+        continue;
+      }
+      if (!isExplicitlyDisallowedByPolicy(dataDir, catalogHash, child.name)) continue;
+      if (child.isSymbolicLink()) {
+        await unlinkWithRetry(childPath).catch(() => {});
+        continue;
+      }
+      const canonicalChild = canonicalizeContained(childPath, canonicalCatalogDir);
+      if (canonicalChild === undefined) continue;
+      let releaseLock: (() => void) | undefined;
+      try {
+        releaseLock = await acquireSafeSwapLock(
+          catalogHash,
+          child.name,
+          2_000,
+          `Timed out waiting to prune cached remote skill "${child.name}".`,
+        );
+        if (releaseLock !== undefined && isExplicitlyDisallowedByPolicy(dataDir, catalogHash, child.name)) {
+          await removeTree(canonicalChild).catch(() => {});
+        }
+      } catch {
+        // Skip locked or actively updating skill and retry on the next pass.
+      } finally {
+        releaseLock?.();
+      }
+    }
+    await rmdirIfEmpty(canonicalCatalogDir).catch(() => {});
+  }
+
+  const policyDir = path.join(canonicalCacheRoot, ".catalog-policy");
+  let policyStat: fs.Stats;
+  try {
+    policyStat = await fs.promises.lstat(policyDir);
+  } catch {
+    return;
+  }
+  if (policyStat.isSymbolicLink() || !policyStat.isDirectory()) return;
+  const canonicalPolicyDir = canonicalizeContained(policyDir, canonicalCacheRoot);
+  if (canonicalPolicyDir === undefined) return;
+  let policyEntries: fs.Dirent[];
+  try {
+    policyEntries = await fs.promises.readdir(canonicalPolicyDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const catalogExistsOnDisk = (catalogHash: string): boolean => {
+    try {
+      fs.lstatSync(path.join(canonicalCacheRoot, catalogHash));
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  };
+  const survivingSkillHashesCache = new Map<string, Set<string> | undefined>();
+  const survivingSkillHashes = (catalogHash: string): Set<string> | undefined => {
+    if (survivingSkillHashesCache.has(catalogHash)) return survivingSkillHashesCache.get(catalogHash);
+    const catalogDir = path.join(canonicalCacheRoot, catalogHash);
+    try {
+      const stat = fs.lstatSync(catalogDir);
+      const hashes = new Set<string>();
+      if (!stat.isSymbolicLink() && stat.isDirectory()) {
+        for (const name of fs.readdirSync(catalogDir)) {
+          if (isTempSwapEntry(name)) continue;
+          hashes.add(crypto.createHash("sha256").update(name.toLowerCase()).digest("hex"));
+        }
+      }
+      survivingSkillHashesCache.set(catalogHash, hashes);
+      return hashes;
+    } catch (error) {
+      const result = (error as NodeJS.ErrnoException).code === "ENOENT" ? new Set<string>() : undefined;
+      survivingSkillHashesCache.set(catalogHash, result);
+      return result;
+    }
+  };
+  const allowedSkillHashesByCatalog = new Map<string, Set<string>>();
+  if (options?.fetchedByHash !== undefined) {
+    for (const [catalogHash, entries] of options.fetchedByHash) {
+      allowedSkillHashesByCatalog.set(
+        catalogHash,
+        new Set(entries.map((entry) =>
+          crypto.createHash("sha256").update(entry.skillDirName.toLowerCase()).digest("hex"),
+        )),
+      );
+    }
+  }
+  for (const entry of policyEntries) {
+    if (options?.signal?.aborted) return;
+    const fullPath = path.join(canonicalPolicyDir, entry.name);
+    if (!pathWithin(fullPath, canonicalPolicyDir)) continue;
+    const catalogPolicyMatch = /^([0-9a-f]{16})\.json$/u.exec(entry.name);
+    if (catalogPolicyMatch !== null) {
+      const catalogHash = catalogPolicyMatch[1]!;
+      if (!keptHashes.has(catalogHash) && !catalogExistsOnDisk(catalogHash)) {
+        await unlinkWithRetry(fullPath).catch(() => {});
+      }
+      continue;
+    }
+    const deniedMatch = /^([0-9a-f]{16})-([0-9a-f]{64})\.denied$/u.exec(entry.name);
+    if (deniedMatch !== null) {
+      const catalogHash = deniedMatch[1]!;
+      const skillHash = deniedMatch[2]!;
+      const allowedHashes = allowedSkillHashesByCatalog.get(catalogHash);
+      if (!keptHashes.has(catalogHash)) {
+        if (!catalogExistsOnDisk(catalogHash)) {
+          await unlinkWithRetry(fullPath).catch(() => {});
+        }
+      } else if (allowedHashes !== undefined && !allowedHashes.has(skillHash)) {
+        const surviving = survivingSkillHashes(catalogHash);
+        if (surviving !== undefined && !surviving.has(skillHash)) {
+          await unlinkWithRetry(fullPath).catch(() => {});
+        }
+      }
+      continue;
+    }
+    const lockMatch = /^skill-([0-9a-f]{16})-[0-9a-f]{64}\.lock(?:\.d)?$/u.exec(entry.name);
+    if (lockMatch !== null) {
+      const catalogHash = lockMatch[1]!;
+      if (!keptHashes.has(catalogHash) && !catalogExistsOnDisk(catalogHash) && await isStale(fullPath)) {
+        if (entry.isSymbolicLink()) {
+          await unlinkWithRetry(fullPath).catch(() => {});
+        } else {
+          const canonicalEntry = canonicalizeContained(fullPath, canonicalPolicyDir);
+          if (canonicalEntry !== undefined) await removeTree(canonicalEntry).catch(() => {});
+        }
+      }
+      continue;
+    }
+    if (/^\.\d+-[0-9a-f]+\.tmp$/u.test(entry.name) && await isStale(fullPath)) {
+      await unlinkWithRetry(fullPath).catch(() => {});
+    }
+  }
+}
+
 export async function fetchRemoteSkillCatalogState(
   configuredSkills: readonly string[] | undefined,
   options?: {
     dataDir?: string;
+    preserveSkills?: readonly string[];
     allowLocalWebRequests?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -274,12 +598,26 @@ export async function fetchRemoteSkillCatalogState(
   },
 ): Promise<RemoteSkillCatalogFetchResult> {
   if (configuredSkills === undefined || configuredSkills.length === 0) {
+    if (options?.dataDir !== undefined) {
+      await pruneRemoteSkillsCache(options.dataDir, configuredSkills, {
+        ...(options.preserveSkills === undefined ? {} : { preserveSkills: options.preserveSkills }),
+        signal: options.signal,
+        debug: options.debug,
+      }).catch(() => {});
+    }
     return { entries: [], statusByHash: {} };
   }
   const rawUrls = [
     ...new Set(configuredSkills.map((entry) => entry.trim()).filter(isSkillCatalogUrl)),
   ];
   if (rawUrls.length === 0) {
+    if (options?.dataDir !== undefined) {
+      await pruneRemoteSkillsCache(options.dataDir, configuredSkills, {
+        ...(options.preserveSkills === undefined ? {} : { preserveSkills: options.preserveSkills }),
+        signal: options.signal,
+        debug: options.debug,
+      }).catch(() => {});
+    }
     return { entries: [], statusByHash: {} };
   }
 
@@ -287,6 +625,7 @@ export async function fetchRemoteSkillCatalogState(
   const signal = options?.signal ?? new AbortController().signal;
   const allowLocal = options?.allowLocalWebRequests === true;
   const statusByHash: Record<string, RemoteSkillCatalogOutcome> = {};
+  const fetchedByHash = new Map<string, RemoteSkillCatalogEntry[]>();
 
   const perCatalog = await Promise.all(
     rawUrls.map(async (rawUrl): Promise<RemoteSkillCatalogEntry[]> => {
@@ -384,6 +723,7 @@ export async function fetchRemoteSkillCatalogState(
           });
         }
         if (options?.dataDir !== undefined) writeCatalogPolicy(options.dataDir, catalogHash, entries);
+        fetchedByHash.set(catalogHash, entries);
         statusByHash[catalogHash] = "ok";
         return entries;
       } catch (error) {
@@ -391,6 +731,7 @@ export async function fetchRemoteSkillCatalogState(
         if (options?.dataDir !== undefined && isDefinitiveHttpDenial(error)) {
           try {
             writeCatalogPolicy(options.dataDir, catalogHash, []);
+            fetchedByHash.set(catalogHash, []);
           } catch (writeError) {
             options.debug?.(`Could not save remote skill policy for ${rawUrl}: ${String(writeError)}`);
           }
@@ -402,6 +743,15 @@ export async function fetchRemoteSkillCatalogState(
       }
     }),
   );
+
+  if (options?.dataDir !== undefined) {
+    await pruneRemoteSkillsCache(options.dataDir, configuredSkills, {
+      ...(options.preserveSkills === undefined ? {} : { preserveSkills: options.preserveSkills }),
+      fetchedByHash,
+      signal,
+      debug: options.debug,
+    }).catch(() => {});
+  }
 
   return { entries: perCatalog.flat(), statusByHash };
 }
@@ -498,8 +848,68 @@ export async function downloadRemoteSkill(
             : "*/*",
       },
       binaryMode: "text_only",
-    }).catch((error: unknown) => {
-      if (isDefinitiveHttpDenial(error)) writeCachePolicyFile(options.dataDir, deniedFile, "denied");
+    }).catch(async (error: unknown) => {
+      if (isDefinitiveHttpDenial(error)) {
+        writeCachePolicyFile(options.dataDir, deniedFile, "denied");
+        let releaseLock: (() => void) | undefined;
+        try {
+          const rootStat = await fs.promises.lstat(cacheRoot).catch(() => undefined);
+          if (rootStat !== undefined && !rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+            const canonicalRoot = fs.realpathSync.native(cacheRoot);
+            const cacheParent = path.dirname(cacheDir);
+            const parentStat = await fs.promises.lstat(cacheParent).catch(() => undefined);
+            if (parentStat !== undefined && !parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+              const canonicalParent = fs.realpathSync.native(cacheParent);
+              if (pathWithin(canonicalParent, canonicalRoot)) {
+                const targetPath = path.join(canonicalParent, entry.skillDirName);
+                const targetStat = await fs.promises.lstat(targetPath).catch(() => undefined);
+                if (targetStat !== undefined) {
+                  const policyDir = path.join(canonicalRoot, ".catalog-policy");
+                  const policyStat = await fs.promises.lstat(policyDir).catch(() => undefined);
+                  const safePolicyDir = policyStat !== undefined && !policyStat.isSymbolicLink() && policyStat.isDirectory()
+                    ? fs.realpathSync.native(policyDir)
+                    : undefined;
+                  const lockPath = safePolicyDir === undefined
+                    ? undefined
+                    : path.join(safePolicyDir, path.basename(skillSwapLockPath(options.dataDir, catalogHash, entry.skillDirName)));
+                  const lockDir = lockPath === undefined ? undefined : `${lockPath}.d`;
+                  const lockDirStat = lockDir === undefined ? undefined : await fs.promises.lstat(lockDir).catch(() => undefined);
+                  if (
+                    safePolicyDir !== undefined &&
+                    lockPath !== undefined &&
+                    lockDir !== undefined &&
+                    pathWithin(safePolicyDir, canonicalRoot) &&
+                    pathWithin(lockPath, safePolicyDir) &&
+                    pathWithin(lockDir, safePolicyDir) &&
+                    !lockDirStat?.isSymbolicLink()
+                  ) {
+                    releaseLock = await acquireBakeryLock(lockPath, {
+                      lockTimeoutMs: 2_000,
+                      lockStaleMs: 30_000,
+                      signal,
+                      timeoutMessage: `Timed out waiting to clean denied remote skill "${entry.id}".`,
+                    });
+                    if (isExplicitlyDisallowedByPolicy(options.dataDir, catalogHash, entry.skillDirName)) {
+                      if (targetStat.isSymbolicLink()) {
+                        await unlinkWithRetry(targetPath).catch(() => {});
+                      } else {
+                        const canonicalTarget = fs.realpathSync.native(targetPath);
+                        if (pathWithin(canonicalTarget, canonicalParent)) {
+                          await removeTree(canonicalTarget).catch(() => {});
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Best-effort removal of denied cached skill.
+        } finally {
+          releaseLock?.();
+        }
+      }
       throw error;
     });
     if (new URL(response.finalUrl).origin !== baseOrigin) {
@@ -630,13 +1040,15 @@ export async function downloadRemoteSkill(
         } else {
           await renameWithWindowsRetry(targetDir, backupDir, { signal });
           movedOldToBackup = true;
+          const now = new Date();
+          await fs.promises.utimes(backupDir, now, now).catch(() => {});
         }
       }
       await renameWithWindowsRetry(stageDir, targetDir, { signal });
       if (movedOldToBackup) {
         movedOldToBackup = false;
         try {
-          await fs.promises.rm(backupDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+          await removeTree(backupDir);
         } catch {
           // Best-effort cleanup after successful publication.
         }
@@ -658,7 +1070,7 @@ export async function downloadRemoteSkill(
   } catch (error) {
     try {
       if (fs.existsSync(stageDir)) {
-        await fs.promises.rm(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+        await removeTree(stageDir);
       }
     } catch {
       // Ignore staging cleanup failures.

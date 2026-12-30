@@ -32,6 +32,7 @@ export function recycleBinFileSettings(rt: AgentRuntime, session: AgentSession) 
     owner,
     enabled: overrides.get(owner) ?? config.recycleBinEnabled ?? true,
     max: config.recycleBinMaxFileMb,
+    maxTotal: rt.config.recycleBinMaxMb,
   };
 }
 
@@ -66,7 +67,7 @@ async function ask(
 }
 
 export function protectionFor(rt: AgentRuntime, session: AgentSession, host: AgentHost, signal: AbortSignal, toolCallId: string) {
-  const { owner, enabled, max } = recycleBinFileSettings(rt, session);
+  const { owner, enabled, max, maxTotal } = recycleBinFileSettings(rt, session);
   if (!enabled) return undefined;
   let bin: RecycleBin | undefined;
   return {
@@ -82,6 +83,7 @@ export function protectionFor(rt: AgentRuntime, session: AgentSession, host: Age
         days: rt.config.recycleBinDays ?? 1,
         context: () => binContext(owner),
         maxBytes: max === undefined ? undefined : max * BYTES_PER_MB,
+        maxTotalBytes: maxTotal === undefined ? undefined : maxTotal * BYTES_PER_MB,
         signal,
         oversize: async (entry) => {
           if (rememberOversize.has(owner)) return "delete";
@@ -106,6 +108,30 @@ export function protectionFor(rt: AgentRuntime, session: AgentSession, host: Age
           }
           if (choice === "keep") return "keep";
           if (choice === "remember") rememberOversize.add(owner);
+          return "delete";
+        },
+        onCannotSave: async (issue) => {
+          const sizeMb = Number((issue.bytes / BYTES_PER_MB).toFixed(2));
+          const promptText = issue.kind === "exceeds_total_limit"
+            ? `These items (${sizeMb} MB) exceed the Recycle Bin total size limit of ${maxTotal} MB. What should happen?`
+            : issue.kind === "limit_full_locked"
+              ? `Could not free enough space within the Recycle Bin total size limit of ${maxTotal} MB because older recycled items are currently locked. What should happen?`
+              : "Not enough disk space to save these items to the Recycle Bin before deleting. What should happen?";
+          let choice: string | undefined;
+          try {
+            choice = await ask(host, signal, promptText, [
+              { const: "delete", title: "Delete permanently" },
+              { const: "cancel", title: "Do not delete" },
+            ], toolCallId);
+          } catch {
+            throwIfAborted(signal);
+            throw new CancelledWithOutputError("Error: Interactive questions are unavailable in this client. Nothing was deleted.");
+          }
+          if (choice === undefined) throw new CancelledWithOutputError("Deletion cancelled. Nothing was deleted.");
+          if (choice === "cancel") {
+            throw new Error("The user explicitly said not to delete these items. Nothing was deleted. " +
+              "Skip them if the task allows. Otherwise, stop and report that they could not be deleted. Do not retry the deletion through another tool.");
+          }
           return "delete";
         },
       }).protect(...args);
@@ -141,8 +167,8 @@ export async function runRecycleBinCommand(
   }
   if (arg === "status") {
     const override = overrides.get(session);
-    const { enabled, max } = recycleBinFileSettings(rt, session);
-    return `Recycle Bin is ${enabled ? "enabled" : "disabled"}${override === undefined ? "" : " for this session"}. Keeps items for ${rt.config.recycleBinDays ?? 1} day(s). Maximum size per file is ${max === undefined ? "unlimited" : `${max} MB`}.`;
+    const { enabled, max, maxTotal } = recycleBinFileSettings(rt, session);
+    return `Recycle Bin is ${enabled ? "enabled" : "disabled"}${override === undefined ? "" : " for this session"}. Keeps items for ${rt.config.recycleBinDays ?? 1} day(s). Maximum size per file is ${max === undefined ? "unlimited" : `${max} MB`}. Maximum total size is ${maxTotal === undefined ? "unlimited" : `${maxTotal} MB`}.`;
   }
   if (arg === "on" || arg === "off") {
     const enabled = arg === "on";
@@ -180,6 +206,9 @@ export async function runRecycleBinCommand(
     const { count, damagedCount } = await bin.locked(async () => {
       throwIfAborted(signal);
       const { batches, damaged } = await bin.scan();
+      if (scope === "all") {
+        await bin.removePendingStaging();
+      }
       let count = 0;
       for (const batch of batches) {
         if (!inBinScope(batch, scope, context)) continue;

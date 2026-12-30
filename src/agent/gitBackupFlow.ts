@@ -104,7 +104,13 @@ export async function backupGitBeforeTurn(rt: AgentRuntime, session: AgentSessio
         throw new Error("The project's Git metadata location changed during backup. Try again on the next turn.");
       }
       const backup = await project.save(linked, signal, { limitBytes: limitMb * BYTES_PER_MB });
-      if (backup !== undefined) await project.prune(retention, backup);
+      if (backup !== undefined) {
+        try {
+          await project.prune(retention, backup);
+        } catch (error) {
+          if (!signal.aborted) host.debug?.(`Older Git backups could not be pruned: ${errorMessage(error)}`);
+        }
+      }
       return backup;
     });
     try {
@@ -162,7 +168,13 @@ async function backupGitSilently(rt: AgentRuntime, session: AgentSession, host: 
       const current = await project.liveLayout(true);
       if (current?.common !== linked?.common || current?.admin !== linked?.admin) return;
       const backup = await project.save(linked, signal, { limitBytes: limit * BYTES_PER_MB });
-      if (backup !== undefined) await project.prune(retention, backup);
+      if (backup !== undefined) {
+        try {
+          await project.prune(retention, backup);
+        } catch (error) {
+          if (!signal.aborted) host.debug?.(`Older Git backups could not be pruned: ${errorMessage(error)}`);
+        }
+      }
     });
   } catch (error) {
     if (!signal.aborted) host.debug?.(`Timed Git backup skipped: ${errorMessage(error)}`);

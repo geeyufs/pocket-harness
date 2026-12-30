@@ -166,6 +166,7 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     recycleBinEnabled: pickBoolean("recycleBinEnabled", raw, issues) ?? true,
     recycleBinDays: pickNumber("recycleBinDays", raw, issues, { integer: true, min: 1, max: 30 }) ?? 1,
     recycleBinMaxFileMb: pickNumber("recycleBinMaxFileMb", raw, issues, { min: 0, max: MAX_RECYCLE_FILE_MB }),
+    recycleBinMaxMb: pickNumber("recycleBinMaxMb", raw, issues, { min: 0, max: MAX_RECYCLE_FILE_MB }),
     instructions: pickStringList("instructions", raw, issues, [], {
       allowJsonString: true,
     }),

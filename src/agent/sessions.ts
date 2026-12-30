@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { compactTranscriptForStorage } from "../acp/helpers.js";
 import { modelInputLimit, modelTotalContextWindow } from "../catalog.js";
 import { APP_TITLE } from "../version.js";
+import { BYTES_PER_MB } from "../config/types.js";
 import { isNoConfigEnv, loadConfig, parseReasoningEffort, projectRoot, userConfigDir, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, trimArchivedMessages } from "../context.js";
-import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, remoteSkillsCacheRoot, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
+import { canReadSkillCompanions, fetchRemoteSkillCatalogState, filterSkillDiscoveryMessages, loadSkillsByPaths, mergeDiscoveredSkills, pruneRemoteSkillsCache, remoteSkillsCacheRoot, remoteSkillToCatalogSkillInfo, type RemoteSkillCatalogEntry, type RemoteSkillCatalogOutcome, type SkillInfo } from "../extensibility.js";
 import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, applyYapModeToPrompt, buildSystemPrompt } from "../prompt.js";
 import {
   fetchConfiguredRemoteInstructions,
@@ -135,6 +136,13 @@ export class SessionManager {
   private readonly binPages = new Map<string, { session: AgentSession; page: BrowserBin }>();
   constructor(private readonly rt: AgentRuntime) {}
 
+  private activeSessionSkills(): string[] {
+    return [
+      ...(this.rt.config.skills ?? []),
+      ...[...(this.rt.activeSessions?.() ?? [])].flatMap((session) => session.config?.skills ?? []),
+    ];
+  }
+
   async newSession(
     cwd: string,
     additionalDirectories: readonly string[] = [],
@@ -177,6 +185,7 @@ export class SessionManager {
         ? Promise.resolve({ entries: [] as RemoteSkillCatalogEntry[], statusByHash: {} as Record<string, RemoteSkillCatalogOutcome> })
         : fetchRemoteSkillCatalogState(effectiveConfig.skills, {
             dataDir: effectiveConfig.dataDir,
+            preserveSkills: this.activeSessionSkills(),
             allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
             debug,
           }),
@@ -513,6 +522,7 @@ export class SessionManager {
       }),
       fetchRemoteSkillCatalogState(effectiveConfig.skills, {
         dataDir: effectiveConfig.dataDir,
+        preserveSkills: this.activeSessionSkills(),
         allowLocalWebRequests: effectiveConfig.allowLocalWebRequests === true,
         debug: this.rt.context.performanceLogger(effectiveConfig),
       }),
@@ -600,6 +610,7 @@ export class SessionManager {
             })
           : fetchRemoteSkillCatalogState(sourceCfg.skills, {
               dataDir: sourceCfg.dataDir,
+              preserveSkills: this.activeSessionSkills(),
               allowLocalWebRequests: sourceCfg.allowLocalWebRequests === true,
               debug: this.rt.context.performanceLogger(sourceCfg),
             }),
@@ -968,6 +979,13 @@ export class SessionManager {
     });
     this.rt.configReloadGeneration += 1;
     this.rt.catalog?.invalidate?.();
+    if (this.rt.config.dataDir) {
+      const keepSkills = [
+        ...(this.rt.config.skills ?? []),
+        ...[...(this.rt.activeSessions?.() ?? [])].flatMap((session) => session.config?.skills ?? []),
+      ];
+      void pruneRemoteSkillsCache(this.rt.config.dataDir, keepSkills).catch(() => {});
+    }
   }
 
   setSessionEfficientMode(session: AgentSession, efficientMode: boolean): void {
@@ -1127,6 +1145,7 @@ export class SessionManager {
         const page = new BrowserBin({
           dataDir: () => this.rt.config.dataDir,
           days: () => this.rt.config.recycleBinDays ?? 1,
+          maxTotalBytes: () => this.rt.config.recycleBinMaxMb === undefined ? undefined : this.rt.config.recycleBinMaxMb * BYTES_PER_MB,
           context: () => binContext(binSession),
           isBusy: async (affected) => {
             const sessions = new Set([binSession, ...(this.rt.activeSessions?.() ?? []),

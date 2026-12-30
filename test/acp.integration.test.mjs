@@ -863,10 +863,93 @@ test("ACP subagents are capability gated, restricted, and replayed under the par
     const legacy = await legacyClient.request("session/new", { cwd: workspace, mcpServers: [] });
     await legacyClient.request("session/prompt", { sessionId: legacy.sessionId, prompt: [{ type: "text", text: "Delegate child" }] });
     assert.equal(legacyClient.notifications.some((entry) => entry.params?.update?.sessionUpdate === "subagent_update"), false);
+    const legacyToolCalls = legacyClient.notifications.filter((entry) => entry.params?.update?.sessionUpdate === "tool_call");
+    assert.equal(legacyToolCalls.length, 1);
+    assert.equal(legacyToolCalls[0].params.update.name, "subagent");
+    assert.equal(legacyToolCalls.some((entry) => String(entry.params?.update?.title ?? "").includes("[subagent:")), false);
+    assert.ok(legacyClient.incomingRequests.some((entry) => entry.method === "session/request_permission" && entry.params.sessionId === legacy.sessionId));
     const store = new SessionStore(dataDir);
     assert.equal((await store.loadAsync(childId)).subagentParentSessionId, parent.sessionId);
     const legacyChildren = (await store.listAsync()).filter((entry) => entry.subagentParentSessionId === legacy.sessionId);
     assert.equal(legacyChildren.length, 1);
+
+    // Inject legacy forwarded subagent tool events, a reused parent tool id (also present in parent messages), and a genuine parent tool whose title starts with "[subagent: ".
+    const savedLegacy = await store.loadAsync(legacy.sessionId);
+    savedLegacy.messages.push(
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "legacy_child_call_1", type: "function", function: { name: "read_file", arguments: "{}" } },
+          { id: "parent_mcp_prefixed_1", type: "function", function: { name: "mcp_indexer", arguments: "{}" } },
+        ],
+      },
+      { role: "tool", tool_call_id: "legacy_child_call_1", content: "parent ok" },
+      { role: "tool", tool_call_id: "parent_mcp_prefixed_1", content: "indexed" },
+    );
+    savedLegacy.transcript.push(
+      {
+        id: "legacy-sub-call",
+        role: "event",
+        text: "",
+        event: { type: "tool_call", toolCallId: "legacy_child_call_1", title: "[subagent: Child worker] Read note.txt", kind: "read" },
+      },
+      {
+        id: "legacy-sub-update",
+        role: "event",
+        text: "",
+        event: { type: "tool_call_update", toolCallId: "legacy_child_call_1", status: "completed", content: [{ type: "content", content: { type: "text", text: "child ok" } }] },
+      },
+      {
+        id: "reused-parent-call",
+        role: "event",
+        text: "",
+        event: { type: "tool_call", toolCallId: "legacy_child_call_1", title: "Read parent.txt", kind: "read" },
+      },
+      {
+        id: "reused-parent-update",
+        role: "event",
+        text: "",
+        event: { type: "tool_call_update", toolCallId: "legacy_child_call_1", status: "completed", content: [{ type: "content", content: { type: "text", text: "parent ok" } }] },
+      },
+      {
+        id: "parent-mcp-call",
+        role: "event",
+        text: "",
+        event: { type: "tool_call", toolCallId: "parent_mcp_prefixed_1", title: "[subagent: Indexer] Search catalog", kind: "other" },
+      },
+      {
+        id: "parent-mcp-update",
+        role: "event",
+        text: "",
+        event: { type: "tool_call_update", toolCallId: "parent_mcp_prefixed_1", status: "completed", content: [{ type: "content", content: { type: "text", text: "indexed" } }] },
+      },
+    );
+    await store.saveAsync(savedLegacy);
+    await legacyClient.request("session/close", { sessionId: legacy.sessionId });
+    const beforeLegacyReplay = legacyClient.notifications.length;
+    await legacyClient.request("session/load", { sessionId: legacy.sessionId, cwd: workspace, mcpServers: [] });
+    const legacyReplay = legacyClient.notifications.slice(beforeLegacyReplay);
+    assert.equal(
+      legacyReplay.some((entry) => entry.params?.update?.title === "[subagent: Child worker] Read note.txt"),
+      false,
+    );
+    const reusedUpdates = legacyReplay.filter((entry) => entry.params?.update?.sessionUpdate === "tool_call_update" && entry.params?.update?.toolCallId === "legacy_child_call_1");
+    assert.equal(reusedUpdates.length, 1);
+    assert.equal(reusedUpdates[0].params.update.content?.[0]?.content?.text, "parent ok");
+    assert.equal(
+      legacyReplay.some((entry) => entry.params?.update?.sessionUpdate === "tool_call" && entry.params?.update?.toolCallId === "legacy_child_call_1" && entry.params?.update?.title === "Read parent.txt"),
+      true,
+    );
+    assert.equal(
+      legacyReplay.some((entry) => entry.params?.update?.sessionUpdate === "tool_call" && entry.params?.update?.toolCallId === "parent_mcp_prefixed_1"),
+      true,
+    );
+    assert.equal(
+      legacyReplay.some((entry) => entry.params?.update?.sessionUpdate === "tool_call_update" && entry.params?.update?.toolCallId === "parent_mcp_prefixed_1" && entry.params?.update?.status === "completed"),
+      true,
+    );
+
     await client.request("session/delete", { sessionId: parent.sessionId });
     await assert.rejects(async () => await store.loadAsync(childId), /Unknown session/);
     await legacyClient.request("session/delete", { sessionId: legacy.sessionId });

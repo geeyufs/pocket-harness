@@ -1,7 +1,7 @@
 import { abortError } from "../abort.js";
 import type { LlmToolCall } from "../llm.js";
 import { registerProjectWork } from "../recycleBin/activity.js";
-import type { AgentEvent, AgentHost } from "../types.js";
+import type { AgentHost } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { type AgentSession, CancelledWithOutputError, type ManagedSubagent, type SubagentRunStatus, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -113,14 +113,6 @@ export class SubagentExecManager {
 
     let exposedChild: Awaited<ReturnType<NonNullable<AgentHost["startSubagent"]>>> | undefined;
     let childFinished = false;
-    const safeHostEmit = async (event: AgentEvent): Promise<void> => {
-      if (session.deleted === true || session.backgroundWorkCancelled === true || child.deleted === true) return;
-      try {
-        await host.emit(event);
-      } catch {
-        if (!options.background) throw new Error("Failed to emit subagent event.");
-      }
-    };
 
     try {
       exposedChild = await host.startSubagent?.({
@@ -148,7 +140,6 @@ export class SubagentExecManager {
       return { output: `Error: Subagent failed: ${entry.error}`, status: "failed" };
     }
 
-    const subagentLabel = `[subagent: ${child.title ?? entry.title}] `;
     const forwardingHost: AgentHost =
       exposedChild?.host !== undefined
         ? {
@@ -167,16 +158,7 @@ export class SubagentExecManager {
             },
           }
         : {
-            emit: async (event) => {
-              if (event.type === "tool_call") {
-                const title = event.title.startsWith(subagentLabel)
-                  ? event.title
-                  : `${subagentLabel}${event.title}`;
-                await safeHostEmit({ ...event, title });
-              } else if (event.type === "tool_call_update") {
-                await safeHostEmit(event);
-              }
-            },
+            emit: async () => {},
             requestPermission: (request, permissionSignal) =>
               host.requestPermission(request, permissionSignal),
             ...(host.elicit === undefined
@@ -195,17 +177,17 @@ export class SubagentExecManager {
         if (entry.runId === runId) {
           if (event.type === "tool_call") {
             entry.stepCount += 1;
-            const cleanTitle = event.title.startsWith(subagentLabel)
-              ? event.title.slice(subagentLabel.length)
-              : event.title;
-            entry.activeTool = cleanTitle;
-            entry.lastTool = cleanTitle;
+            entry.activeTool = event.title;
+            entry.lastTool = event.title;
           } else if (
             event.type === "tool_call_update" &&
             (event.status === "completed" || event.status === "failed")
           ) {
             entry.activeTool = undefined;
           }
+        }
+        if (exposedChild?.host === undefined) {
+          return;
         }
         if (event.type !== "tool_call_update" || event.content === undefined) {
           await forwardingHost.emit(event);

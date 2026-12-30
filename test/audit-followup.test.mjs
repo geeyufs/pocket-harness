@@ -651,6 +651,12 @@ test("parallel subagent image updates obey the parent quota with either client c
       });
       assert.equal(await core.prompt(session, { text: "parent request" }, host, new AbortController().signal), "end_turn");
       const updates = events.map((event) => event.type === "subagent_event" ? event.event : event).filter((event) => event.type === "tool_call_update" && event.toolCallId.startsWith("picture-"));
+      if (!exposed) {
+        assert.equal(updates.length, 0, "unexposed subagent tool updates must not leak into the parent stream");
+        assert.equal(events.some((event) => event.type === "tool_call" && event.toolCallId.startsWith("picture-")), false);
+        assert.equal(fs.existsSync(path.join(root, "sessions", `${session.id}.attachments`)), false);
+        continue;
+      }
       const images = updates.flatMap((event) => (event.content ?? []).filter((block) => block.type === "content" && block.content.type === "image"));
       assert.equal(images.length, 1, `exposed=${exposed}`);
       assert.ok(updates.some((event) => event.content?.some((block) => /attachment limit/.test(block.content?.text ?? ""))), `exposed=${exposed}`);

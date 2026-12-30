@@ -201,9 +201,49 @@ export function registerSessionHandlers(app: acp.AgentApp, ctx: AcpAppContext): 
         pendingReplayEvent = undefined;
         await replayHost.emit(event);
       };
+      const parentToolCallIds = new Set<string>();
+      for (const message of [...(session.archivedMessages ?? []), ...session.messages]) {
+        if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+          for (const toolCall of message.tool_calls) {
+            if (typeof toolCall.id === "string") parentToolCallIds.add(toolCall.id);
+          }
+        } else if (message.role === "tool" && typeof message.tool_call_id === "string") {
+          parentToolCallIds.add(message.tool_call_id);
+        }
+      }
+      const nonPrefixedToolCallIds = new Set<string>();
+      for (const entry of session.transcript) {
+        if (
+          entry.role === "event" &&
+          entry.event?.type === "tool_call" &&
+          !entry.event.title.startsWith("[subagent: ")
+        ) {
+          nonPrefixedToolCallIds.add(entry.event.toolCallId);
+        }
+      }
+      const suppressedLegacySubagentToolCallIds = new Set<string>();
       for (const entry of session.transcript) {
         if (entry.role === "event") {
           if (entry.event !== undefined && entry.event.type !== "plan_update") {
+            if (entry.event.type === "tool_call") {
+              if (
+                entry.event.title.startsWith("[subagent: ") &&
+                (!parentToolCallIds.has(entry.event.toolCallId) ||
+                  nonPrefixedToolCallIds.has(entry.event.toolCallId))
+              ) {
+                suppressedLegacySubagentToolCallIds.add(entry.event.toolCallId);
+                continue;
+              }
+              suppressedLegacySubagentToolCallIds.delete(entry.event.toolCallId);
+            } else if (
+              entry.event.type === "tool_call_update" &&
+              suppressedLegacySubagentToolCallIds.has(entry.event.toolCallId)
+            ) {
+              if (entry.event.status === "completed" || entry.event.status === "failed") {
+                suppressedLegacySubagentToolCallIds.delete(entry.event.toolCallId);
+              }
+              continue;
+            }
             if (pendingReplayEvent !== undefined) {
               const merged = mergeAdjacentDeltaEvents(
                 pendingReplayEvent,

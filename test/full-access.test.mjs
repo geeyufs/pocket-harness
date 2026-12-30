@@ -304,6 +304,13 @@ test("revoking full access before execution requires permission for shell, plugi
           core.setSessionFullAccess(session, false);
         }
       },
+      startSubagent: async () => ({
+        host: {
+          emit: async (event) => host.emit(event),
+          requestPermission: (request, signal) => host.requestPermission(request, signal),
+        },
+        finish: async () => {},
+      }),
       requestPermission: async (request) => {
         permissions.push(request.name);
         return request.name === "workspace_extensions" ? "allow" : "deny";

@@ -1875,3 +1875,146 @@ test("the first normal prompt in a reopened session looks up only its stored sub
     removeDir(root);
   }
 });
+
+test("unexposed subagents keep inner tool events out of the parent stream while tracking progress", async () => {
+  const root = tempDir();
+  const sampleFile = path.join(root, "note.txt");
+  fs.writeFileSync(sampleFile, "hello from note\n", "utf8");
+  let bgSubagentId;
+
+  const server = http.createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    const body = JSON.parse(text);
+    const messages = body.messages ?? [];
+    const nonSystem = messages.filter((m) => m.role !== "system");
+    const last = nonSystem[nonSystem.length - 1];
+    const firstUser = messages.find((m) => m.role === "user")?.content ?? "";
+
+    // Child subagents: read sampleFile then answer
+    if (firstUser === "Inspect foreground" || firstUser === "Inspect background") {
+      if (last.role === "tool") {
+        sendSse(response, { content: `${firstUser} done` }, "stop");
+        return;
+      }
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: firstUser === "Inspect foreground" ? "child_fg_read" : "child_bg_read",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: JSON.stringify({ path: sampleFile }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+
+    // Parent turn: launch a foreground subagent, then a background subagent, then wait for it
+    if (last.role === "user") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "parent_fg_call",
+              type: "function",
+              function: {
+                name: "subagent",
+                arguments: JSON.stringify({
+                  description: "Foreground worker",
+                  prompt: "Inspect foreground",
+                }),
+              },
+            },
+            {
+              index: 1,
+              id: "parent_bg_call",
+              type: "function",
+              function: {
+                name: "subagent",
+                arguments: JSON.stringify({
+                  description: "Background worker",
+                  prompt: "Inspect background",
+                  background: true,
+                }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+
+    const bgToolResult = messages.find((m) => m.role === "tool" && m.tool_call_id === "parent_bg_call");
+    if (bgToolResult && !messages.some((m) => m.role === "tool" && m.tool_call_id === "parent_wait_call")) {
+      const match = String(bgToolResult.content).match(/subagent_id:\s*(\S+)/);
+      bgSubagentId = match?.[1];
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "parent_wait_call",
+              type: "function",
+              function: {
+                name: "subagent_wait",
+                arguments: JSON.stringify({ subagent_id: bgSubagentId }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+
+    sendSse(response, { content: "All subagents complete" }, "stop");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(path.join(root, "data"), { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(server.address().port, path.join(root, "data")), store);
+    const { events, host } = makeHost();
+    const session = await core.newSession(root);
+
+    const stop = await core.prompt(session, { text: "Run both workers" }, host, new AbortController().signal);
+    assert.equal(stop, "end_turn");
+
+    const toolCalls = events.filter((e) => e.type === "tool_call");
+    const toolUpdates = events.filter((e) => e.type === "tool_call_update");
+    assert.deepEqual(
+      toolCalls.map((e) => e.toolCallId),
+      ["parent_fg_call", "parent_bg_call", "parent_wait_call"],
+    );
+    assert.equal(
+      toolUpdates.some((e) => e.toolCallId === "child_fg_read" || e.toolCallId === "child_bg_read"),
+      false,
+    );
+    assert.equal(
+      toolCalls.some((e) => String(e.title ?? "").includes("[subagent:")),
+      false,
+    );
+
+    assert.ok(bgSubagentId);
+    const bgEntry = session.subagents?.get(bgSubagentId);
+    assert.ok(bgEntry);
+    assert.equal(bgEntry.status, "completed");
+    assert.equal(bgEntry.stepCount, 1);
+    assert.ok(bgEntry.lastTool && bgEntry.lastTool.includes("note.txt"));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});

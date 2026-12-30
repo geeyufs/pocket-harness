@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { promises as nativeFs } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -13,6 +14,7 @@ import { HarnessCore } from "../dist/agent.js";
 import { CliHost } from "../dist/cliHost.js";
 import { loadConfig } from "../dist/config.js";
 import { startConfigUiServer } from "../dist/configUi.js";
+import { activeProjectRoots, registerProjectRestore, registerProjectWork, RESTORE_BUSY } from "../dist/recycleBin/activity.js";
 import { BrowserBin } from "../dist/recycleBin/browser.js";
 import { prepareRestore, restore } from "../dist/recycleBin/restore.js";
 import { RecycleBin } from "../dist/recycleBin/store.js";
@@ -820,4 +822,260 @@ test("a locked tracking record leaves a partially consumed batch recoverable and
   const source = await fs.readFile(path.join(batch.directory, "source"), "utf8");
   assert.match(source, /"keep"/u);
   assert.doesNotMatch(source, /"remove"/u);
+});
+
+test("damaged project activity markers are skipped and cleaned up, live work still blocks restores, and markers sync before publish", async t => {
+  const base = await fs.mkdtemp(path.join(tmpdir(), "ph-activity-"));
+  const activityDir = path.join(base, "project-activity");
+  const projectA = path.join(base, "project-a");
+  const projectB = path.join(base, "project-b");
+  await fs.mkdir(activityDir, { recursive: true });
+  await fs.mkdir(projectA, { recursive: true });
+  await fs.mkdir(projectB, { recursive: true });
+  t.after(async () => {
+    await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const damagedPayloads = [
+    "",
+    '{"kind":"work","pid":123',
+    "\0\0\0\0",
+    "null",
+    "{}",
+    JSON.stringify({ kind: "work", pid: process.pid, startedAt: Date.now(), roots: ["relative/path"] }),
+    JSON.stringify({ kind: "work", pid: process.pid, startedAt: Date.now(), roots: [] }),
+    JSON.stringify({ kind: "work", pid: process.pid, startedAt: Date.now(), roots: [path.join(projectA, "bad\0path")] }),
+    JSON.stringify({ kind: "work", pid: -1, startedAt: Date.now(), roots: [projectA] }),
+  ];
+  const plantDamaged = async () => {
+    const paths = [];
+    for (const content of damagedPayloads) {
+      const marker = path.join(activityDir, `${randomUUID()}.json`);
+      await fs.writeFile(marker, content, "utf8");
+      paths.push(marker);
+    }
+    return paths;
+  };
+
+  // Directory with a marker-like name must be skipped without crashing or deleting it.
+  const folderEntry = path.join(activityDir, `${randomUUID()}.json`);
+  await fs.mkdir(folderEntry);
+  // Orphaned temp file left by a crash before rename.
+  const orphanTemp = path.join(activityDir, `${randomUUID()}.json.tmp`);
+  await fs.writeFile(orphanTemp, '{"kind":"work"', "utf8");
+
+  // Verify marker writes sync to disk before rename, and sync failure cleans up temp without publishing.
+  const events = [];
+  let failNextSync = true;
+  const open = nativeFs.open;
+  const rename = nativeFs.rename;
+  t.mock.method(nativeFs, "open", async (...args) => {
+    const handle = await open(...args);
+    const target = String(args[0]);
+    if (target.startsWith(activityDir) && target.endsWith(".json.tmp")) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (failNextSync) {
+          failNextSync = false;
+          throw Object.assign(new Error("Simulated disk sync failure"), { code: "EIO" });
+        }
+        events.push("sync");
+        return sync();
+      };
+    }
+    return handle;
+  });
+  t.mock.method(nativeFs, "rename", async (from, to) => {
+    if (String(from).startsWith(activityDir) && String(to).endsWith(".json")) {
+      events.push("rename");
+    }
+    return rename(from, to);
+  });
+
+  await assert.rejects(registerProjectWork([projectA], undefined, activityDir), /Simulated disk sync failure/u);
+  const afterFailedSync = await fs.readdir(activityDir);
+  assert.deepEqual(afterFailedSync.filter(name => name.endsWith(".json.tmp")), []);
+  assert.deepEqual(afterFailedSync.filter(name => name.endsWith(".json")), [path.basename(folderEntry)]);
+
+  const releaseA = await registerProjectWork([projectA], undefined, activityDir);
+  t.after(() => releaseA());
+  assert.deepEqual(events, ["sync", "rename"]);
+
+  // Plant damaged files and an orphaned temp file alongside live work in projectA.
+  const damagedFirst = await plantDamaged();
+  await fs.writeFile(orphanTemp, '{"kind":"work"', "utf8");
+  const roots = await activeProjectRoots(activityDir);
+  assert.deepEqual(roots, [projectA]);
+  for (const marker of damagedFirst) {
+    await assert.rejects(fs.access(marker), { code: "ENOENT" });
+  }
+  // Unlocked scan must leave in-flight/orphaned .tmp files and unexpected directories alone.
+  await fs.access(orphanTemp);
+  await fs.access(folderEntry);
+
+  // Live work in projectA must still block restore in projectA even when damaged markers exist.
+  const damagedSecond = await plantDamaged();
+  await assert.rejects(registerProjectRestore([projectA], activityDir), new RegExp(RESTORE_BUSY, "u"));
+
+  // Unrelated projectB can still register work and restore while projectA has live work and damaged files exist,
+  // and a full locked scan cleans up all remaining damaged markers and orphaned .tmp files.
+  const damagedThird = await plantDamaged();
+  const releaseBWork = await registerProjectWork([projectB], undefined, activityDir);
+  releaseBWork();
+  const releaseBRestore = await registerProjectRestore([projectB], activityDir);
+  releaseBRestore();
+  for (const marker of [...damagedSecond, ...damagedThird]) {
+    await assert.rejects(fs.access(marker), { code: "ENOENT" });
+  }
+  await assert.rejects(fs.access(orphanTemp), { code: "ENOENT" });
+  await fs.access(folderEntry);
+});
+
+test("damaged crash files in the shared activity folder do not block commands, background tasks, subagents, or Recycle Bin restores", async t => {
+  const base = await fs.mkdtemp(path.join(tmpdir(), "ph-crash-activity-"));
+  const home = path.join(base, "home");
+  const cwd = path.join(base, "project");
+  const dataDir = path.join(base, "data");
+  await fs.mkdir(home, { recursive: true });
+  await fs.mkdir(cwd, { recursive: true });
+  await fs.mkdir(dataDir, { recursive: true });
+  t.after(async () => {
+    await fs.rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const childEnv = { ...process.env, HOME: home, USERPROFILE: home, POCKET_HARNESS_NO_CONFIG: "1" };
+  const script = `
+    import assert from "node:assert/strict";
+    import { randomUUID } from "node:crypto";
+    import * as fs from "node:fs/promises";
+    import * as http from "node:http";
+    import * as path from "node:path";
+    import { HarnessCore } from "./dist/agent.js";
+    import { loadConfig } from "./dist/config.js";
+    import { BrowserBin } from "./dist/recycleBin/browser.js";
+    import { RecycleBin } from "./dist/recycleBin/store.js";
+    import { defaultRunningAgentsDir } from "./dist/runningAgents.js";
+    import { SessionStore } from "./dist/sessionStore.js";
+    import { detectShell, executeTool, ShellJobManager } from "./dist/tools.js";
+    import { canonicalizeForContainment, Workspace } from "./dist/workspace.js";
+
+    const [cwd, dataDir] = process.argv.slice(1);
+    const activityDir = path.join(canonicalizeForContainment(defaultRunningAgentsDir()), "project-activity");
+    const plantCrashFiles = async () => {
+      await fs.mkdir(activityDir, { recursive: true });
+      const files = [
+        path.join(activityDir, randomUUID() + ".json"),
+        path.join(activityDir, randomUUID() + ".json"),
+      ];
+      await fs.writeFile(files[0], "", "utf8");
+      await fs.writeFile(files[1], '{"kind":"work","pid":', "utf8");
+      return files;
+    };
+
+    const workspace = new Workspace(cwd);
+    const jobs = new ShellJobManager();
+
+    // 1. Foreground command succeeds and cleans up damaged crash files.
+    const fgCrash = await plantCrashFiles();
+    const fgCmd = detectShell().kind === "powershell" ? "Write-Output ok" : "echo ok";
+    const fg = await executeTool("shell", { command: fgCmd, timeout_ms: 10000 }, {
+      workspace, jobs, config: {}, signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(fg.isError, false, fg.output);
+    for (const file of fgCrash) await assert.rejects(fs.access(file), { code: "ENOENT" });
+
+    // 2. Background task succeeds despite damaged crash files, and while active still blocks Recycle Bin restore.
+    const bgCrash = await plantCrashFiles();
+    const bgCmd = detectShell().kind === "powershell" ? "Start-Sleep -Seconds 20" : "sleep 20";
+    const bg = await executeTool("shell", { command: bgCmd, background: true, timeout_ms: 20000 }, {
+      workspace, jobs, config: {}, signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(bg.isError, false, bg.output);
+    for (const file of bgCrash) await assert.rejects(fs.access(file), { code: "ENOENT" });
+
+    const original = path.join(cwd, "restore-me.txt");
+    await fs.writeFile(original, "saved", "utf8");
+    const bin = new RecycleBin(dataDir);
+    const batch = await bin.locked(() => bin.capture(
+      { session: "s1", project: cwd },
+      [{ original, bytes: 5, kind: "file" }],
+      () => {},
+    ));
+    await fs.unlink(original);
+    const browserBin = new BrowserBin({
+      dataDir: () => dataDir,
+      days: () => 1,
+      context: async () => ({ session: "s1", project: cwd }),
+      isBusy: async () => false,
+    });
+    const [item] = batch.items;
+
+    // With damaged files AND active background task, listing marks item busy and prepare is still blocked.
+    await plantCrashFiles();
+    const busyList = await browserBin.list();
+    assert.deepEqual(busyList.batches[0].busyIds, [item.id]);
+    await assert.rejects(browserBin.perform({ action: "prepare", ids: [item.id] }, async () => {}), /background commands or subagents/u);
+    jobs.kill(bg.rawOutput.job_id);
+    const stopped = await jobs.waitForClose(bg.rawOutput.job_id, 5000);
+    assert.notEqual(stopped?.status, "running");
+    assert.notEqual(stopped?.terminationUnconfirmed, true);
+
+    // 3. Subagent succeeds despite damaged crash files.
+    const subCrash = await plantCrashFiles();
+    let callCount = 0;
+    const model = http.createServer(async (request, response) => {
+      for await (const _ of request) {}
+      callCount += 1;
+      const delta = callCount === 1
+        ? { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "subagent", arguments: JSON.stringify({ description: "say hi", prompt: "say hi" }) } }] }
+        : { content: "Done." };
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      response.end("data: " + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: callCount === 1 ? "tool_calls" : "stop" }] }) + "\\n\\ndata: [DONE]\\n\\n");
+    });
+    await new Promise(resolve => model.listen(0, "127.0.0.1", resolve));
+    try {
+      const config = {
+        ...loadConfig({ noConfig: true }).config, dataDir, model: "fake", apiKey: "test",
+        baseUrl: "http://127.0.0.1:" + model.address().port + "/v1", apiStyle: "chat",
+        gitBackups: false, fullAccess: true, autoCompact: false, precomputeCompaction: false,
+      };
+      const core = new HarnessCore(config, new SessionStore(dataDir));
+      const session = await core.newSession(cwd);
+      const events = [];
+      const host = { emit(event) { events.push(event); }, requestPermission() { throw new Error("unexpected"); } };
+      const stop = await core.prompt(session, { text: "run subagent", generateTitle: false }, host, AbortSignal.timeout(10000));
+      assert.equal(stop, "end_turn");
+      assert.ok(callCount >= 3, "expected parent + subagent + final parent calls, got " + callCount);
+      for (const file of subCrash) await assert.rejects(fs.access(file), { code: "ENOENT" });
+    } finally {
+      model.closeAllConnections();
+      await new Promise(resolve => model.close(resolve));
+    }
+
+    // 4. Recycle Bin list, prepare, and restore succeed despite damaged crash files.
+    const restoreCrash = await plantCrashFiles();
+    const list = await browserBin.list();
+    assert.deepEqual(list.batches[0].busyIds, []);
+    for (const file of restoreCrash) await assert.rejects(fs.access(file), { code: "ENOENT" });
+    const restoreCrash2 = await plantCrashFiles();
+    const prepared = await browserBin.perform({ action: "prepare", ids: [item.id] }, async () => {});
+    for (const file of restoreCrash2) await assert.rejects(fs.access(file), { code: "ENOENT" });
+    const restoreCrash3 = await plantCrashFiles();
+    const restored = await browserBin.perform({ action: "restore", confirmation: prepared.confirmation, choices: {} }, async () => {});
+    assert.equal(restored.count, 1);
+    assert.equal(await fs.readFile(original, "utf8"), "saved");
+    for (const file of restoreCrash3) await assert.rejects(fs.access(file), { code: "ENOENT" });
+  `;
+
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", script, cwd, dataDir], {
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const [code, signal] = await once(child, "exit");
+  assert.equal(code, 0, `child exited with code=${code} signal=${signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
 });

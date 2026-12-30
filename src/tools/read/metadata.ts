@@ -3,7 +3,7 @@ import { throwIfAborted } from "../../abort.js";
 import { languageForFile } from "../../outline.js";
 import type { ToolResult } from "../../types.js";
 import { decodeTextBuffer, DEFAULT_READ_LINES, detectUtf16Bom, hasDisallowedBinaryControlByte, hasDisallowedTextControlChar, isChunkValidUtf8, MAX_LINE_COUNT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS } from "../common.js";
-import { detectImageMimeType, incompleteUtf8SuffixLength } from "./common.js";
+import { detectImageMimeType, incompleteUtf8SuffixLength, openRegularFileReadOnly, readRegularFileBuffer } from "./common.js";
 import { splitSearchLines } from "../search/format.js";
 
 interface FileLineStats {
@@ -22,7 +22,7 @@ export async function inspectFileLineStats(
   if (bytes === 0) {
     return { isBinary: false, lines: 0, lineCountStatus: "exact" };
   }
-  const handle = await fs.promises.open(filePath, "r");
+  const { handle } = await openRegularFileReadOnly(filePath);
   try {
     if (bytes >= 2) {
       const head = Buffer.alloc(12);
@@ -236,7 +236,7 @@ export async function buildFileMetadataResult(
     if (utf16Encoding !== undefined) {
       if (bytes <= MAX_LINE_COUNT_FILE_BYTES) {
         throwIfAborted(signal);
-        const fullBuffer = await fs.promises.readFile(filePath);
+        const { buffer: fullBuffer } = await readRegularFileBuffer(filePath, display);
         let decodedText: string;
         try {
           decodedText = decodeTextBuffer(fullBuffer, display, "read").text;
@@ -285,7 +285,7 @@ export async function buildFileMetadataResult(
       // UTF-16 file larger than the line-count scan limit: scan a bounded prefix.
       if (bytes % 2 !== 0) return binaryResult("binary file");
       const scanLimit = MAX_LINE_COUNT_FILE_BYTES - (MAX_LINE_COUNT_FILE_BYTES % 2);
-      const handle = await fs.promises.open(filePath, "r");
+      const { handle } = await openRegularFileReadOnly(filePath, display);
       let sample: Buffer;
       try {
         const buf = Buffer.allocUnsafe(scanLimit);
@@ -335,7 +335,7 @@ export async function buildFileMetadataResult(
   let sawInvalidUtf8 = false;
   let sawBinaryControlByte = false;
   let utf8Carry: Buffer = Buffer.alloc(0);
-  const handle = await fs.promises.open(filePath, "r");
+  const { handle } = await openRegularFileReadOnly(filePath, display);
   const buffer = Buffer.alloc(64 * 1024);
   try {
     while (bytesScanned < MAX_LINE_COUNT_FILE_BYTES && position < bytes) {

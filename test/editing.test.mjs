@@ -10,7 +10,8 @@ import { toolBatchInfo } from "../dist/agent/helpers.js";
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { describeToolCall, executeTool, formatEditNotFoundHint, renameWithWindowsRetry } from "../dist/tools.js";
-import { Workspace } from "../dist/workspace.js";
+import { commitPendingWrites } from "../dist/tools/edit/atomic.js";
+import { hasWindowsAlternateDataStream, Workspace } from "../dist/workspace.js";
 
 function tempDir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `pocket-harness-${name}-`));
@@ -1797,4 +1798,314 @@ test("apply_patch dry_run runs as read-only in the agent loop without permission
     removeDir(root);
     removeDir(dataDir);
   }
+});
+
+test("read-only files on Windows fail immediately with a read-only error instead of retrying as locked", async () => {
+  const root = tempDir("readonly-win");
+  const roPath = path.join(root, "locked-readonly.txt");
+  const tmpPath = path.join(root, "locked-readonly.tmp");
+  try {
+    fs.writeFileSync(roPath, "original\n", "utf8");
+    fs.writeFileSync(tmpPath, "updated\n", "utf8");
+    fs.chmodSync(roPath, 0o444);
+
+    // Cross-platform unit verification of renameWithWindowsRetry on a read-only target.
+    let attempts = 0;
+    const started = performance.now();
+    await assert.rejects(
+      () =>
+        renameWithWindowsRetry(tmpPath, roPath, {
+          platform: "win32",
+          retryDelaysMs: [500, 500],
+          renameFn: async () => {
+            attempts += 1;
+            const err = new Error("operation not permitted");
+            err.code = "EPERM";
+            throw err;
+          },
+        }),
+      (error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        assert.match(msg, /read-only/i);
+        assert.doesNotMatch(msg, /another process .* open or memory-mapped/i);
+        return true;
+      },
+    );
+    assert.equal(attempts, 1, "read-only file must fail on first attempt without retrying");
+    assert.ok(performance.now() - started < 250, "read-only failure must not sleep through retry delays");
+
+    // Transient lock errors from verifyUnchanged still retry, while verification EACCES on a
+    // read-only file is NOT misreported as a read-only rename failure.
+    let verifyBusyCalls = 0;
+    let renamedAfterBusy = false;
+    await renameWithWindowsRetry(tmpPath, roPath, {
+      platform: "win32",
+      retryDelaysMs: [1, 1],
+      verifyBeforeFirstAttempt: true,
+      verifyUnchanged: async () => {
+        verifyBusyCalls += 1;
+        if (verifyBusyCalls === 1) {
+          const err = new Error("resource busy");
+          err.code = "EBUSY";
+          throw err;
+        }
+      },
+      renameFn: async () => {
+        renamedAfterBusy = true;
+      },
+    });
+    assert.equal(verifyBusyCalls, 2);
+    assert.equal(renamedAfterBusy, true);
+
+    await assert.rejects(
+      () =>
+        renameWithWindowsRetry(tmpPath, roPath, {
+          platform: "win32",
+          retryDelaysMs: [1],
+          verifyBeforeFirstAttempt: true,
+          verifyUnchanged: async () => {
+            const err = new Error("permission denied during verification");
+            err.code = "EACCES";
+            throw err;
+          },
+          renameFn: async () => {
+            assert.fail("renameFn must not run when verification fails");
+          },
+        }),
+      (error) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        assert.doesNotMatch(msg, /read-only/i);
+        assert.match(msg, /permission denied during verification/i);
+        return true;
+      },
+    );
+
+    if (process.platform === "win32") {
+      const ctx = contextFor(root);
+      const workspace = ctx.workspace;
+
+      fs.writeFileSync(path.join(root, "source.txt"), "replacement\n", "utf8");
+      for (const [toolName, args] of [
+        ["write_file", { path: "locked-readonly.txt", content: "new content\n" }],
+        ["edit_file", { path: "locked-readonly.txt", old_string: "original", new_string: "changed" }],
+        ["edit_batch", { edits: [{ path: "locked-readonly.txt", old_string: "original", new_string: "changed" }] }],
+        ["apply_patch", { patch: "--- a/locked-readonly.txt\n+++ b/locked-readonly.txt\n@@ -1 +1 @@\n-original\n+patched\n" }],
+        ["copy_file", { source: "source.txt", destination: "locked-readonly.txt", overwrite: true }],
+      ]) {
+        const opStart = performance.now();
+        const res = await executeTool(toolName, args, ctx);
+        const elapsed = performance.now() - opStart;
+        assert.equal(res.isError, true, `${toolName} should fail on read-only file`);
+        assert.match(res.output, /read-only/i, `${toolName} should report read-only: ${res.output}`);
+        assert.doesNotMatch(res.output, /another process .* open or memory-mapped/i);
+        assert.ok(elapsed < 400, `${toolName} should fail immediately instead of retrying, took ${Math.round(elapsed)}ms`);
+      }
+      assert.equal(fs.readFileSync(roPath, "utf8"), "original\n");
+      assert.deepEqual(
+        fs.readdirSync(root).filter((name) => name.includes(".locked-readonly.txt.") && (name.endsWith(".tmp") || name.endsWith(".bak"))),
+        [],
+      );
+    }
+  } finally {
+    try { fs.chmodSync(roPath, 0o666); } catch {}
+    removeDir(root);
+  }
+});
+
+test("write, edit, batch edit, patch, and read tools consistently reject Windows alternate data streams", async () => {
+  assert.equal(hasWindowsAlternateDataStream("C:\\work\\note.txt", "win32"), false);
+  assert.equal(hasWindowsAlternateDataStream("\\\\?\\C:\\work\\note.txt", "win32"), false);
+  assert.equal(hasWindowsAlternateDataStream("\\\\server\\share\\note.txt", "win32"), false);
+  assert.equal(hasWindowsAlternateDataStream("C:\\work\\note.txt:hidden", "win32"), true);
+  assert.equal(hasWindowsAlternateDataStream("C:\\work\\note.txt:$DATA", "win32"), true);
+  assert.equal(hasWindowsAlternateDataStream("\\\\?\\C:\\work\\note.txt:secret", "win32"), true);
+  assert.equal(hasWindowsAlternateDataStream("\\\\server\\share\\note.txt:secret", "win32"), true);
+  assert.equal(hasWindowsAlternateDataStream("/tmp/a:b.txt", "linux"), false);
+
+  if (process.platform === "win32") {
+    const root = tempDir("ads-reject");
+    try {
+      fs.writeFileSync(path.join(root, "note.txt"), "hello\n", "utf8");
+      const ctx = contextFor(root);
+      const workspace = ctx.workspace;
+
+      assert.throws(() => describeToolCall("write_file", { path: "note.txt:hidden", content: "secret" }, workspace), /Alternate data streams/i);
+      assert.throws(() => describeToolCall("edit_file", { path: "note.txt:hidden", old_string: "a", new_string: "b" }, workspace), /Alternate data streams/i);
+      assert.throws(() => describeToolCall("read_file", { path: "note.txt:hidden" }, workspace), /Alternate data streams/i);
+
+      for (const [toolName, args] of [
+        ["write_file", { path: "note.txt:hidden", content: "secret" }],
+        ["write_file", { path: "note.txt:$DATA", content: "secret" }],
+        ["edit_file", { path: "note.txt:hidden", old_string: "hello", new_string: "world" }],
+        ["edit_batch", { edits: [{ path: "note.txt:hidden", old_string: "hello", new_string: "world" }] }],
+        ["apply_patch", { patch: "--- /dev/null\n+++ b/note.txt:hidden\n@@ -0,0 +1 @@\n+secret\n" }],
+        ["apply_patch", { patch: "--- a/note.txt:hidden\n+++ b/note.txt:hidden\n@@ -1 +1 @@\n-hello\n+secret\n" }],
+        ["read_file", { path: "note.txt:hidden" }],
+      ]) {
+        const res = await executeTool(toolName, args, ctx);
+        assert.equal(res.isError, true, `${toolName} must reject Windows alternate data streams`);
+        assert.match(res.output, /Alternate data streams/i, `${toolName}: ${res.output}`);
+      }
+      assert.equal(fs.existsSync(path.join(root, "note.txt:hidden")), false);
+      assert.equal(fs.readFileSync(path.join(root, "note.txt"), "utf8"), "hello\n");
+    } finally {
+      removeDir(root);
+    }
+  }
+});
+
+test("write_file overwriting a file above the snapshot size limit does not open it for reading", async () => {
+  const root = tempDir("write-large-unreadable");
+  const targetPath = path.join(root, "large.bin");
+  const origStat = fs.promises.stat;
+  const origOpen = fs.promises.open;
+  try {
+    fs.writeFileSync(targetPath, "placeholder", "utf8");
+    const realStat = fs.statSync(targetPath);
+    const fakeLargeStat = Object.assign(Object.create(Object.getPrototypeOf(realStat)), realStat, {
+      size: 20_000_001,
+    });
+    fs.promises.stat = async (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(targetPath)) return fakeLargeStat;
+      return origStat.call(fs.promises, p, ...rest);
+    };
+    fs.promises.open = async (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(targetPath)) {
+        const err = new Error("permission denied");
+        err.code = "EACCES";
+        throw err;
+      }
+      return origOpen.call(fs.promises, p, ...rest);
+    };
+
+    const res = await executeTool("write_file", { path: "large.bin", content: "replaced\n" }, contextFor(root));
+    assert.equal(res.isError, false, res.output);
+    assert.equal(fs.readFileSync(targetPath, "utf8"), "replaced\n");
+  } finally {
+    fs.promises.stat = origStat;
+    fs.promises.open = origOpen;
+    removeDir(root);
+  }
+});
+
+test("commitPendingWrites rejects a concurrently grown file before reading it into memory and preserves Windows rollback metadata", async () => {
+  const root = tempDir("commit-rollback-meta");
+  const grownPath = path.join(root, "grown.txt");
+  const origOpen = fs.promises.open;
+  try {
+    fs.writeFileSync(grownPath, "small\n", "utf8");
+    const realStat = fs.statSync(grownPath);
+    const hugeStat = Object.assign(Object.create(Object.getPrototypeOf(realStat)), realStat, {
+      size: 1024 * 1024 * 1024,
+    });
+    let readFileCalled = false;
+    fs.promises.open = async (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(grownPath)) {
+        return {
+          stat: async () => hugeStat,
+          readFile: async () => {
+            readFileCalled = true;
+            return Buffer.alloc(0);
+          },
+          close: async () => {},
+        };
+      }
+      return origOpen.call(fs.promises, p, ...rest);
+    };
+
+    await assert.rejects(
+      () =>
+        commitPendingWrites([
+          {
+            filePath: grownPath,
+            original: "small\n",
+            existed: true,
+            text: "edited\n",
+            deleted: false,
+            replacements: 1,
+          },
+        ]),
+      /modified by another process/i,
+    );
+    assert.equal(readFileCalled, false, "backup staging must reject size mismatch before calling readFile()");
+
+    // Also verify bounded read when the file grows after handle.stat() matches expected length.
+    const racingPayload = Buffer.alloc(128 * 1024, 0x61);
+    let totalBytesRead = 0;
+    const matchingStat = Object.assign(Object.create(Object.getPrototypeOf(realStat)), realStat, {
+      size: 5,
+    });
+    fs.promises.open = async (p, ...rest) => {
+      if (path.resolve(String(p)) === path.resolve(grownPath)) {
+        return {
+          stat: async () => matchingStat,
+          read: async (buffer, offset, length, position) => {
+            const pos = position ?? 0;
+            const toCopy = Math.min(length, Math.max(0, racingPayload.length - pos));
+            racingPayload.copy(buffer, offset, pos, pos + toCopy);
+            totalBytesRead += toCopy;
+            return { bytesRead: toCopy, buffer };
+          },
+          readFile: async () => {
+            assert.fail("verification must use bounded reads instead of unbounded readFile()");
+          },
+          close: async () => {},
+        };
+      }
+      return origOpen.call(fs.promises, p, ...rest);
+    };
+
+    await assert.rejects(
+      () =>
+        commitPendingWrites([
+          {
+            filePath: grownPath,
+            original: "small",
+            existed: true,
+            text: "edited",
+            deleted: false,
+            replacements: 1,
+          },
+        ]),
+      /modified by another process/i,
+    );
+    assert.ok(totalBytesRead <= 6, `expected bounded read of at most 6 bytes, read ${totalBytesRead}`);
+  } finally {
+    fs.promises.open = origOpen;
+  }
+
+  if (process.platform === "win32") {
+    const firstPath = path.join(root, "first.txt");
+    const secondPath = path.join(root, "second.txt");
+    try {
+      fs.writeFileSync(firstPath, "keep-me\n", "utf8");
+      fs.writeFileSync(`${firstPath}:meta`, "ntfs-metadata", "utf8");
+      fs.chmodSync(firstPath, 0o444);
+      fs.writeFileSync(secondPath, "blocked\n", "utf8");
+      fs.chmodSync(secondPath, 0o444);
+
+      const patch = [
+        "--- a/first.txt",
+        "+++ /dev/null",
+        "@@ -1 +0,0 @@",
+        "-keep-me",
+        "--- a/second.txt",
+        "+++ b/second.txt",
+        "@@ -1 +1 @@",
+        "-blocked",
+        "+changed",
+        "",
+      ].join("\n");
+      const res = await executeTool("apply_patch", { patch }, contextFor(root));
+      assert.equal(res.isError, true);
+      assert.match(res.output, /read-only/i);
+      assert.equal(fs.readFileSync(firstPath, "utf8"), "keep-me\n");
+      assert.equal(fs.statSync(firstPath).mode & 0o222, 0, "rolled-back file must stay read-only");
+      assert.equal(fs.readFileSync(`${firstPath}:meta`, "utf8"), "ntfs-metadata");
+    } finally {
+      try { fs.chmodSync(firstPath, 0o666); } catch {}
+      try { fs.chmodSync(secondPath, 0o666); } catch {}
+    }
+  }
+  removeDir(root);
 });

@@ -4,6 +4,7 @@ import type { ToolContext } from "../../types.js";
 import { booleanArg, stringArg, textContent, ToolInputError } from "../common.js";
 import { createGitRevisionRepoResolver, lookupGitTreeEntry, parseGitRevisionArg, readGitRevisionTextFile, toGitRepoRelativePathLexical } from "../git/exec.js";
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile } from "./atomic.js";
+import { readRegularFileBuffer } from "../read/common.js";
 import { sameEntry } from "../../recycleBin/deletion.js";
 import { isGitPath, statIfPresent } from "../../recycleBin/store.js";
 import { preparedEdit, type PreparedEdit, toolEditBatch, validateEditTargets } from "./ops.js";
@@ -673,7 +674,7 @@ export async function toolApplyPatch(args: Record<string, unknown>, context: Too
       const expected = file.originalBytes ?? Buffer.from(file.original, "utf8");
       if (path.relative(entry.path, context.workspace.resolve(entry.path, "write")) !== "" ||
           !sameEntry(await statIfPresent(entry.path), entry.stat) ||
-          !(await fs.promises.readFile(entry.path)).equals(expected)) {
+          !(await readRegularFileBuffer(entry.path, entry.path)).buffer.equals(expected)) {
         throw new Error(`Path changed after preview: ${entry.path}`);
       }
     }, runWrite);

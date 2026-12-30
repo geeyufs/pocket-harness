@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { throwIfAborted } from "../../abort.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, DEFAULT_READ_LINES, errorMessage, integerArg, MAX_MODEL_OUTPUT_CHARS, MAX_READ_LINES, MAX_READ_SLICES, stringArg, ToolInputError, truncateMiddle } from "../common.js";
-import { sliceWithinChars } from "./common.js";
+import { openRegularFileReadOnly, sliceWithinChars } from "./common.js";
 import { buildFileOutlineResult } from "./outline.js";
 import { buildFileMetadataResult } from "./metadata.js";
 
@@ -46,7 +46,7 @@ export async function toolReadFileBatch(
         let headSlice: Buffer | undefined;
         if (stat.isFile() && stat.size >= 2) {
           const head = Buffer.alloc(12);
-          const peekHandle = await fs.promises.open(filePath, "r");
+          const { handle: peekHandle } = await openRegularFileReadOnly(filePath, display);
           try {
             const { bytesRead } = await peekHandle.read(head, 0, Math.min(12, stat.size), 0);
             headSlice = head.subarray(0, bytesRead);

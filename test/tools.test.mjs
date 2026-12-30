@@ -1331,3 +1331,78 @@ test("system prompt and shell tool descriptions direct file inspection to built-
     removeDir(root);
   }
 });
+
+test("read_file, write_file, and edit_file reject non-regular special files without opening them", async () => {
+  const root = tempDir("special-files");
+  try {
+    const workspace = new Workspace(root, [], { allowOutsideRoots: true });
+    const ctx = contextFor(workspace, makeConfig(root));
+    const fakePipe = path.join(root, "named-pipe");
+    fs.writeFileSync(fakePipe, "placeholder", "utf8");
+
+    // Cross-platform verification with a mocked FIFO/device stat: none of the tools may open or read it.
+    const origStat = fs.promises.stat;
+    const origOpen = fs.promises.open;
+    const origReadFile = fs.promises.readFile;
+    let openedSpecial = false;
+    fs.promises.stat = async (target, ...rest) => {
+      if (path.resolve(String(target)).toLowerCase() === path.resolve(fakePipe).toLowerCase()) {
+        return {
+          isFile: () => false,
+          isDirectory: () => false,
+          isFIFO: () => true,
+          isCharacterDevice: () => false,
+          isBlockDevice: () => false,
+          isSocket: () => false,
+          isSymbolicLink: () => false,
+          size: 0,
+          dev: 1,
+          ino: 1,
+          mtimeMs: 0,
+          mode: 0o010600,
+        };
+      }
+      return origStat.call(fs.promises, target, ...rest);
+    };
+    fs.promises.open = async (target, ...rest) => {
+      if (path.resolve(String(target)).toLowerCase() === path.resolve(fakePipe).toLowerCase()) {
+        openedSpecial = true;
+      }
+      return origOpen.call(fs.promises, target, ...rest);
+    };
+    fs.promises.readFile = async (target, ...rest) => {
+      if (path.resolve(String(target)).toLowerCase() === path.resolve(fakePipe).toLowerCase()) {
+        openedSpecial = true;
+      }
+      return origReadFile.call(fs.promises, target, ...rest);
+    };
+    try {
+      const readRes = await executeTool("read_file", { path: "named-pipe" }, ctx);
+      assert.equal(readRes.isError, true);
+      assert.match(readRes.output, /not a regular file/i);
+
+      const writeRes = await executeTool("write_file", { path: "named-pipe", content: "blocked" }, ctx);
+      assert.equal(writeRes.isError, true);
+      assert.match(writeRes.output, /not a regular file/i);
+
+      const editRes = await executeTool("edit_file", { path: "named-pipe", old_string: "placeholder", new_string: "blocked" }, ctx);
+      assert.equal(editRes.isError, true);
+      assert.match(editRes.output, /not a regular file/i);
+
+      assert.equal(openedSpecial, false, "tools must reject special files before opening them");
+    } finally {
+      fs.promises.stat = origStat;
+      fs.promises.open = origOpen;
+      fs.promises.readFile = origReadFile;
+    }
+
+    // Real OS special device check on Windows (\\.\NUL character device).
+    if (process.platform === "win32") {
+      const nulRead = await executeTool("read_file", { path: "\\\\.\\NUL" }, ctx);
+      assert.equal(nulRead.isError, true);
+      assert.match(nulRead.output, /not a regular file/i);
+    }
+  } finally {
+    removeDir(root);
+  }
+});

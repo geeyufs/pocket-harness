@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { abortError, throwIfAborted } from "../../abort.js";
 import type { ToolContext, ToolContent, ToolResult } from "../../types.js";
 import { decodeTextBuffer, errorMessage, makeConversionAcpNote, makeDiffContent, MAX_EDIT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
+import { openRegularFileReadOnly, readRegularFileBuffer } from "../read/common.js";
 
 const WINDOWS_RETRYABLE_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES", "UNKNOWN"]);
 
@@ -18,6 +19,15 @@ function isWindowsLockError(error: unknown): boolean {
     (typeof err.code === "string" && WINDOWS_RETRYABLE_FS_CODES.has(err.code)) ||
     err.errno === WINDOWS_USER_MAPPED_SECTION_ERRNO
   );
+}
+
+async function isWindowsReadOnlyFile(targetPath: string): Promise<boolean> {
+  try {
+    const stat = await fs.promises.lstat(targetPath);
+    return stat.isFile() && (stat.mode & 0o222) === 0;
+  } catch {
+    return false;
+  }
 }
 
 function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
@@ -39,6 +49,86 @@ function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+async function readVerifiedRegularFile(
+  targetPath: string,
+  expectedOriginal: Buffer | string,
+  options: { allowMissing?: boolean } = {},
+): Promise<{ buffer: Buffer; stat: fs.Stats } | null> {
+  const expectedBytes = Buffer.isBuffer(expectedOriginal)
+    ? expectedOriginal
+    : Buffer.from(expectedOriginal, "utf8");
+  let handle: fs.promises.FileHandle;
+  let stat: fs.Stats;
+  try {
+    ({ handle, stat } = await openRegularFileReadOnly(targetPath, targetPath));
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === "ENOENT") {
+      if (options.allowMissing) return null;
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
+      );
+    }
+    throw error;
+  }
+  try {
+    if (stat.size !== expectedBytes.length) {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
+      );
+    }
+    const maxRead = expectedBytes.length + 1;
+    const buf = Buffer.allocUnsafe(maxRead);
+    let offset = 0;
+    while (offset < maxRead) {
+      const { bytesRead } = await handle.read(buf, offset, maxRead - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== expectedBytes.length) {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
+      );
+    }
+    const current = buf.subarray(0, offset);
+    if (!current.equals(expectedBytes)) {
+      throw new Error(
+        `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
+      );
+    }
+    return { buffer: current, stat };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function copyRegularFileNonBlocking(
+  sourcePath: string,
+  targetPath: string,
+  createExclusive: boolean,
+): Promise<void> {
+  const { buffer, stat: sourceStat } = await readRegularFileBuffer(sourcePath, sourcePath);
+  const mode = sourceStat.mode & 0o7777;
+  const nonBlockFlag = typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+  const openFlags = createExclusive
+    ? fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | nonBlockFlag
+    : fs.constants.O_WRONLY | nonBlockFlag;
+  const dstHandle = await fs.promises.open(targetPath, openFlags, mode & 0o777);
+  try {
+    const dstStat = await dstHandle.stat();
+    if (!dstStat.isFile()) {
+      throw new Error(`${targetPath} is not a regular file.`);
+    }
+    if (!createExclusive) {
+      await dstHandle.truncate(0);
+    }
+    await dstHandle.writeFile(buffer);
+    await dstHandle.chmod(mode);
+  } finally {
+    await dstHandle.close();
+  }
+}
+
 async function verifyTargetUnchanged(
   targetPath: string,
   expectedOriginal: Buffer | string | null,
@@ -58,26 +148,7 @@ async function verifyTargetUnchanged(
     }
     return;
   }
-  let current: Buffer;
-  try {
-    current = await fs.promises.readFile(targetPath);
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === "ENOENT") {
-      throw new Error(
-        `Aborted edit for ${targetPath}: the file was removed by another process before the edit could be applied.`,
-      );
-    }
-    throw error;
-  }
-  const expectedBytes = Buffer.isBuffer(expectedOriginal)
-    ? expectedOriginal
-    : Buffer.from(expectedOriginal, "utf8");
-  if (!current.equals(expectedBytes)) {
-    throw new Error(
-      `Aborted edit for ${targetPath}: the file was modified by another process before the edit could be applied.`,
-    );
-  }
+  await readVerifiedRegularFile(targetPath, expectedOriginal);
 }
 
 export async function renameWithWindowsRetry(
@@ -98,19 +169,27 @@ export async function renameWithWindowsRetry(
   let attempt = 0;
   while (true) {
     if (options.signal !== undefined) throwIfAborted(options.signal);
+    let renaming = false;
     try {
       if ((attempt > 0 || options.verifyBeforeFirstAttempt === true) && options.verifyUnchanged !== undefined) {
         await options.verifyUnchanged();
         if (options.signal !== undefined) throwIfAborted(options.signal);
       }
+      renaming = true;
       await renameFn(sourcePath, targetPath);
       return;
     } catch (error) {
       if (platform !== "win32" || !isWindowsLockError(error)) {
         throw error;
       }
+      const err = error as NodeJS.ErrnoException;
+      if (renaming && (err.code === "EPERM" || err.code === "EACCES") && (await isWindowsReadOnlyFile(targetPath))) {
+        throw new Error(
+          `Failed to replace ${targetPath}: the file is read-only (${err.code}: ${err.message}). Clear the read-only attribute before editing or replacing it.`,
+          { cause: error },
+        );
+      }
       if (attempt >= retryDelays.length) {
-        const err = error as NodeJS.ErrnoException;
         const codeLabel = err.code ?? (err.errno !== undefined ? `errno ${err.errno}` : "unknown error");
         const wrapped = new Error(
           `Failed to replace ${targetPath} after ${attempt + 1} attempts (${codeLabel}: ${err.message}). On Windows this usually means another process (such as a test runner, typechecker, or antivirus) has the file open or memory-mapped.`,
@@ -222,17 +301,9 @@ export async function readExistingTextFile(
   filePath: string,
   displayPath: string,
 ): Promise<{ text: string; bytes: Buffer; convertedFrom?: string }> {
-  let stat: fs.Stats;
   let buffer: Buffer;
   try {
-    stat = await fs.promises.stat(filePath);
-    if (!stat.isFile()) throw new Error(`${displayPath} is not a regular file.`);
-    if (stat.size > MAX_EDIT_FILE_BYTES) {
-      throw new Error(
-        `${displayPath} is too large to read for editing (${stat.size} bytes, limit ${MAX_EDIT_FILE_BYTES}).`,
-      );
-    }
-    buffer = await fs.promises.readFile(filePath);
+    buffer = (await readRegularFileBuffer(filePath, displayPath, MAX_EDIT_FILE_BYTES)).buffer;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw new Error(`File not found: ${displayPath}.`);
@@ -318,7 +389,26 @@ export async function commitPendingWrites(
           directory,
           `.${path.basename(file.filePath)}.${token}.bak`,
         );
-        await fs.promises.copyFile(file.filePath, entry.backupPath);
+        const expectedOriginal =
+          file.originalBytes ?? file.loadOriginalBytes?.() ?? file.original;
+        if (process.platform === "win32") {
+          await readVerifiedRegularFile(file.filePath, expectedOriginal);
+          await fs.promises.copyFile(file.filePath, entry.backupPath);
+        } else {
+          const verified = await readVerifiedRegularFile(file.filePath, expectedOriginal);
+          const backupMode = verified!.stat.mode & 0o7777;
+          const backupHandle = await fs.promises.open(
+            entry.backupPath,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+            backupMode & 0o777,
+          );
+          try {
+            await backupHandle.writeFile(verified!.buffer);
+            await backupHandle.chmod(backupMode);
+          } finally {
+            await backupHandle.close();
+          }
+        }
       }
     }
     for (const entry of staged) {
@@ -332,7 +422,21 @@ export async function commitPendingWrites(
         try {
           await fs.promises.unlink(entry.file.filePath);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          const err = error as NodeJS.ErrnoException;
+          if (err.code === "ENOENT") {
+            // Already removed.
+          } else if (
+            process.platform === "win32" &&
+            (err.code === "EPERM" || err.code === "EACCES") &&
+            (await isWindowsReadOnlyFile(entry.file.filePath))
+          ) {
+            throw new Error(
+              `Failed to delete ${entry.file.filePath}: the file is read-only (${err.code}: ${err.message}). Clear the read-only attribute before deleting it.`,
+              { cause: error },
+            );
+          } else {
+            throw error;
+          }
         }
       } else {
         await renameWithWindowsRetry(entry.tempPath!, entry.file.filePath, {
@@ -392,7 +496,11 @@ export async function commitPendingWrites(
             } else {
               try {
                 await verifyRollbackTarget();
-                await fs.promises.copyFile(backupPath, entry.file.filePath);
+                if (process.platform === "win32") {
+                  await fs.promises.copyFile(backupPath, entry.file.filePath);
+                } else {
+                  await copyRegularFileNonBlocking(backupPath, entry.file.filePath, entry.file.deleted);
+                }
               } catch {
                 // Preserve the backup file so the original contents are not lost if rollback fails.
                 preservedBackups.add(backupPath);
@@ -408,20 +516,9 @@ export async function commitPendingWrites(
           await renameWithWindowsRetry(entry.file.filePath, entry.file.filePath, {
             verifyUnchanged: async () => {
               checkPath?.(entry.file.filePath);
-              let current: Buffer;
-              try {
-                current = await fs.promises.readFile(entry.file.filePath);
-              } catch (readErr) {
-                if ((readErr as NodeJS.ErrnoException).code === "ENOENT") return;
-                throw readErr;
-              }
               const expectedCreated =
                 entry.file.bytes ?? entry.file.loadBytes?.() ?? Buffer.from(entry.file.text, "utf8");
-              if (!current.equals(expectedCreated)) {
-                throw new Error(
-                  `Aborted edit for ${entry.file.filePath}: the file was modified by another process before the edit could be applied.`,
-                );
-              }
+              await readVerifiedRegularFile(entry.file.filePath, expectedCreated, { allowMissing: true });
             },
             verifyBeforeFirstAttempt: true,
             renameFn: async () => {

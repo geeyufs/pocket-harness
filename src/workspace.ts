@@ -75,6 +75,15 @@ export function canonicalizeForContainment(input: string): string {
   return path.resolve(current, ...missing);
 }
 
+export function hasWindowsAlternateDataStream(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32") return false;
+  const normalized = path.win32.resolve(filePath);
+  return normalized.slice(path.win32.parse(normalized).root.length).includes(":");
+}
+
 export function pathIsWithinRoot(candidate: string, root: string): boolean {
   const relative = path.relative(root, candidate);
   return (
@@ -225,10 +234,21 @@ export class Workspace {
 
   // Only read_file gets this exception. Never advertise it as a workspace root.
   resolveReadableFile(inputPath: string): string {
+    if (typeof inputPath === "string" && inputPath.trim().length > 0 && !inputPath.includes("\0")) {
+      const literal = path.isAbsolute(inputPath)
+        ? inputPath
+        : path.resolve(this.cwd, inputPath);
+      if (hasWindowsAlternateDataStream(literal)) {
+        throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
+      }
+    }
     const root = this.t3AttachmentsDir;
     if (root !== undefined && path.isAbsolute(inputPath) && !this.isForeignNetworkPath(inputPath) &&
         pathIsWithinRoot(path.resolve(inputPath), root)) {
       const canonical = canonicalizeForContainment(inputPath);
+      if (hasWindowsAlternateDataStream(canonical)) {
+        throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
+      }
       this.checkPrivatePath(canonical);
       if (this.isT3Attachment(canonical)) return canonical;
     }
@@ -247,6 +267,9 @@ export class Workspace {
           canonical = canonicalizeForContainment(candidate);
         } catch (error) {
           throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
+        }
+        if (hasWindowsAlternateDataStream(canonical)) {
+          throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
         }
         this.checkPrivatePath(canonical);
         if (this.isReadableExtraPath(canonical) || this.isReadableSkillPath(canonical)) return canonical;
@@ -300,6 +323,9 @@ export class Workspace {
     const candidate = path.isAbsolute(inputPath)
       ? path.resolve(inputPath)
       : path.resolve(this.cwd, inputPath);
+    if (hasWindowsAlternateDataStream(candidate)) {
+      throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
+    }
     this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
@@ -324,6 +350,9 @@ export class Workspace {
     const candidate = path.isAbsolute(inputPath)
       ? inputPath
       : path.resolve(this.cwd, inputPath);
+    if (hasWindowsAlternateDataStream(candidate)) {
+      throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
+    }
     this.checkPrivatePath(candidate);
     if (!this.allowOutsideRoots && this.isForeignNetworkPath(candidate)) {
       throw new WorkspaceError(
@@ -335,6 +364,9 @@ export class Workspace {
       canonical = canonicalizeForContainment(candidate);
     } catch (error) {
       throw new WorkspaceError(`Could not resolve ${inputPath}: ${errorText(error)}`);
+    }
+    if (hasWindowsAlternateDataStream(canonical)) {
+      throw new WorkspaceError("Alternate data streams are unsupported by file operations.");
     }
     this.checkPrivatePath(canonical);
     if (!this.allowOutsideRoots && !this.contains(canonical)) {

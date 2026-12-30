@@ -8,7 +8,7 @@ import { isProviderNativeImageMime } from "../../imageDecoders.js";
 import { languageForFile } from "../../outline.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { booleanArg, DEFAULT_READ_LINES, detectUtf16Bom, formatT3FileExcerptText, integerArg, isChunkValidUtf8, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, MAX_MODEL_OUTPUT_CHARS, MAX_READ_IMAGE_BYTES, MAX_READ_LINES, MAX_READ_RAW_IMAGE_BYTES, MAX_READ_SCAN_BYTES, stringArg, ToolInputError } from "../common.js";
-import { detectImageMimeType, incompleteUtf8SuffixLength, MAX_IMAGE_HEADER_PEEK_BYTES, readBoundedFileBuffer, readWholeDecodedFile, utf8PrefixWithinChars } from "./common.js";
+import { detectImageMimeType, incompleteUtf8SuffixLength, MAX_IMAGE_HEADER_PEEK_BYTES, openRegularFileReadOnly, readBoundedFileBuffer, readWholeDecodedFile, utf8PrefixWithinChars } from "./common.js";
 import { buildFileOutlineResult, buildFileSymbolResult } from "./outline.js";
 import { buildFileMetadataResult } from "./metadata.js";
 import { parseReadSlicesArg, toolReadFileBatch, toolReadFileSlices } from "./slices.js";
@@ -109,7 +109,7 @@ export async function toolReadFile(
   let headSlice: Buffer | undefined;
   if (stat.isFile() && stat.size >= 2) {
     const head = Buffer.alloc(MAX_IMAGE_HEADER_PEEK_BYTES);
-    const peekHandle = await fs.promises.open(filePath, "r");
+    const { handle: peekHandle } = await openRegularFileReadOnly(filePath, display);
     let headBytes = 0;
     try {
       const readRes = await peekHandle.read(head, 0, Math.min(MAX_IMAGE_HEADER_PEEK_BYTES, stat.size), 0);
@@ -162,7 +162,7 @@ export async function toolReadFile(
       }
       const chunks: Buffer[] = [];
       let totalBytes = 0;
-      const imgHandle = await fs.promises.open(filePath, "r");
+      const { handle: imgHandle } = await openRegularFileReadOnly(filePath, display);
       try {
         const chunkBuf = Buffer.alloc(64 * 1024);
         while (true) {
@@ -255,6 +255,9 @@ export async function toolReadFile(
       ...(cursorArg === undefined ? {} : { cursor: cursorArg }),
       ...(rawTopLevelOnly === undefined ? {} : { topLevelOnly: rawTopLevelOnly }),
     });
+  }
+  if (!stat.isFile()) {
+    throw new Error(`${display} is not a regular file and cannot be read.`);
   }
   const effectiveMaxOutputChars = internalOptions?.maxOutputChars ?? MAX_MODEL_OUTPUT_CHARS;
   const reserveForBudget =
@@ -414,7 +417,7 @@ export async function toolReadFile(
     return true;
   };
 
-  const handle = await fs.promises.open(filePath, "r");
+  const { handle } = await openRegularFileReadOnly(filePath, display);
   const buffer = Buffer.alloc(64 * 1024);
   try {
     while (!stoppedEarly && !outputLimitReached) {

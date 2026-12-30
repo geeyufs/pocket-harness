@@ -5,10 +5,10 @@ import { abortError, throwIfAborted } from "../../abort.js";
 import { writeDebugLog } from "../../debugLog.js";
 import { compilePathGlob, extractGlobDirectoryPrefix, walkGitIgnoredFiles, type GitIgnoreWalkState } from "../../gitignore.js";
 import type { ToolContext, ToolContent, ToolDescriptor, ToolResult } from "../../types.js";
-import { pathIsWithinRoot, type Workspace } from "../../workspace.js";
+import { hasWindowsAlternateDataStream, pathIsWithinRoot, type Workspace } from "../../workspace.js";
 import { decodeTurnFileBytes, decodeTurnFileBytesAsync, isTurnFileComplete, readTurnFileState, sameTurnFileState, validateTurnFilePath, type TurnFileCheckpoint, type TurnFileState } from "../../turnFiles.js";
 import { applyStringReplacements, booleanArg, decodeTextBuffer, DEFAULT_SEARCH_TIME_BUDGET_MS, errorMessage, findEditPositions, integerArg, locationsFor, makeConversionAcpNote, makeDiffContent, MAX_ACP_TEXT_CHARS, MAX_EDIT_FILE_BYTES, normalizeReplacementLineEndings, requiredString, stringArg, textContent, ToolInputError, truncateMiddle } from "../common.js";
-import { readExistingSnapshotIfPresent } from "../read/common.js";
+import { readExistingSnapshotIfPresent, readRegularFileBuffer } from "../read/common.js";
 import { createGitRevisionRepoResolver, readGitRevisionTextFile } from "../git/exec.js";
 import { buildBatchResult, commitPendingWrites, type PendingFileWrite, readExistingTextFile, renameWithWindowsRetry, writeTextFileAtomic } from "./atomic.js";
 import { formatEditNotFoundHint } from "./hint.js";
@@ -267,6 +267,9 @@ export async function toolWriteFile(args: Record<string, unknown>, context: Tool
     throw error;
   });
   if (existingStat?.isDirectory()) throw new Error(`${display} is a directory.`);
+  if (existingStat !== null && !existingStat.isFile()) {
+    throw new Error(`${display} is not a regular file.`);
+  }
   const snapshot = existingStat === null ? null : await readExistingSnapshotIfPresent(filePath);
   const oldText = snapshot?.text ?? null;
   const expectedOriginal = existingStat === null ? null : snapshot?.bytes;
@@ -299,7 +302,7 @@ const DELETE_PREVIEW_SALT = randomUUID();
 
 function resolveOperationPath(workspace: Workspace, input: string, mode: "read" | "write"): string {
   const literal = path.resolve(workspace.cwd, input);
-  if (process.platform === "win32" && literal.slice(path.parse(literal).root.length).includes(":")) {
+  if (hasWindowsAlternateDataStream(literal)) {
     throw new ToolInputError("Alternate data streams are unsupported by file operations.");
   }
   const resolved = workspace.resolve(input, mode);
@@ -741,12 +744,14 @@ export async function toolEditFile(args: Record<string, unknown>, context: ToolC
   const display = context.workspace.display(filePath);
   throwIfAborted(context.signal);
   const fileStat = await fs.promises.stat(filePath);
+  if (fileStat.isDirectory()) throw new Error(`${display} is a directory.`);
+  if (!fileStat.isFile()) throw new Error(`${display} is not a regular file.`);
   if (fileStat.size > MAX_EDIT_FILE_BYTES) {
     throw new Error(
       `${display} is too large to edit (${fileStat.size} bytes, limit ${MAX_EDIT_FILE_BYTES}).`,
     );
   }
-  const buffer = await fs.promises.readFile(filePath);
+  const { buffer } = await readRegularFileBuffer(filePath, display, MAX_EDIT_FILE_BYTES);
   const { text: oldText, convertedFrom } = decodeTextBuffer(buffer, display);
   const { matchedOldString, positions } = findEditPositions(oldText, oldString);
   const effectiveNewString = normalizeReplacementLineEndings(oldText, matchedOldString, newString);

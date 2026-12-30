@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { BigIntStats } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import { z } from "zod";
 import { throwIfAborted } from "./abort.js";
-import type { Workspace } from "./workspace.js";
+import { hasWindowsAlternateDataStream, type Workspace } from "./workspace.js";
 
 export const TURN_FILE_ID = /^\d{13}-[a-f0-9-]{36}$/u;
 export const TURN_FILE_HISTORY_LIMIT = 10;
@@ -63,7 +63,7 @@ export function validateTurnFilePath(workspace: Workspace, filePath: string): vo
 function isInTurnFileScope(workspace: Workspace, filePath: string): boolean {
   return path.isAbsolute(filePath) && workspace.contains(filePath) &&
     !filePath.split(path.sep).some((segment) => segment.toLowerCase() === ".git") &&
-    (process.platform !== "win32" || !filePath.slice(path.parse(filePath).root.length).includes(":"));
+    !hasWindowsAlternateDataStream(filePath);
 }
 
 export function decodeTurnFileBytes(state: TurnFileState): Buffer | null {
@@ -149,7 +149,10 @@ export async function readTurnFileState(workspace: Workspace, filePath: string):
   if (stat === undefined) return null;
   if (!stat.isFile()) throw new Error("Checkpoint requires a regular file.");
   if (stat.size > MAX_FILE_BYTES) throw new Error("File exceeds the 8 MiB checkpoint limit.");
-  const handle = await fs.open(filePath, "r");
+  const openFlags = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number"
+    ? constants.O_RDONLY | constants.O_NONBLOCK
+    : "r";
+  const handle = await fs.open(filePath, openFlags);
   try {
     const initial = await handle.stat({ bigint: true });
     const matches = (other: typeof stat): boolean =>

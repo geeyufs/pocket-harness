@@ -6,18 +6,67 @@ import type { ToolResult } from "../../types.js";
 import { decodeTextBuffer, formatT3FileExcerptText, MAX_EDIT_FILE_BYTES, MAX_LINE_COUNT_FILE_BYTES, tryDecodeTextBuffer } from "../common.js";
 import { splitSearchLines } from "../search/format.js";
 
+export async function openRegularFileReadOnly(
+  filePath: string,
+  displayPath: string = filePath,
+): Promise<{ handle: fs.promises.FileHandle; stat: fs.Stats }> {
+  const preStat = await fs.promises.stat(filePath);
+  if (!preStat.isFile()) {
+    throw new Error(`${displayPath} is not a regular file.`);
+  }
+  const openFlags = process.platform !== "win32" && typeof fs.constants.O_NONBLOCK === "number"
+    ? fs.constants.O_RDONLY | fs.constants.O_NONBLOCK
+    : "r";
+  const handle = await fs.promises.open(filePath, openFlags);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error(`${displayPath} is not a regular file.`);
+    }
+    return { handle, stat };
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+}
+
+export async function readRegularFileBuffer(
+  filePath: string,
+  displayPath: string = filePath,
+  maxBytes?: number,
+): Promise<{ buffer: Buffer; stat: fs.Stats }> {
+  const { handle, stat } = await openRegularFileReadOnly(filePath, displayPath);
+  try {
+    if (maxBytes !== undefined && stat.size > maxBytes) {
+      throw new Error(
+        `${displayPath} is too large to read for editing (${stat.size} bytes, limit ${maxBytes}).`,
+      );
+    }
+    const buffer = await handle.readFile();
+    return { buffer, stat };
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function readExistingSnapshotIfPresent(
   filePath: string,
 ): Promise<{ text: string | null; bytes: Buffer } | null> {
   try {
-    const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile() || stat.size > MAX_EDIT_FILE_BYTES) return null;
-    const buffer = await fs.promises.readFile(filePath);
-    const decoded = tryDecodeTextBuffer(buffer);
-    return {
-      text: decoded?.text ?? null,
-      bytes: buffer,
-    };
+    const preStat = await fs.promises.stat(filePath);
+    if (!preStat.isFile() || preStat.size > MAX_EDIT_FILE_BYTES) return null;
+    const { handle, stat } = await openRegularFileReadOnly(filePath);
+    try {
+      if (stat.size > MAX_EDIT_FILE_BYTES) return null;
+      const buffer = await handle.readFile();
+      const decoded = tryDecodeTextBuffer(buffer);
+      return {
+        text: decoded?.text ?? null,
+        bytes: buffer,
+      };
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
@@ -86,8 +135,9 @@ export async function readBoundedFileBuffer(
   let handle: fs.promises.FileHandle | undefined;
   try {
     throwIfAborted(signal);
-    handle = await fs.promises.open(filePath, "r");
-    const fileStat = await handle.stat();
+    const opened = await openRegularFileReadOnly(filePath);
+    handle = opened.handle;
+    const fileStat = opened.stat;
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     while (true) {
@@ -135,7 +185,7 @@ export async function readWholeDecodedFile(
   contentBudget: number,
   options?: { returnUndefinedOnUnknownEncoding?: boolean },
 ): Promise<ToolResult | undefined> {
-  const fullBuffer = await fs.promises.readFile(filePath);
+  const { buffer: fullBuffer } = await readRegularFileBuffer(filePath, display);
   let fullText: string;
   let encodingLabel: string | undefined;
   let encodingNote = "";

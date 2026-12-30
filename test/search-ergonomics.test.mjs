@@ -1677,13 +1677,16 @@ test("glob supports directory matching (type), modification time filtering/sorti
       ["beta/new.jsonl", "beta/mid.jsonl"],
     );
 
-    // 3. Multi-path search skips missing paths with a note and paginates across roots via cursor.
+    // 3. Multi-path search skips missing paths as incomplete and paginates across roots via cursor.
     const multiAll = await executeTool(
       "glob",
       { pattern: "**/*.jsonl", paths: ["alpha", "does-not-exist", "beta"] },
       ctx,
     );
     assert.equal(multiAll.isError, false);
+    assert.equal(multiAll.rawOutput.complete, false);
+    assert.equal(multiAll.rawOutput.truncated, false);
+    assert.deepEqual(multiAll.rawOutput.incompleteReasons, ["missing_paths"]);
     assert.equal(multiAll.rawOutput.skipped.missingPaths, 1);
     assert.match(multiAll.output, /skipped 1 missing path/);
     assert.equal(multiAll.rawOutput.files.length, 5);
@@ -1703,14 +1706,56 @@ test("glob supports directory matching (type), modification time filtering/sorti
       );
       assert.equal(res.isError, false);
       multiCollected.push(...res.rawOutput.files.map((f) => f.replace(/\\/g, "/")));
-      if (res.rawOutput.complete) break;
       mCur = res.rawOutput.cursor;
-      assert.ok(mCur);
+      if (mCur === undefined) break;
     }
+    assert.equal(mCur, undefined);
     assert.deepEqual(
       multiCollected,
       multiAll.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
     );
+
+    // Multi-path glob ending on a missing root finishes pagination without a cursor while reporting incomplete.
+    const trailingCollected = [];
+    let tCur;
+    let lastTrailingRes;
+    for (let page = 0; page < 6; page++) {
+      const res = await executeTool(
+        "glob",
+        {
+          pattern: "**/*.jsonl",
+          paths: ["alpha", "beta", "does-not-exist"],
+          limit: 2,
+          ...(tCur === undefined ? {} : { cursor: tCur }),
+        },
+        ctx,
+      );
+      assert.equal(res.isError, false);
+      lastTrailingRes = res;
+      trailingCollected.push(...res.rawOutput.files.map((f) => f.replace(/\\/g, "/")));
+      tCur = res.rawOutput.cursor;
+      if (tCur === undefined) break;
+    }
+    assert.equal(tCur, undefined);
+    assert.equal(lastTrailingRes.rawOutput.truncated, false);
+    assert.equal(lastTrailingRes.rawOutput.complete, false);
+    assert.deepEqual(lastTrailingRes.rawOutput.incompleteReasons, ["missing_paths"]);
+    assert.equal(lastTrailingRes.rawOutput.skipped.missingPaths, 1);
+    assert.deepEqual(
+      trailingCollected,
+      multiAll.rawOutput.files.map((f) => f.replace(/\\/g, "/")),
+    );
+
+    // Sorted glob with missing path reports incomplete as well.
+    const sortedWithMissing = await executeTool(
+      "glob",
+      { pattern: "**/*.jsonl", paths: ["does-not-exist", "beta"], sort: "mtime" },
+      ctx,
+    );
+    assert.equal(sortedWithMissing.isError, false);
+    assert.equal(sortedWithMissing.rawOutput.complete, false);
+    assert.deepEqual(sortedWithMissing.rawOutput.incompleteReasons, ["missing_paths"]);
+    assert.equal(sortedWithMissing.rawOutput.skipped.missingPaths, 1);
 
     // Validation checks.
     const bothPathAndPaths = await executeTool("glob", { pattern: "*", path: "alpha", paths: ["beta"] }, ctx);
@@ -1728,10 +1773,22 @@ test("glob supports directory matching (type), modification time filtering/sorti
     const subMsDuration = await executeTool("glob", { pattern: "*", modified_within: "0.1ms" }, ctx);
     assert.equal(subMsDuration.isError, true);
 
-    // Duplicate missing paths skip cleanly instead of throwing ENOENT.
+    // Duplicate and all-missing paths skip cleanly, report incomplete, and label the output as incomplete.
     const dupMissing = await executeTool("glob", { pattern: "*", paths: ["missing-a", "missing-a"] }, ctx);
     assert.equal(dupMissing.isError, false);
+    assert.equal(dupMissing.rawOutput.complete, false);
+    assert.equal(dupMissing.rawOutput.truncated, false);
+    assert.deepEqual(dupMissing.rawOutput.incompleteReasons, ["missing_paths"]);
     assert.equal(dupMissing.rawOutput.skipped.missingPaths, 1);
+    assert.match(dupMissing.output, /\(incomplete:.*skipped 1 missing path/);
+
+    const allMissingGlob = await executeTool("glob", { pattern: "*", paths: ["missing-a", "missing-b"] }, ctx);
+    assert.equal(allMissingGlob.isError, false);
+    assert.equal(allMissingGlob.rawOutput.complete, false);
+    assert.equal(allMissingGlob.rawOutput.truncated, false);
+    assert.deepEqual(allMissingGlob.rawOutput.incompleteReasons, ["missing_paths"]);
+    assert.equal(allMissingGlob.rawOutput.skipped.missingPaths, 2);
+    assert.match(allMissingGlob.output, /\(incomplete:.*skipped 2 missing paths/);
 
     // sort: "mtime" still reports visited_file_limit even when > limit matches were found.
     const mtimeTrunc = await executeTool(

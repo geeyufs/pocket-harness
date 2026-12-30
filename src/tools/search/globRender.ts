@@ -106,6 +106,7 @@ export function renderGlobResults(input: GlobRenderInput): ToolResult {
       );
     }
     if (skippedMissingRoots > 0) {
+      incompleteReasons.push("missing_paths");
       notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
     }
     if (ignoredRoots.length > 0) {

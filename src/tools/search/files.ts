@@ -163,6 +163,12 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
     },
   };
   const seenAbsoluteFiles = new Set<string>();
+  const countedMissingRootIndices = new Set<number>();
+  const recordMissingRoot = (rootIndex: number): void => {
+    if (countedMissingRootIndices.has(rootIndex)) return;
+    countedMissingRootIndices.add(rootIndex);
+    run.progress.skippedMissingRoots += 1;
+  };
 
   let replayedCappedCount = 0;
   if (resumeCappedFiles !== undefined && resumeCappedFiles.length > 0) {
@@ -184,10 +190,19 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
       let entryRootStat: fs.Stats;
       try {
         entryRootStat = await fs.promises.stat(entrySearchPath);
-      } catch {
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          recordMissingRoot(entryRootIndex);
+        } else {
+          run.progress.skippedUnreadable += 1;
+        }
         continue;
       }
-      if (!entryRootStat.isFile() && !entryRootStat.isDirectory()) continue;
+      if (!entryRootStat.isFile() && !entryRootStat.isDirectory()) {
+        recordMissingRoot(entryRootIndex);
+        continue;
+      }
       const entryWorkspaceRoot = workspaceRootForPath(run.context, entrySearchPath, entryRootStat.isDirectory());
       let resolvedFile: string;
       try {
@@ -260,14 +275,14 @@ export async function toolSearchFiles(args: Record<string, unknown>, context: To
       } catch (error) {
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
         if (inputPaths.length > 1 && (code === "ENOENT" || code === "ENOTDIR")) {
-          run.progress.skippedMissingRoots += 1;
+          recordMissingRoot(rootIndex);
           continue;
         }
         throw error;
       }
       if (!stat.isFile() && !stat.isDirectory()) {
         if (inputPaths.length > 1) {
-          run.progress.skippedMissingRoots += 1;
+          recordMissingRoot(rootIndex);
           continue;
         }
         throw new Error(`${run.context.workspace.display(searchPath)} is neither a file nor a directory.`);

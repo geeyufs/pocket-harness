@@ -109,6 +109,7 @@ export function renderSearchResults(run: SearchRunContext): ToolResult {
       notes.push(`skipped ${skippedUnreadable} unreadable ${skippedUnreadable === 1 ? "entry" : "entries"}`);
     }
     if (skippedMissingRoots > 0) {
+      incompleteReasons.push("missing_paths");
       notes.push(`skipped ${skippedMissingRoots} missing ${skippedMissingRoots === 1 ? "path" : "paths"}`);
     }
     if (ignoredRoots.length > 0 && (matchedFiles.length > 0 || countEntries.length > 0 || ignoredRoots.length < resolvedPaths.length)) {
@@ -232,7 +233,7 @@ export function renderSearchResults(run: SearchRunContext): ToolResult {
       rawPrefix = `No matches for ${patternLabel} in ${boundedDisplayRoot}: ${ignoredTargetLabel} git-ignored and ${verb} not searched.`;
     } else if (include !== undefined && includedFiles === 0) {
       const boundedInclude = include.length > 200 ? `${include.slice(0, 197)}...` : include;
-      const traversalIncomplete = walkTruncated || skippedUnreadable > 0;
+      const traversalIncomplete = walkTruncated || skippedUnreadable > 0 || skippedMissingRoots > 0;
       const zeroFilesPhrase = traversalIncomplete ? "matched 0 checked files" : "matched 0 files";
       let hint = "";
       if (singleRootIsFile) {

@@ -276,7 +276,7 @@ test("search_files supports exclude globs, multi-path search, cursor pagination,
   assert.equal(wrongPaths.isError, true);
   assert.match(wrongPaths.output, /does not match this path/i);
 
-  // 4. Missing paths in multi-path search are skipped and noted; counts mode works across paths
+  // 4. Missing paths in multi-path search are skipped and mark results incomplete across output modes
   const withMissing = await executeTool(
     "search_files",
     { pattern: "target", paths: ["pkgA", "does-not-exist", "pkgC"], exclude: "**/*.test.ts", output_mode: "counts" },
@@ -284,7 +284,129 @@ test("search_files supports exclude globs, multi-path search, cursor pagination,
   );
   assert.equal(withMissing.isError, false);
   assert.equal(withMissing.rawOutput.totalMatches, 3);
+  assert.equal(withMissing.rawOutput.complete, false);
+  assert.equal(withMissing.rawOutput.truncated, false);
+  assert.deepEqual(withMissing.rawOutput.incompleteReasons, ["missing_paths"]);
   assert.equal(withMissing.rawOutput.skipped.missingPaths, 1);
+
+  for (const outputMode of ["content", "files", "matches"]) {
+    const partial = await executeTool(
+      "search_files",
+      { pattern: "target", paths: ["does-not-exist", "pkgA"], exclude: "**/*.test.ts", output_mode: outputMode },
+      context,
+    );
+    assert.equal(partial.isError, false);
+    assert.equal(partial.rawOutput.complete, false);
+    assert.equal(partial.rawOutput.truncated, false);
+    assert.deepEqual(partial.rawOutput.incompleteReasons, ["missing_paths"]);
+    assert.equal(partial.rawOutput.skipped.missingPaths, 1);
+    assert.match(partial.output, /skipped 1 missing path/);
+  }
+
+  // All requested paths missing: zero files searched, marked incomplete, labeled incomplete (not note)
+  const allMissing = await executeTool(
+    "search_files",
+    { pattern: "target", paths: ["missing-a", "missing-b"] },
+    context,
+  );
+  assert.equal(allMissing.isError, false);
+  assert.equal(allMissing.rawOutput.searchedFiles, 0);
+  assert.equal(allMissing.rawOutput.complete, false);
+  assert.equal(allMissing.rawOutput.truncated, false);
+  assert.deepEqual(allMissing.rawOutput.incompleteReasons, ["missing_paths"]);
+  assert.equal(allMissing.rawOutput.skipped.missingPaths, 2);
+  assert.match(allMissing.output, /\(incomplete:.*skipped 2 missing paths/);
+
+  const allMissingWithInclude = await executeTool(
+    "search_files",
+    { pattern: "target", paths: ["missing-a", "missing-b"], include: "**/*.ts" },
+    context,
+  );
+  assert.equal(allMissingWithInclude.isError, false);
+  assert.equal(allMissingWithInclude.rawOutput.complete, false);
+  assert.deepEqual(allMissingWithInclude.rawOutput.incompleteReasons, ["missing_paths"]);
+  assert.match(allMissingWithInclude.output, /matched 0 checked files/);
+  assert.match(allMissingWithInclude.output, /\(incomplete:.*skipped 2 missing paths/);
+
+  // Multi-path search pagination ending on a missing root stops without cursor, preserves all files, and marks final page incomplete
+  const trailingAll = await executeTool(
+    "search_files",
+    {
+      pattern: "target",
+      paths: ["pkgA", "pkgC", "does-not-exist"],
+      exclude: "**/*.test.ts",
+      output_mode: "files",
+    },
+    context,
+  );
+  const trailingPages = [];
+  const trailingFiles = [];
+  let trailingCursor;
+  for (let i = 0; i < 6; i++) {
+    const page = await executeTool(
+      "search_files",
+      {
+        pattern: "target",
+        paths: ["pkgA", "pkgC", "does-not-exist"],
+        exclude: "**/*.test.ts",
+        output_mode: "files",
+        max_results: 2,
+        ...(trailingCursor === undefined ? {} : { cursor: trailingCursor }),
+      },
+      context,
+    );
+    assert.equal(page.isError, false);
+    trailingPages.push(page);
+    trailingFiles.push(...page.rawOutput.files);
+    trailingCursor = page.rawOutput.cursor;
+    if (trailingCursor === undefined) break;
+  }
+  assert.equal(trailingCursor, undefined);
+  assert.ok(trailingPages.length >= 2);
+  assert.deepEqual(trailingFiles, trailingAll.rawOutput.files);
+  const finalTrailing = trailingPages.at(-1);
+  assert.equal(finalTrailing.rawOutput.truncated, false);
+  assert.equal(finalTrailing.rawOutput.complete, false);
+  assert.deepEqual(finalTrailing.rawOutput.incompleteReasons, ["missing_paths"]);
+  assert.equal(finalTrailing.rawOutput.skipped.missingPaths, 1);
+
+  // Resuming a capped file whose root disappeared between pages reports incomplete with missing_paths
+  writeFile(root, "pkgCap/many.ts", Array.from({ length: 20 }, (_, i) => `const hit${i} = "capneedle";`).join("\n"));
+  const firstCapPage = await executeTool(
+    "search_files",
+    { pattern: "capneedle", paths: ["pkgCap", "pkgC"] },
+    context,
+  );
+  assert.equal(firstCapPage.isError, false);
+  assert.equal(firstCapPage.rawOutput.complete, false);
+  assert.ok(firstCapPage.rawOutput.incompleteReasons.includes("per_file_limit"));
+  assert.ok(firstCapPage.rawOutput.cursor);
+  fs.renameSync(path.join(root, "pkgCap"), path.join(root, "pkgCapRenamed"));
+  try {
+    const resumedAfterRename = await executeTool(
+      "search_files",
+      { pattern: "capneedle", paths: ["pkgCap", "pkgC"], cursor: firstCapPage.rawOutput.cursor },
+      context,
+    );
+    assert.equal(resumedAfterRename.isError, false);
+    assert.equal(resumedAfterRename.rawOutput.complete, false);
+    assert.equal(resumedAfterRename.rawOutput.truncated, false);
+    assert.deepEqual(resumedAfterRename.rawOutput.incompleteReasons, ["missing_paths"]);
+    assert.equal(resumedAfterRename.rawOutput.skipped.missingPaths, 1);
+    assert.match(resumedAfterRename.output, /\(incomplete:.*skipped 1 missing path/);
+  } finally {
+    fs.rmSync(path.join(root, "pkgCapRenamed"), { recursive: true, force: true });
+  }
+
+  // Non-matching narrowed include inside an existing root stays complete
+  const nonMatchingSubdir = await executeTool(
+    "search_files",
+    { pattern: "target", paths: ["pkgA", "pkgC"], include: "nonexistent-sub/**/*.ts" },
+    context,
+  );
+  assert.equal(nonMatchingSubdir.isError, false);
+  assert.equal(nonMatchingSubdir.rawOutput.complete, true);
+  assert.deepEqual(nonMatchingSubdir.rawOutput.incompleteReasons, []);
 
   // 5. Workspace boundary enforced on paths
   const outsidePath = await executeTool(

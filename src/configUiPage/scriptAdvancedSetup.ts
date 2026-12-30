@@ -36,7 +36,7 @@ export const CONFIG_UI_SCRIPT_ADVANCED_SETUP = `  function findAllModelsDevEntri
     const liveMatch = getLiveSetupModels().find((m) => m.id === modelId);
     if (liveMatch) {
       if (!advUseModelsDev && liveMatch.enrichedFromModelsDev) {
-        return { id: liveMatch.id, name: liveMatch.id };
+        return liveMatch.liveModel || { id: liveMatch.id, name: liveMatch.id };
       }
       return liveMatch;
     }

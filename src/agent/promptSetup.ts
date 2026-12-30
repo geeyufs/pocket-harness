@@ -4,7 +4,7 @@ import { discoverCommands, expandCustomCommand } from "../extensibility.js";
 import { compressImageBufferAsync } from "../imageCompress.js";
 import { isCompressibleImageMime } from "../imageDecoders.js";
 import { sentRequestModel } from "../llm.js";
-import { modelSupportsImages } from "../providerProfile.js";
+import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
 import type { StoredCursor } from "../sessionStore.js";
 import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.js";
 import { detectImageMimeType, readBoundedFileBuffer, requiredImageHeaderBytes } from "../tools/read/common.js";
@@ -90,6 +90,19 @@ export async function preparePromptTurn(
   const textOnly = modelSupportsImages(activeRequestConfig, activeModel) === false;
   if (textOnly && (promptImages.length > 0 || prompt.parts?.some((part) => part.type === "image"))) {
     throw new HarnessError(`Model "${activeModel}" does not support image input. Remove the image or choose a model that supports images.`);
+  }
+  const noPdf = modelSupportsPdf(activeRequestConfig, activeModel) === false;
+  if (
+    noPdf &&
+    prompt.parts?.some(
+      (part) => part.type === "file" && part.mimeType.split(";", 1)[0]!.trim().toLowerCase() === "application/pdf",
+    )
+  ) {
+    throw new HarnessError(`Model "${activeModel}" does not support PDF input. Remove the PDF or choose a model that supports PDFs.`);
+  }
+  const noAudio = modelSupportsAudio(activeRequestConfig, activeModel) === false;
+  if (noAudio && prompt.parts?.some((part) => part.type === "audio")) {
+    throw new HarnessError(`Model "${activeModel}" does not support audio input. Remove the audio or choose a model that supports audio.`);
   }
   type ProcessedPromptImage =
     | { kind: "image"; data: string; mimeType: string; note?: string }

@@ -3,11 +3,11 @@ import * as NodePath from "node:path";
 import { isAbortError } from "../abort.js";
 import { hookMatchesTool } from "../extensibility.js";
 import { addTokenUsage, hasVisibleWireContent, toTokenUsage, type LlmResult, type LlmToolCall } from "../llm.js";
-import type { StoredSession, TranscriptEntry } from "../sessionStore.js";
+import { DEFAULT_MAX_ATTACHMENT_BYTES, isValidAttachmentData, type StoredSession, type TranscriptEntry } from "../sessionStore.js";
 import { MAX_ACP_TEXT_CHARS, TOOL_DEFINITIONS, describeToolCall, parseToolArguments, parseWebFetchArgs, truncateMiddle, webFetchSiteKey } from "../tools.js";
 import { parseUnifiedPatch } from "../tools/edit/patch.js";
 import type { AgentEvent, AgentHost, McpToolBinding, StopReason, ToolContent, WireContent, WireContentPart, WireMessage } from "../types.js";
-import { type AgentSession, PARALLEL_EDIT_BUILTIN_TOOLS, PARALLEL_READ_BUILTIN_TOOLS, SUBAGENT_TOOL_NAMES, type ToolBatchKind, errorMessage } from "./types.js";
+import { type AgentSession, HarnessError, PARALLEL_EDIT_BUILTIN_TOOLS, PARALLEL_READ_BUILTIN_TOOLS, SUBAGENT_TOOL_NAMES, type ToolBatchKind, errorMessage } from "./types.js";
 export { errorMessage };
 
 export function beginCompactionTransaction(session: AgentSession, host: AgentHost, options: { manual?: boolean } = {}): {
@@ -393,6 +393,19 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function validateSamplingMediaData(data: string, mimeType: string, label: string): void {
+  if (!isValidAttachmentData(data)) {
+    throw new HarnessError(`Sampling ${label} (${mimeType}) must be valid nonempty base64.`);
+  }
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const bytes = Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+  if (bytes > DEFAULT_MAX_ATTACHMENT_BYTES) {
+    throw new HarnessError(
+      `Sampling ${label} (${mimeType}) exceeds the ${DEFAULT_MAX_ATTACHMENT_BYTES} byte limit (${bytes} bytes).`,
+    );
+  }
+}
+
 export function samplingContentToWire(content: unknown): WireContent {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -406,7 +419,15 @@ export function samplingContentToWire(content: unknown): WireContent {
         typeof part.data === "string" &&
         typeof part.mimeType === "string"
       ) {
+        validateSamplingMediaData(part.data, part.mimeType, "image");
         parts.push({ type: "image", data: part.data, mimeType: part.mimeType });
+      } else if (
+        part.type === "audio" &&
+        typeof part.data === "string" &&
+        typeof part.mimeType === "string"
+      ) {
+        validateSamplingMediaData(part.data, part.mimeType, "audio");
+        parts.push({ type: "audio", data: part.data, mimeType: part.mimeType });
       }
     }
     return parts.length > 0 ? parts : null;
@@ -418,7 +439,16 @@ export function samplingContentToWire(content: unknown): WireContent {
     typeof content.data === "string" &&
     typeof content.mimeType === "string"
   ) {
+    validateSamplingMediaData(content.data, content.mimeType, "image");
     return [{ type: "image", data: content.data, mimeType: content.mimeType }];
+  }
+  if (
+    content.type === "audio" &&
+    typeof content.data === "string" &&
+    typeof content.mimeType === "string"
+  ) {
+    validateSamplingMediaData(content.data, content.mimeType, "audio");
+    return [{ type: "audio", data: content.data, mimeType: content.mimeType }];
   }
   if (typeof content.text === "string") return content.text;
   return null;

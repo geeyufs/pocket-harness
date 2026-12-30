@@ -706,6 +706,13 @@ export class PromptRunner {
                   const prunedOutputs = this.rt.compaction.pruneOldToolOutputsByBytes(reducedSession, targetBytes, tools, chainSliceOptions);
                   if (prunedOutputs.changed) prunedForSize = true;
                 }
+                if (estimateActiveBytes() > estimatedLimit || (!prunedForSize && providerLimitError !== undefined)) {
+                  const prunedAttachments = this.rt.compaction.pruneToolAttachmentsByBytes(reducedSession, targetBytes, tools, {
+                    ...chainSliceOptions,
+                    force: !prunedForSize && providerLimitError !== undefined,
+                  });
+                  if (prunedAttachments.changed) prunedForSize = true;
+                }
                 if (sendsImages && !recompressedForSize && estimateActiveBytes() > estimatedLimit) {
                   const prunedLatestImages = this.rt.compaction.pruneOlderImages(reducedSession, targetBytes, tools, {
                     protectLatestImageMessages: 0,

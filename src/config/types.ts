@@ -139,6 +139,8 @@ export interface SavedModelMetadata {
   inputModalities?: string[];
   outputModalities?: string[];
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
   maxTokensField?: ChatMaxTokensField;
   chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
@@ -202,6 +204,9 @@ export interface HarnessConfig {
   sessionId?: string;
   /** Capability of the configured request model when discovered from its live catalog. */
   requestSupportsImages?: boolean;
+  requestSupportsPdf?: boolean;
+  requestSupportsAudio?: boolean;
+  requestInputModalities?: readonly string[];
   requestSupportedEfforts?: readonly ReasoningEffort[];
   logSessionId?: string;
   previousResponseId?: string;

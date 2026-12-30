@@ -29,6 +29,8 @@ export interface CatalogModel {
   inputModalities?: string[];
   outputModalities?: string[];
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
   chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
 }
@@ -173,10 +175,31 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
   const architecture = isRecord(record.architecture) ? record.architecture : undefined;
   const modalities = isRecord(record.modalities) ? record.modalities : undefined;
   const input = modalities?.input ?? record.input_modalities ?? architecture?.input_modalities;
-  const supportsImages = typeof record.supports_images === "boolean" ? record.supports_images
-    : Array.isArray(input) && input.length > 0 && input.every((value) => typeof value === "string")
-      ? input.some((value: string) => value === "image" || value.startsWith("image/"))
+  const inputModalities =
+    Array.isArray(input) && input.length > 0 && input.every((value) => typeof value === "string")
+      ? input.map((value: string) => value.trim().toLowerCase()).filter((value: string) => value.length > 0)
       : undefined;
+  const supportsImages = typeof record.supports_images === "boolean"
+    ? record.supports_images
+    : typeof record.supportsImages === "boolean"
+      ? record.supportsImages
+      : inputModalities !== undefined && inputModalities.length > 0
+        ? inputModalities.some((value) => value === "image" || value.startsWith("image/"))
+        : undefined;
+  const supportsPdf = typeof record.supports_pdf === "boolean"
+    ? record.supports_pdf
+    : typeof record.supportsPdf === "boolean"
+      ? record.supportsPdf
+      : inputModalities !== undefined && inputModalities.length > 0
+        ? inputModalities.some((value) => value === "pdf" || value === "application/pdf" || value === "file")
+        : undefined;
+  const supportsAudio = typeof record.supports_audio === "boolean"
+    ? record.supports_audio
+    : typeof record.supportsAudio === "boolean"
+      ? record.supportsAudio
+      : inputModalities !== undefined && inputModalities.length > 0
+        ? inputModalities.some((value) => value === "audio" || value.startsWith("audio/"))
+        : undefined;
   return {
     id,
     name,
@@ -184,7 +207,10 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+    ...(inputModalities === undefined || inputModalities.length === 0 ? {} : { inputModalities }),
     ...(supportsImages === undefined ? {} : { supportsImages }),
+    ...(supportsPdf === undefined ? {} : { supportsPdf }),
+    ...(supportsAudio === undefined ? {} : { supportsAudio }),
   };
 }
 
@@ -224,6 +250,9 @@ export interface ModelMetadataTarget {
   totalContextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
+  inputModalities?: readonly string[];
   supportedEfforts?: readonly ReasoningEffort[];
   reasoningEffort?: ReasoningEffort | "default";
 }
@@ -247,6 +276,9 @@ export function applyModelMetadata(
   }
   target.maxOutputTokens = model?.maxOutputTokens;
   target.supportsImages = model?.supportsImages;
+  target.supportsPdf = model?.supportsPdf;
+  target.supportsAudio = model?.supportsAudio;
+  target.inputModalities = model?.inputModalities;
   target.supportedEfforts = model?.supportedEfforts;
   if (target.reasoningEffort !== undefined && target.reasoningEffort !== "default" &&
       !modelReasoningOptions(config, target.model, model).includes(target.reasoningEffort)) {
@@ -267,6 +299,7 @@ export interface CatalogLookup {
 interface CachedCatalogEntry {
   updatedAt: string;
   inputLimitParsed?: boolean;
+  modalitiesParsed?: boolean;
   models: CatalogModel[];
 }
 
@@ -284,6 +317,11 @@ function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
   const inputLimit = positiveInteger(raw.inputLimit);
   const maxOutputTokens = positiveInteger(raw.maxOutputTokens);
   const supportedEfforts = extractEffortNames(raw.supportedEfforts);
+  const inputModalities = Array.isArray(raw.inputModalities)
+    ? raw.inputModalities
+        .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+        .map((value) => value.trim().toLowerCase())
+    : undefined;
   return {
     id,
     name,
@@ -291,7 +329,10 @@ function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
     ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
+    ...(inputModalities === undefined || inputModalities.length === 0 ? {} : { inputModalities }),
     ...(typeof raw.supportsImages === "boolean" ? { supportsImages: raw.supportsImages } : {}),
+    ...(typeof raw.supportsPdf === "boolean" ? { supportsPdf: raw.supportsPdf } : {}),
+    ...(typeof raw.supportsAudio === "boolean" ? { supportsAudio: raw.supportsAudio } : {}),
   };
 }
 
@@ -300,6 +341,7 @@ export class ModelCatalog implements CatalogLookup {
   private diskCacheLoaded = false;
   private diskCachedRawModels: CatalogModel[] | undefined;
   private diskCacheHasInputLimits = false;
+  private diskCacheHasModalities = false;
   private pending: Promise<CatalogModel[]> | undefined;
   private fetchController: AbortController | undefined;
   private live = false;
@@ -321,6 +363,7 @@ export class ModelCatalog implements CatalogLookup {
     this.diskCacheLoaded = false;
     this.diskCachedRawModels = undefined;
     this.diskCacheHasInputLimits = false;
+    this.diskCacheHasModalities = false;
     this.pending = undefined;
     this.live = false;
     this.singleModelSkipped = false;
@@ -380,6 +423,16 @@ export class ModelCatalog implements CatalogLookup {
       saved.supportsImages ??
       model.supportsImages ??
       (inputModalities ? inputModalities.some((modality) => modality === "image" || modality.startsWith("image/")) : undefined);
+    const supportsPdf =
+      saved.supportsPdf ??
+      model.supportsPdf ??
+      (inputModalities
+        ? inputModalities.some((modality) => modality === "pdf" || modality === "application/pdf" || modality === "file")
+        : undefined);
+    const supportsAudio =
+      saved.supportsAudio ??
+      model.supportsAudio ??
+      (inputModalities ? inputModalities.some((modality) => modality === "audio" || modality.startsWith("audio/")) : undefined);
     const cost = saved.cost ?? model.cost;
     return {
       id: model.id,
@@ -396,6 +449,8 @@ export class ModelCatalog implements CatalogLookup {
       ...(inputModalities === undefined ? {} : { inputModalities }),
       ...(outputModalities === undefined ? {} : { outputModalities }),
       ...(supportsImages === undefined ? {} : { supportsImages }),
+      ...(supportsPdf === undefined ? {} : { supportsPdf }),
+      ...(supportsAudio === undefined ? {} : { supportsAudio }),
       ...(saved.chatCompatibility === undefined ? {} : { chatCompatibility: saved.chatCompatibility }),
       ...(cost === undefined ? {} : { cost }),
     };
@@ -488,6 +543,7 @@ export class ModelCatalog implements CatalogLookup {
       if (parsed.length > 0) {
         this.diskCachedRawModels = parsed;
         this.diskCacheHasInputLimits = entry.inputLimitParsed === true;
+        this.diskCacheHasModalities = entry.modalitiesParsed === true;
       }
     } catch {
       // Missing, unreadable, or corrupt cache is ignored safely.
@@ -503,6 +559,7 @@ export class ModelCatalog implements CatalogLookup {
     this.diskCacheLoaded = true;
     this.diskCachedRawModels = storedModels;
     this.diskCacheHasInputLimits = true;
+    this.diskCacheHasModalities = true;
     try {
       let entries: Record<string, CachedCatalogEntry> = {};
       try {
@@ -520,6 +577,7 @@ export class ModelCatalog implements CatalogLookup {
       entries[this.cacheKey()] = {
         updatedAt: new Date().toISOString(),
         inputLimitParsed: true,
+        modalitiesParsed: true,
         models: storedModels,
       };
       const sorted = Object.entries(entries)
@@ -679,7 +737,7 @@ export class ModelCatalog implements CatalogLookup {
     if (positiveInteger(saved?.contextLength) !== undefined) {
       return true;
     }
-    return this.diskCacheHasInputLimits && modelInputLimit(resolved) !== undefined;
+    return this.diskCacheHasInputLimits && this.diskCacheHasModalities && modelInputLimit(resolved) !== undefined;
   }
 
   async ensureLoaded(options?: CatalogLoadOptions): Promise<CatalogModel[]> {

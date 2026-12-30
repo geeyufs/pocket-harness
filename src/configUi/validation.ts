@@ -491,6 +491,12 @@ export function validateAndSanitizePatch(
       } else if (meta.inputModalities) {
         meta.supportsImages = meta.inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"));
       }
+      if (typeof entry.supportsPdf === "boolean") {
+        meta.supportsPdf = entry.supportsPdf;
+      }
+      if (typeof entry.supportsAudio === "boolean") {
+        meta.supportsAudio = entry.supportsAudio;
+      }
       if (entry.maxTokensField === "max_tokens" || entry.maxTokensField === "max_completion_tokens") {
         meta.maxTokensField = entry.maxTokensField;
       }

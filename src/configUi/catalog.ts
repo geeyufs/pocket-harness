@@ -26,12 +26,15 @@ interface SimpleProviderModel {
   inputModalities?: string[];
   outputModalities?: string[];
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
   chatCompatibility?: ChatModelCompatibility;
   cost?: SavedModelCost;
 }
 
 interface EnrichedCatalogModel extends CatalogModel {
   enrichedFromModelsDev?: boolean;
+  liveModel?: CatalogModel;
 }
 
 interface SimpleProviderEntry {
@@ -251,6 +254,16 @@ function parseModelsDevCatalog(payload: unknown, v2Providers: ReadonlyMap<string
           inputModalities && inputModalities.length > 0
             ? inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"))
             : undefined;
+        const supportsPdf =
+          inputModalities && inputModalities.length > 0
+            ? inputModalities.some(
+                (modality) => modality === "pdf" || modality === "application/pdf" || modality === "file",
+              )
+            : undefined;
+        const supportsAudio =
+          inputModalities && inputModalities.length > 0
+            ? inputModalities.some((modality) => modality === "audio" || modality.startsWith("audio/"))
+            : undefined;
         let cost: SavedModelCost | undefined;
         if (isPlainObject(rawModel.cost)) {
           const c: SavedModelCost = {};
@@ -291,6 +304,8 @@ function parseModelsDevCatalog(payload: unknown, v2Providers: ReadonlyMap<string
           ...(inputModalities && inputModalities.length > 0 ? { inputModalities } : {}),
           ...(outputModalities && outputModalities.length > 0 ? { outputModalities } : {}),
           ...(supportsImages === undefined ? {} : { supportsImages }),
+          ...(supportsPdf === undefined ? {} : { supportsPdf }),
+          ...(supportsAudio === undefined ? {} : { supportsAudio }),
           ...(chatCompatibility === undefined ? {} : { chatCompatibility }),
           ...(cost === undefined ? {} : { cost }),
         });
@@ -482,6 +497,14 @@ export function enrichModelsWithCatalog(
       next.supportsImages = match.supportsImages;
       changed = true;
     }
+    if (next.supportsPdf === undefined && match.supportsPdf !== undefined) {
+      next.supportsPdf = match.supportsPdf;
+      changed = true;
+    }
+    if (next.supportsAudio === undefined && match.supportsAudio !== undefined) {
+      next.supportsAudio = match.supportsAudio;
+      changed = true;
+    }
     if (next.cost === undefined && match.cost !== undefined) {
       next.cost = match.cost;
       changed = true;
@@ -492,6 +515,7 @@ export function enrichModelsWithCatalog(
     }
     if (changed) {
       next.enrichedFromModelsDev = true;
+      next.liveModel = { ...model };
       enrichedCount += 1;
     }
     return next;

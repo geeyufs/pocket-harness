@@ -2,26 +2,71 @@ import * as NodeCrypto from "node:crypto";
 import { abortError } from "../abort.js";
 import type { HarnessConfig } from "../config.js";
 import { writeSessionsLog } from "../debugLog.js";
-import { modelSupportsImages } from "../providerProfile.js";
+import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
 import type { ToolDefinition, WireContentPart, WireMessage, WireToolCall } from "../types.js";
 import { LlmError } from "./errors.js";
 import { delay, isRetryableError, totalPromptTokens, totalUsageTokens, type LlmDelta, type LlmResult, type LlmToolCall, type LlmUsage, type RetryGuard } from "./stream.js";
 import { type ModelRequestTrace, sentRequestModel } from "./request.js";
 import { MAX_RETRY_AFTER_MS } from "./sse.js";
-import { runChatOnce } from "./chat.js";
+import { runChatOnce, normalizeAudioMime, normalizeMimeType } from "./chat.js";
 import { runResponsesOnce } from "./responses.js";
 export { sentRequestModel };
 
 export function omitUnsupportedImages(config: HarnessConfig, messages: WireMessage[]): WireMessage[] {
-  if (modelSupportsImages(config, sentRequestModel(config)) !== false) return messages;
-  return messages.map((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image")
-    ? {
-        ...message,
-        content: message.content.map((part): WireContentPart => part.type === "image"
-          ? { type: "text", text: "[An image was omitted because the selected model does not support image input.]" }
-          : part),
+  const model = sentRequestModel(config);
+  const style = config.apiStyle ?? "chat";
+  const omitImages = modelSupportsImages(config, model) === false;
+  const omitPdf = modelSupportsPdf(config, model) === false;
+  const omitAudio = modelSupportsAudio(config, model) === false;
+  const lastDirectUserIndex = messages.findLastIndex(
+    (message) => message.role === "user" && message.origin !== "tool",
+  );
+  const omissionText = (part: WireContentPart, isReplayedHistory: boolean): string | undefined => {
+    if (part.type === "image") {
+      return omitImages
+        ? "[An image was omitted because the selected model does not support image input.]"
+        : undefined;
+    }
+    if (part.type === "audio") {
+      if (omitAudio) {
+        return `[Audio (${part.mimeType}) was omitted because the selected model does not support audio input.]`;
       }
-    : message);
+      if (style === "chat" && isReplayedHistory) {
+        const normalized = normalizeAudioMime(part.mimeType);
+        if (normalized !== "audio/wav" && normalized !== "audio/mpeg") {
+          return `[Audio (${part.mimeType}) was omitted because Chat Completions only supports WAV and MP3 audio.]`;
+        }
+      }
+      return undefined;
+    }
+    if (part.type === "file") {
+      const mime = normalizeMimeType(part.mimeType);
+      if (mime === "application/pdf") {
+        return omitPdf
+          ? `[PDF file "${part.filename}" was omitted because the selected model does not support PDF input.]`
+          : undefined;
+      }
+      if (style === "chat" && isReplayedHistory) {
+        return `[File "${part.filename}" (${part.mimeType}) was omitted because Chat Completions only supports PDF file attachments.]`;
+      }
+      return undefined;
+    }
+    return undefined;
+  };
+  return messages.map((message, index) => {
+    const isReplayedHistory =
+      message.origin === "tool" || (lastDirectUserIndex >= 0 && index < lastDirectUserIndex);
+    return Array.isArray(message.content) &&
+      message.content.some((part) => omissionText(part, isReplayedHistory) !== undefined)
+      ? {
+          ...message,
+          content: message.content.map((part): WireContentPart => {
+            const text = omissionText(part, isReplayedHistory);
+            return text === undefined ? part : { type: "text", text };
+          }),
+        }
+      : message;
+  });
 }
 
 export async function streamChatCompletion(

@@ -540,6 +540,11 @@ export async function toolWebFetch(
         `Fetched PDF exceeds the ${maxLimitMb} MB limit${page.contentLength !== undefined ? ` (${formatByteSize(page.contentLength)})` : ""}.`,
       );
     }
+    if (context.supportsPdf === false) {
+      throw new Error(
+        `URL returned a PDF (${formatByteSize(page.bytes.byteLength)}). The current model does not support PDF input.`,
+      );
+    }
     const filename = extractFilename(page.contentDisposition, page.finalUrl, "document.pdf");
     const data = page.bytes.toString("base64");
     const output = `URL: ${page.finalUrl}\nStatus: ${page.status}${fromCache ? " (cached)" : ""}\nContent-Type: application/pdf\nFilename: ${filename}\nSize: ${formatByteSize(page.bytes.byteLength)} (${page.bytes.byteLength} bytes)\n\nFetched PDF document (${filename}).`;

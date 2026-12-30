@@ -1,10 +1,11 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
-import type { LlmToolCall } from "../llm.js";
+import { sentRequestModel, type LlmToolCall } from "../llm.js";
+import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
 import { SessionAttachmentLimitError } from "../sessionStore.js";
 import { MAX_MODEL_OUTPUT_CHARS, parseAskUserArgs, truncateMiddle } from "../tools.js";
 import type { AgentHost, ElicitationRequest, McpToolBinding, PermissionOutcome, PermissionRequest, PlanItem, WireContentPart } from "../types.js";
 import { errorMessage, isPlainRecord, textUpdate } from "./helpers.js";
-import { type AgentSession, attachmentPart, CancelledWithOutputError, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
+import { type AgentSession, attachmentPart, CancelledWithOutputError, TOOL_ATTACHMENT_QUOTA_OMISSION, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 const MAX_MCP_APPROVAL_ARGS_CHARS = 2_000;
@@ -211,16 +212,76 @@ export class ToolPermissionsManager {
         session.id,
       );
       throwIfAborted(signal);
-      const candidates: ToolAttachment[] = [...(outcome.images ?? [])];
+      const requestConfig = this.rt.context.sessionConfig(session);
+      const activeModel = sentRequestModel(requestConfig);
+      const apiStyle = requestConfig.apiStyle ?? "chat";
+      const canImage = modelSupportsImages(requestConfig, activeModel) !== false;
+      const canPdf = modelSupportsPdf(requestConfig, activeModel) !== false;
+      const canAudio = modelSupportsAudio(requestConfig, activeModel) !== false;
+      const capabilityNotes: string[] = [];
+      const eligibleImages = canImage ? (outcome.images ?? []) : [];
+      if (!canImage && (outcome.images?.length ?? 0) > 0) {
+        capabilityNotes.push(
+          `[Images from this tool were omitted because model "${activeModel}" does not support image input.]`,
+        );
+      }
+      const eligibleAttachments: Array<Extract<WireContentPart, { type: "audio" | "file" }>> = [];
+      for (const att of outcome.attachments ?? []) {
+        if (att.type === "file") {
+          const mime = att.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+          if (mime === "application/pdf" && !canPdf) {
+            capabilityNotes.push(
+              `[PDF attachment "${att.filename}" was omitted because model "${activeModel}" does not support PDF input.]`,
+            );
+            continue;
+          }
+          if (apiStyle === "chat" && mime !== "application/pdf") {
+            capabilityNotes.push(
+              `[File attachment "${att.filename}" (${att.mimeType}) was omitted because Chat Completions only supports PDF file attachments.]`,
+            );
+            continue;
+          }
+          eligibleAttachments.push(att);
+        } else if (att.type === "audio") {
+          if (!canAudio) {
+            capabilityNotes.push(
+              `[Audio attachment (${att.mimeType}) was omitted because model "${activeModel}" does not support audio input.]`,
+            );
+            continue;
+          }
+          if (apiStyle === "chat" && att.mimeType !== "audio/wav" && att.mimeType !== "audio/mpeg") {
+            capabilityNotes.push(
+              `[Audio attachment (${att.mimeType}) was omitted because Chat Completions only supports WAV and MP3 audio.]`,
+            );
+            continue;
+          }
+          eligibleAttachments.push(att);
+        }
+      }
+      const candidates: ToolAttachment[] = [...eligibleImages, ...eligibleAttachments];
       for (const block of outcome.acpContent ?? []) {
         if (block.type === "content" && block.content.type === "image") candidates.push(block.content);
       }
       const { acceptedData, omitted } = await this.reserveSessionImages(session, reservedImages, candidates);
-      if (outcome.images !== undefined) pendingImages.push(...outcome.images.filter((image) => acceptedData.has(image.data)));
-      const output = omitted ? truncateMiddle(`${outcome.text}\n${TOOL_IMAGE_QUOTA_OMISSION}`, MAX_MODEL_OUTPUT_CHARS) : outcome.text;
+      const acceptedImages = eligibleImages.filter((image) => acceptedData.has(image.data));
+      const acceptedAttachments = eligibleAttachments.filter((att) => acceptedData.has(att.data));
+      if (acceptedImages.length > 0) pendingImages.push(...acceptedImages);
+      if (acceptedAttachments.length > 0) pendingImages.push(...acceptedAttachments);
+      const omittedAttachment = acceptedAttachments.length < eligibleAttachments.length;
+      const quotaNote = omitted
+        ? omittedAttachment
+          ? TOOL_ATTACHMENT_QUOTA_OMISSION
+          : TOOL_IMAGE_QUOTA_OMISSION
+        : undefined;
+      const extraNotes = [...capabilityNotes, ...(quotaNote === undefined ? [] : [quotaNote])];
+      const output = extraNotes.length > 0
+        ? truncateMiddle(`${outcome.text}\n${extraNotes.join("\n")}`, MAX_MODEL_OUTPUT_CHARS)
+        : outcome.text;
       const content = outcome.acpContent?.filter((block) =>
         block.type !== "content" || block.content.type !== "image" || acceptedData.has(block.content.data));
-      if (omitted && content !== undefined) content.push({ type: "content", content: { type: "text", text: TOOL_IMAGE_QUOTA_OMISSION } });
+      if (extraNotes.length > 0 && content !== undefined) {
+        for (const note of extraNotes) content.push({ type: "content", content: { type: "text", text: note } });
+      }
       await host.emit({
         type: "tool_call_update",
         toolCallId: call.id,

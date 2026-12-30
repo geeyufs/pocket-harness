@@ -130,6 +130,8 @@ export interface ToolContext {
   config: HarnessConfig;
   signal: AbortSignal;
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
   jobs?: ShellJobManager;
   commandId?: string;
   commandSignal?: AbortSignal;
@@ -270,6 +272,7 @@ export interface McpCallOutcome {
   rawOutput?: unknown;
   acpContent?: ToolContent[];
   images?: WireImage[];
+  attachments?: Array<Extract<WireContentPart, { type: "audio" | "file" }>>;
 }
 
 export interface McpToolBinding {

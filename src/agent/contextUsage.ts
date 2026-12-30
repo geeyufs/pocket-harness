@@ -52,6 +52,9 @@ export class ContextUsageManager {
       model: session.model,
       reasoningEffort: session.reasoningEffort === "default" ? undefined : session.reasoningEffort,
       requestSupportsImages: session.supportsImages,
+      requestSupportsPdf: session.supportsPdf,
+      requestSupportsAudio: session.supportsAudio,
+      requestInputModalities: session.inputModalities,
       requestSupportedEfforts: session.supportedEfforts,
       sessionId: session.id,
     };

@@ -111,10 +111,14 @@ export interface HookOutcome {
   output: string;
 }
 
-export type ToolAttachment = WireImage | Extract<WireContentPart, { type: "file" }>;
+export type ToolAttachment =
+  | WireImage
+  | Extract<WireContentPart, { type: "audio" | "file" }>;
 
 export function attachmentPart(item: ToolAttachment): WireContentPart {
-  return "type" in item && item.type === "file" ? item : { type: "image", data: item.data, mimeType: item.mimeType };
+  return "type" in item && (item.type === "file" || item.type === "audio")
+    ? item
+    : { type: "image", data: item.data, mimeType: item.mimeType };
 }
 
 export const PLAN_TOOLS = new Set([
@@ -202,6 +206,9 @@ export interface AgentSession {
   totalContextWindow?: number;
   maxOutputTokens?: number;
   supportsImages?: boolean;
+  supportsPdf?: boolean;
+  supportsAudio?: boolean;
+  inputModalities?: readonly string[];
   supportedEfforts?: readonly ReasoningEffort[];
   compactionOutputCap?: { model: string; tokens: number };
   historySummary?: string;
@@ -345,6 +352,8 @@ export const MAX_UNREAD_NOTICE_SUBAGENTS = 20;
 export const MAX_CHECKPOINTS = 50;
 
 export const TOOL_IMAGE_QUOTA_OMISSION = "[Some tool images were omitted because the session attachment limit was reached.]";
+
+export const TOOL_ATTACHMENT_QUOTA_OMISSION = "[Some tool attachments were omitted because the session attachment limit was reached.]";
 
 export type ToolBatchKind = "read" | "edit" | "subagent" | "sequential";
 

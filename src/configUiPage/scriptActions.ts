@@ -159,6 +159,12 @@ export const CONFIG_UI_SCRIPT_ACTIONS = `  async function runGetModels() {
     if (typeof modelObj.supportsImages === "boolean") {
       meta.supportsImages = modelObj.supportsImages;
     }
+    if (typeof modelObj.supportsPdf === "boolean") {
+      meta.supportsPdf = modelObj.supportsPdf;
+    }
+    if (typeof modelObj.supportsAudio === "boolean") {
+      meta.supportsAudio = modelObj.supportsAudio;
+    }
     if (modelObj.maxTokensField === "max_tokens" || modelObj.maxTokensField === "max_completion_tokens") {
       meta.maxTokensField = modelObj.maxTokensField;
     }

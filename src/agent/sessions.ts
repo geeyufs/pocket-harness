@@ -658,6 +658,9 @@ export class SessionManager {
       model: source.model,
       reasoningEffort: source.reasoningEffort,
       supportsImages: source.supportsImages,
+      supportsPdf: source.supportsPdf,
+      supportsAudio: source.supportsAudio,
+      inputModalities: source.inputModalities,
       supportedEfforts: source.supportedEfforts,
       fullAccess,
       planMode: source.planMode === true,
@@ -837,6 +840,9 @@ export class SessionManager {
     session.totalContextWindow =
       sessionCfg.contextWindow ?? modelTotalContextWindow(savedModelMeta);
     session.supportsImages = undefined;
+    session.supportsPdf = undefined;
+    session.supportsAudio = undefined;
+    session.inputModalities = undefined;
     session.supportedEfforts = undefined;
     session.compactionOutputCap = undefined;
     session.providerPromptTokens = undefined;

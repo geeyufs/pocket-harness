@@ -1,12 +1,12 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
-import { modelSupportsImages } from "../providerProfile.js";
+import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
 import { sentRequestModel, type LlmToolCall } from "../llm.js";
 import { AbortedToolResultError, MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { runGitBackupAction } from "./gitBackupFlow.js";
 import { protectionFor } from "./recycleBinFlow.js";
-import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
+import { type AgentSession, CancelledWithOutputError, FILE_OPERATION_TOOLS, type HookOutcome, LIVE_OUTPUT_CHARS, LIVE_OUTPUT_DELTA_CHARS, LIVE_OUTPUT_INTERVAL_MS, PARALLEL_EDIT_BUILTIN_TOOLS, PLAN_TOOLS, sliceTailChars, SUBAGENT_TOOL_NAME_SET, TOOL_ATTACHMENT_QUOTA_OMISSION, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment, type ToolCallMetadata } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export class ToolRunnerManager {
@@ -643,6 +643,8 @@ export class ToolRunnerManager {
         workspace: session.workspace,
         config: this.rt.context.configForSession(session),
         supportsImages: modelSupportsImages(requestConfig, sentRequestModel(requestConfig)),
+        supportsPdf: modelSupportsPdf(requestConfig, sentRequestModel(requestConfig)),
+        supportsAudio: modelSupportsAudio(requestConfig, sentRequestModel(requestConfig)),
         signal,
         commitFileEdit,
         ...(descriptor.name === "web_fetch"
@@ -743,13 +745,15 @@ export class ToolRunnerManager {
             acceptedData.has(block.content.data),
         );
         if (omitted) {
+          const omittedFile = result.file !== undefined && !acceptedData.has(result.file.data);
+          const quotaNote = omittedFile ? TOOL_ATTACHMENT_QUOTA_OMISSION : TOOL_IMAGE_QUOTA_OMISSION;
           if (filteredAcpContent !== undefined) {
             filteredAcpContent.push({
               type: "content",
-              content: { type: "text", text: TOOL_IMAGE_QUOTA_OMISSION },
+              content: { type: "text", text: quotaNote },
             });
           }
-          const updatedOutput = truncateMiddle(`${result.output}\n${TOOL_IMAGE_QUOTA_OMISSION}`, MAX_MODEL_OUTPUT_CHARS);
+          const updatedOutput = truncateMiddle(`${result.output}\n${quotaNote}`, MAX_MODEL_OUTPUT_CHARS);
           const updatedRawOutput =
             result.rawOutput !== null &&
             typeof result.rawOutput === "object" &&

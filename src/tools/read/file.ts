@@ -121,17 +121,20 @@ export async function toolReadFile(
     if (metadataOnly) {
       return buildFileMetadataResult(filePath, display, stat, headSlice, context.signal);
     }
-    if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-" && context.workspace.isT3Attachment(filePath)) {
+    if (headSlice.subarray(0, 5).toString("ascii") === "%PDF-") {
       if (internalOptions?.allowImages === false) {
-        throw new ToolInputError(`${display} is a PDF attachment and cannot be read inside "slices".`);
+        throw new ToolInputError(`${display} is a PDF file and cannot be read inside "slices".`);
+      }
+      if (context.supportsPdf === false) {
+        throw new ToolInputError(`${display} is a PDF file. The current model does not support PDF input.`);
       }
       if (outline || symbol !== undefined || requestedOffset !== undefined || requestedLimit !== undefined || cursorArg !== undefined) {
-        throw new ToolInputError("PDF attachments must be read as a whole.");
+        throw new ToolInputError("PDF files must be read as a whole.");
       }
       const read = await readBoundedFileBuffer(filePath, MAX_READ_IMAGE_BYTES, context.signal);
-      if (read.kind !== "ok") throw new Error("PDF attachment exceeds the 20 MB limit.");
+      if (read.kind !== "ok") throw new Error("PDF file exceeds the 20 MB limit.");
       return {
-        output: `Read PDF attachment ${display} (${read.buffer.length} bytes).`,
+        output: `Read PDF file ${display} (${read.buffer.length} bytes).`,
         isError: false,
         file: {
           type: "file", mimeType: "application/pdf", filename: path.basename(filePath),

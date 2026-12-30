@@ -334,6 +334,12 @@ export function pickModelCatalog(
     } else if (meta.inputModalities) {
       meta.supportsImages = meta.inputModalities.some((modality) => modality === "image" || modality.startsWith("image/"));
     }
+    if (typeof rec.supportsPdf === "boolean") {
+      meta.supportsPdf = rec.supportsPdf;
+    }
+    if (typeof rec.supportsAudio === "boolean") {
+      meta.supportsAudio = rec.supportsAudio;
+    }
     if (rec.maxTokensField === "max_tokens" || rec.maxTokensField === "max_completion_tokens") {
       meta.maxTokensField = rec.maxTokensField;
     }

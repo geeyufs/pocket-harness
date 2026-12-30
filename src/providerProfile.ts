@@ -116,9 +116,57 @@ export function modelReasoningOptions(
     : REASONING_EFFORTS.filter((effort) => effort !== "off"));
 }
 
+export function inputModalitiesSupportImage(modalities: readonly string[] | undefined): boolean | undefined {
+  if (modalities === undefined || modalities.length === 0) return undefined;
+  return modalities.some((modality) => {
+    const normalized = modality.trim().toLowerCase();
+    return normalized === "image" || normalized.startsWith("image/");
+  });
+}
+
+export function inputModalitiesSupportPdf(modalities: readonly string[] | undefined): boolean | undefined {
+  if (modalities === undefined || modalities.length === 0) return undefined;
+  return modalities.some((modality) => {
+    const normalized = modality.trim().toLowerCase();
+    return normalized === "pdf" || normalized === "application/pdf" || normalized === "file";
+  });
+}
+
+export function inputModalitiesSupportAudio(modalities: readonly string[] | undefined): boolean | undefined {
+  if (modalities === undefined || modalities.length === 0) return undefined;
+  return modalities.some((modality) => {
+    const normalized = modality.trim().toLowerCase();
+    return normalized === "audio" || normalized.startsWith("audio/");
+  });
+}
+
 export function modelSupportsImages(config: HarnessConfig, model: string): boolean | undefined {
-  return config.modelCatalog?.[model]?.supportsImages ??
-    (model === config.model ? config.requestSupportsImages : undefined);
+  const saved = config.modelCatalog?.[model];
+  return (
+    saved?.supportsImages ??
+    inputModalitiesSupportImage(saved?.inputModalities) ??
+    (model === config.model
+      ? (config.requestSupportsImages ?? inputModalitiesSupportImage(config.requestInputModalities))
+      : undefined)
+  );
+}
+
+export function modelSupportsPdf(config: HarnessConfig, model: string): boolean | undefined {
+  const saved = config.modelCatalog?.[model];
+  const livePdf =
+    model === config.model
+      ? (config.requestSupportsPdf ?? inputModalitiesSupportPdf(config.requestInputModalities))
+      : undefined;
+  return saved?.supportsPdf ?? livePdf ?? inputModalitiesSupportPdf(saved?.inputModalities);
+}
+
+export function modelSupportsAudio(config: HarnessConfig, model: string): boolean | undefined {
+  const saved = config.modelCatalog?.[model];
+  const liveAudio =
+    model === config.model
+      ? (config.requestSupportsAudio ?? inputModalitiesSupportAudio(config.requestInputModalities))
+      : undefined;
+  return saved?.supportsAudio ?? liveAudio ?? inputModalitiesSupportAudio(saved?.inputModalities);
 }
 
 export function applyThinkingOptions(

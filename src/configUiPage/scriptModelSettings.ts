@@ -285,6 +285,8 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
       for (const [k, text] of [
         ["reasoning", "Reasoning"],
         ["supportsImages", "Images"],
+        ["supportsPdf", "PDFs"],
+        ["supportsAudio", "Audio"],
         ["attachment", "Attachments"],
         ["toolCall", "Tool Calling"],
         ["structuredOutput", "Structured Output"],
@@ -296,14 +298,39 @@ export const CONFIG_UI_SCRIPT_MODEL_SETTINGS = `  function renderModelSettings()
         item.style.cursor = "pointer";
         const cb = document.createElement("input");
         cb.type = "checkbox";
-        cb.checked = meta[k] === true;
+        const existingMods = Array.isArray(meta.inputModalities) ? meta.inputModalities : [];
+        cb.checked =
+          meta[k] === true ||
+          (meta[k] === undefined &&
+            ((k === "supportsImages" && existingMods.some((m) => m === "image" || m.startsWith("image/"))) ||
+              (k === "supportsPdf" && existingMods.some((m) => m === "pdf" || m === "application/pdf" || m === "file")) ||
+              (k === "supportsAudio" && existingMods.some((m) => m === "audio" || m.startsWith("audio/")))));
         cb.addEventListener("change", () => {
           const target = ensureMeta();
           target[k] = cb.checked;
-          if (k === "supportsImages") {
-            const mods = new Set(Array.isArray(target.inputModalities) ? target.inputModalities : ["text"]);
-            if (cb.checked) mods.add("image");
-            else mods.delete("image");
+          if (
+            (k === "supportsImages" || k === "supportsPdf" || k === "supportsAudio") &&
+            Array.isArray(target.inputModalities)
+          ) {
+            const mods = new Set(target.inputModalities);
+            if (k === "supportsImages") {
+              if (cb.checked) mods.add("image");
+              else {
+                for (const m of [...mods]) if (m === "image" || m.startsWith("image/")) mods.delete(m);
+              }
+            } else if (k === "supportsPdf") {
+              if (cb.checked) mods.add("pdf");
+              else {
+                mods.delete("pdf");
+                mods.delete("application/pdf");
+                mods.delete("file");
+              }
+            } else if (k === "supportsAudio") {
+              if (cb.checked) mods.add("audio");
+              else {
+                for (const m of [...mods]) if (m === "audio" || m.startsWith("audio/")) mods.delete(m);
+              }
+            }
             target.inputModalities = [...mods];
           }
           setDirty(true);

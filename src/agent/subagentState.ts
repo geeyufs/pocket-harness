@@ -129,6 +129,9 @@ export class SubagentStateManager {
     child.model = session.model;
     child.reasoningEffort = session.reasoningEffort;
     child.supportsImages = session.supportsImages;
+    child.supportsPdf = session.supportsPdf;
+    child.supportsAudio = session.supportsAudio;
+    child.inputModalities = session.inputModalities;
     child.supportedEfforts = session.supportedEfforts;
     child.config = structuredClone(this.rt.context.configForSession(session));
     if (session.configGeneration !== undefined) child.configGeneration = session.configGeneration;

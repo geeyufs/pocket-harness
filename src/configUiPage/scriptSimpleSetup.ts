@@ -204,6 +204,12 @@ export const CONFIG_UI_SCRIPT_SIMPLE_SETUP = `  async function api(endpoint, opt
     if (typeof modelObj.supportsImages === "boolean") {
       parts.push("Images: " + (modelObj.supportsImages ? "Yes" : "No"));
     }
+    if (modelObj.supportsPdf === true) {
+      parts.push("PDFs: Yes");
+    }
+    if (modelObj.supportsAudio === true) {
+      parts.push("Audio: Yes");
+    }
     if (typeof modelObj.toolCall === "boolean") {
       parts.push("Tools: " + (modelObj.toolCall ? "Yes" : "No"));
     }

@@ -13,6 +13,8 @@ export const MAX_ACP_TEXT = 24_000;
 
 export const MAX_MCP_IMAGE_BYTES = 20 * 1024 * 1024;
 
+export const MAX_MCP_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
 // Fits comfortably inside MAX_MCP_MESSAGE_CHARS (128 Mi chars) after 4/3 base64 expansion and JSON framing.
 export const MAX_MCP_RAW_IMAGE_BYTES = 64 * 1024 * 1024;
 
@@ -37,6 +39,25 @@ export function checkMcpImage(data: string, mimeType: string): string | undefine
     return `[image omitted: ${mimeType} exceeds the ${MAX_MCP_RAW_IMAGE_BYTES} byte raw limit (${bytes} bytes)]`;
   }
   return undefined;
+}
+
+export function checkMcpAttachment(
+  data: string,
+  mimeType: string,
+  kind: "audio" | "PDF",
+): { ok: true; bytes: number } | { ok: false; text: string } {
+  if (!isValidAttachmentData(data)) {
+    return { ok: false, text: `[${kind} omitted: invalid base64 data (${mimeType}) — not passed to the model]` };
+  }
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const bytes = Math.max(0, Math.floor((data.length * 3) / 4) - padding);
+  if (bytes > MAX_MCP_ATTACHMENT_BYTES) {
+    return {
+      ok: false,
+      text: `[${kind} omitted: ${mimeType} exceeds the 20 MB (${MAX_MCP_ATTACHMENT_BYTES} byte) limit (${bytes} bytes) — not passed to the model]`,
+    };
+  }
+  return { ok: true, bytes };
 }
 
 export interface McpRoot {

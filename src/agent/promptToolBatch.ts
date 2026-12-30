@@ -227,7 +227,7 @@ export class PromptToolBatchManager {
       if (allImages.length === 0) return undefined;
       const names = [...new Set(entries.map((entry) => entry.toolName))].join(", ");
       return { role: "user", origin: "tool", content: [
-        { type: "text", text: allImages.some((item) => "type" in item && item.type === "file")
+        { type: "text", text: allImages.some((item) => "type" in item && (item.type === "file" || item.type === "audio"))
           ? `Attachments returned by tool ${names}` : `Images returned by tool ${names} (${allImages.length} image(s)):` },
         ...allImages.map(attachmentPart),
       ] };

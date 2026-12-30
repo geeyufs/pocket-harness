@@ -11,7 +11,7 @@ export const READ_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "read_file",
       description:
-        "Read a text file with 1-based line numbers, read a specific declaration by name (symbol), read a batch of targeted text slices (slices, up to 20), or open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually. Also supports metadata_only: true (byte size and line count without contents) and outline: true (structural declarations), both of which accept paths to inspect up to 50 files in one call. Paths are absolute or relative to the workspace cwd.",
+        "Read a text file with 1-based line numbers, read a specific declaration by name (symbol), read a batch of targeted text slices (slices, up to 20), open a local image file (PNG, JPEG, GIF, WebP) so it can be inspected visually, or open a local PDF file (up to 20 MB, read whole) when the model supports PDF input. Also supports metadata_only: true (byte size and line count without contents) and outline: true (structural declarations), both of which accept paths to inspect up to 50 files in one call. Paths are absolute or relative to the workspace cwd.",
       parameters: {
         type: "object",
         properties: {

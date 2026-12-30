@@ -5,7 +5,9 @@ import type { HarnessConfig, ReasoningEffort } from "../config.js";
 import { COMPACTION_SYSTEM_PROMPT, PRUNE_MIN_SAVING_TOKENS, PRUNE_PROTECT_TOKENS, SUMMARY_LENGTH_TOLERANCE, buildCacheReuseCompactionPrompt, buildCompactionUserMessage, collectGroundingFacts, effectiveInputBudget, estimateMessageBytes, estimateMessageTokens, estimateRequestTokens, estimateTokens, inlineImageBytes, selectCompactionTranscript, splitCompletedHistory, wireContentText, withConversationSummary } from "../context.js";
 import { compressImageBase64Async } from "../imageCompress.js";
 import { LlmError, type LlmUsage, effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isModelUnavailableError, isOutputLimitError, sentRequestModel, streamChatCompletion, stripExtraBodyOutputLimits } from "../llm.js";
+import { normalizeAudioMime, normalizeMimeType } from "../llm/chat.js";
 import { RequestBodyLimitError } from "../llm/errors.js";
+import { modelSupportsAudio, modelSupportsPdf } from "../providerProfile.js";
 import {
   classifyReadFileInstructionCall,
   redactInstructionReadOutput,
@@ -182,9 +184,27 @@ export class CompactionManager {
     ];
     // A provider can accept each attachment separately while rejecting their
     // combined size. Summarize one at a time and fold each result forward.
+    // Skip Responses-only attachments when running under Chat Completions,
+    // since Chat Completions cannot send them on any model and replay omits them.
+    const compactionApiStyle = requestConfig.apiStyle ?? "chat";
     const attachments = messagesToCompact.flatMap((message) =>
       Array.isArray(message.content)
-        ? message.content.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" }> => part.type === "audio" || part.type === "file")
+        ? message.content.filter((part): part is Extract<WireContentPart, { type: "audio" | "file" }> => {
+            if (part.type === "file") {
+              if (compactionApiStyle === "chat" && normalizeMimeType(part.mimeType) !== "application/pdf") {
+                return false;
+              }
+              return true;
+            }
+            if (part.type === "audio") {
+              if (compactionApiStyle === "chat") {
+                const normalized = normalizeAudioMime(part.mimeType);
+                if (normalized !== "audio/wav" && normalized !== "audio/mpeg") return false;
+              }
+              return true;
+            }
+            return false;
+          })
         : [],
     );
     try {
@@ -366,6 +386,9 @@ export class CompactionManager {
             model: candidate,
             reasoningEffort: effort,
             requestSupportsImages: catalogModel?.supportsImages,
+            requestSupportsPdf: catalogModel?.supportsPdf,
+            requestSupportsAudio: catalogModel?.supportsAudio,
+            requestInputModalities: catalogModel?.inputModalities,
             requestSupportedEfforts: catalogModel?.supportedEfforts,
             maxTokens: outputLimit,
             responsesPreviousResponseId: false,
@@ -529,10 +552,46 @@ export class CompactionManager {
                 model: candidate,
                 reasoningEffort: effort,
                 requestSupportsImages: catalogModel?.supportsImages,
+                requestSupportsPdf: catalogModel?.supportsPdf,
+                requestSupportsAudio: catalogModel?.supportsAudio,
+                requestInputModalities: catalogModel?.inputModalities,
                 requestSupportedEfforts: catalogModel?.supportedEfforts,
                 maxTokens: outputLimit,
                 sendPromptCacheKey: false,
               };
+              if (attachment !== undefined) {
+                const candidateModel = sentRequestModel(compactionConfig);
+                const apiStyle = compactionConfig.apiStyle ?? "chat";
+                if (attachment.type === "file") {
+                  const mime = normalizeMimeType(attachment.mimeType);
+                  if (mime === "application/pdf" && modelSupportsPdf(compactionConfig, candidateModel) === false) {
+                    throw new LlmError(`Compaction model "${candidate}" does not support PDF input.`, {
+                      code: "compaction_media_unsupported",
+                    });
+                  }
+                  if (apiStyle === "chat" && mime !== "application/pdf") {
+                    throw new LlmError(`Chat Completions compaction cannot summarize non-PDF file "${attachment.filename}".`, {
+                      code: "compaction_media_unsupported",
+                    });
+                  }
+                } else if (attachment.type === "audio") {
+                  const normalizedAudio = normalizeAudioMime(attachment.mimeType);
+                  if (modelSupportsAudio(compactionConfig, candidateModel) === false) {
+                    throw new LlmError(`Compaction model "${candidate}" does not support audio input.`, {
+                      code: "compaction_media_unsupported",
+                    });
+                  }
+                  if (
+                    apiStyle === "chat" &&
+                    normalizedAudio !== "audio/wav" &&
+                    normalizedAudio !== "audio/mpeg"
+                  ) {
+                    throw new LlmError(`Chat Completions compaction only supports WAV and MP3 audio (${attachment.mimeType}).`, {
+                      code: "compaction_media_unsupported",
+                    });
+                  }
+                }
+              }
               const summaryText = buildCompactionUserMessage({
                 existingSummary: rollingSummary,
                 transcriptText: transcript.text,
@@ -1148,6 +1207,74 @@ export class CompactionManager {
     this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
     this.resetPrecompute(session, true);
     return true;
+  }
+
+  pruneToolAttachmentsByBytes(
+    session: AgentSession,
+    targetBytes: number,
+    tools: readonly ToolDefinition[],
+    options: {
+      minMessageIndex?: number;
+      requestConfig?: HarnessConfig;
+      respectChaining?: boolean;
+      force?: boolean;
+    } = {},
+  ): { changed: boolean; prunedCount: number; savedBytes: number } {
+    const startIndex = Math.max(0, options.minMessageIndex ?? 0);
+    const attachmentMessageIndices: number[] = [];
+    for (let index = startIndex; index < session.messages.length; index++) {
+      const message = session.messages[index]!;
+      if (
+        message.role === "user" &&
+        message.origin === "tool" &&
+        Array.isArray(message.content) &&
+        message.content.some((part) => part.type === "file" || part.type === "audio")
+      ) {
+        attachmentMessageIndices.push(index);
+      }
+    }
+    if (attachmentMessageIndices.length === 0) return { changed: false, prunedCount: 0, savedBytes: 0 };
+
+    let currentBytes = this.rt.context.estimatedRequestBytes(session, tools, undefined, {
+      ...(options.requestConfig === undefined ? {} : { requestConfig: options.requestConfig }),
+      ...(options.respectChaining === undefined ? {} : { respectChaining: options.respectChaining }),
+    });
+    const force = options.force === true;
+    if (!force && currentBytes <= targetBytes) return { changed: false, prunedCount: 0, savedBytes: 0 };
+
+    let changed = false;
+    let prunedCount = 0;
+    let savedBytes = 0;
+    for (let i = 0; i < attachmentMessageIndices.length && (currentBytes > targetBytes || (force && !changed)); i++) {
+      const index = attachmentMessageIndices[i]!;
+      const message = session.messages[index]!;
+      if (!Array.isArray(message.content)) continue;
+      let removedInMessage = 0;
+      const nextParts: WireContentPart[] = message.content.map((part) => {
+        if (part.type !== "file" && part.type !== "audio") return part;
+        removedInMessage += 1;
+        const label = part.type === "file" ? `file "${part.filename}" (${part.mimeType})` : `audio (${part.mimeType})`;
+        return {
+          type: "text",
+          text: `[Earlier tool attachment omitted to fit request size limit: ${label}. Re-read or re-fetch if needed.]`,
+        };
+      });
+      if (removedInMessage === 0) continue;
+      const prunedMessage: WireMessage = { ...message, content: nextParts };
+      const saving = Math.max(0, estimateMessageBytes(message) - estimateMessageBytes(prunedMessage));
+      if (!force && saving === 0) continue;
+      this.rt.context.appendArchivedMessages(session, [message]);
+      session.messages[index] = prunedMessage;
+      currentBytes = Math.max(0, currentBytes - saving);
+      savedBytes += saving;
+      prunedCount += removedInMessage;
+      changed = true;
+    }
+    if (changed) {
+      this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: startIndex > 0 });
+      this.resetPrecompute(session, true);
+    }
+    return { changed, prunedCount, savedBytes };
   }
 
   pruneOldToolOutputsByBytes(

@@ -274,6 +274,15 @@ export class CheckpointManager {
     }
     session.undoneSubagentIds = undefined;
     await this.pruneUnreferencedSubagents(session);
+    try {
+      await this.rt.store.pruneTempImagesAsync(session.id, {
+        onlyReferencedBy: {
+          checkpoint: oldCheckpoint,
+          undoStack: oldUndoStack,
+          redoStack: oldRedoStack,
+        },
+      });
+    } catch { /* The persisted rewind has already completed. */ }
   }
 
   async referencedSubagentIds(session: AgentSession): Promise<Set<string>> {

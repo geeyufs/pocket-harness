@@ -2,7 +2,7 @@ import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensureDirDurableAsync, retryWhileLockedAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
-import { ARRAY_FIELDS, type CursorManifest } from "./types.js";
+import { ARRAY_FIELDS, type CursorManifest, SessionNotFoundError } from "./types.js";
 import { parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
 
@@ -145,28 +145,43 @@ export class SessionStoreCursors {
     this.pendingCursorDirSyncs.delete(path.join(this.rt.sessionsDir, `${id}.cursors`));
   }
 
+  private async deleteCursorLockedAsync(id: string, target: string): Promise<void> {
+    const marker = `${target}.deleted`;
+    let unlinkError: unknown;
+    try {
+      await retryWhileLockedAsync(() => fs.promises.unlink(target));
+      await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        unlinkError = error;
+        await fs.promises.writeFile(marker, "", { mode: 0o600 }).catch(() => {});
+      } else {
+        await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
+      }
+    }
+    this.rt.cursorReferences.delete(target);
+    if (unlinkError !== undefined) {
+      await this.rt.attachments.pruneAttachmentsAsync(id).catch(() => {});
+      throw unlinkError;
+    }
+    await this.rt.attachments.pruneAttachmentsAsync(id);
+  }
+
   async deleteCursorAsync(id: string, cursorId: string): Promise<void> {
     const target = this.rt.paths.cursorPath(id, cursorId);
-    const marker = `${target}.deleted`;
+    await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, () => this.deleteCursorLockedAsync(id, target)));
+  }
+
+  async deleteCursorIfUnreferencedAsync(id: string, cursorId: string): Promise<void> {
+    const target = this.rt.paths.cursorPath(id, cursorId);
     await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
-      let unlinkError: unknown;
       try {
-        await retryWhileLockedAsync(() => fs.promises.unlink(target));
-        await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
+        const composite = await this.rt.summaries.readCompositeLockedAsync(id, false, false);
+        if (composite.state.cursors?.some((cursor) => cursor.id === cursorId)) return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          unlinkError = error;
-          await fs.promises.writeFile(marker, "", { mode: 0o600 }).catch(() => {});
-        } else {
-          await retryWhileLockedAsync(() => fs.promises.unlink(marker)).catch(() => {});
-        }
+        if (!(error instanceof SessionNotFoundError)) throw error;
       }
-      this.rt.cursorReferences.delete(target);
-      if (unlinkError !== undefined) {
-        await this.rt.attachments.pruneAttachmentsAsync(id).catch(() => {});
-        throw unlinkError;
-      }
-      await this.rt.attachments.pruneAttachmentsAsync(id);
+      await this.deleteCursorLockedAsync(id, target);
     }));
   }
 }

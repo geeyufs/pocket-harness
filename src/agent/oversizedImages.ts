@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { throwIfAborted } from "../abort.js";
+import { rmdirIfEmpty, unlinkWithRetry } from "../fsCleanup.js";
 import type { Workspace } from "../workspace.js";
 import { newId } from "./helpers.js";
 
@@ -48,9 +49,16 @@ export async function saveTempSessionImage(
   await fs.promises.mkdir(tempDir, { recursive: true });
   const filePath = path.join(tempDir, `attached-${newId("img")}${imageExtensionForMime(mimeType)}`);
   try {
-    await fs.promises.writeFile(filePath, data, "base64");
+    try {
+      await fs.promises.writeFile(filePath, data, "base64");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await fs.promises.mkdir(tempDir, { recursive: true });
+      await fs.promises.writeFile(filePath, data, "base64");
+    }
   } catch (error) {
     await fs.promises.unlink(filePath).catch(() => {});
+    await rmdirIfEmpty(tempDir).catch(() => {});
     throw error;
   }
   workspace.allowReadableDir(tempDir);
@@ -70,16 +78,25 @@ export async function linkOrAllowExternalImageFile(
   }
   const ext = path.extname(sourcePath) || imageExtensionForMime(mimeType);
   const linkedPath = path.join(tempDir, `attached-${newId("img")}${ext}`);
-  try {
+  const linkOrCopy = async (): Promise<void> => {
     await fs.promises.mkdir(tempDir, { recursive: true });
     try {
       await fs.promises.link(sourcePath, linkedPath);
     } catch {
       await fs.promises.copyFile(sourcePath, linkedPath, fs.constants.COPYFILE_EXCL);
     }
+  };
+  try {
+    try {
+      await linkOrCopy();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await linkOrCopy();
+    }
     workspace.allowReadableDir(tempDir);
     return { filePath: linkedPath, createdTempFile: linkedPath };
   } catch {
+    await rmdirIfEmpty(tempDir).catch(() => {});
     // Fallback if temp directory is unwritable: grant read access only to this exact file.
     workspace.allowReadableFile(sourcePath);
     return { filePath: sourcePath };
@@ -87,11 +104,20 @@ export async function linkOrAllowExternalImageFile(
 }
 
 export async function cleanupTempSessionImages(paths: readonly string[]): Promise<void> {
+  const dirs = new Set<string>();
   for (const filePath of paths) {
+    dirs.add(path.dirname(filePath));
     try {
-      await fs.promises.unlink(filePath);
+      await unlinkWithRetry(filePath);
     } catch {
       // Best-effort cleanup of uncommitted temporary image files.
+    }
+  }
+  for (const dir of dirs) {
+    try {
+      await rmdirIfEmpty(dir);
+    } catch {
+      // Ignore if non-empty or already removed.
     }
   }
 }

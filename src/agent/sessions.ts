@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { compactTranscriptForStorage } from "../acp/helpers.js";
@@ -104,7 +105,7 @@ import { projectsOverlap } from "../recycleBin/activity.js";
 import { BrowserBin } from "../recycleBin/browser.js";
 import { binPath, projectFor } from "../recycleBin/store.js";
 import { errorMessage, expandDisabledTools, newId, toStoredSession } from "./helpers.js";
-import type { AgentSession } from "./types.js";
+import type { AgentSession, SessionCheckpoint } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export function privateStoragePaths(dataDir: string | undefined): string[] {
@@ -557,7 +558,7 @@ export class SessionManager {
     cwd?: string,
     additionalDirectories?: readonly string[],
     clientSystemPrompt?: ClientSystemPrompt,
-    options?: { linkParent?: boolean; persist?: boolean },
+    options?: { linkParent?: boolean; persist?: boolean; checkpoint?: SessionCheckpoint },
   ): Promise<AgentSession> {
     const now = new Date().toISOString();
     const sourceCfg = this.rt.context.configForSession(source);
@@ -785,43 +786,105 @@ export class SessionManager {
       storedSubagentSummaries: new Map(),
       deleted: false,
     };
-    await this.rt.store.copyShellOutputAsync(source.id, session.id);
-    await this.rt.store.copyTempImagesAsync(source.id, session.id);
+    if (options?.checkpoint !== undefined) {
+      this.rt.checkpoints.applyCursorCheckpoint(session, structuredClone(options.checkpoint));
+      session.transcript = session.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"));
+    }
     const sourceTempDir = this.rt.store.tempImageDirectory(source.id);
     const forkTempDir = this.rt.store.tempImageDirectory(session.id);
-    session.workspace.allowReadableDir(forkTempDir);
-    if (sourceTempDir !== forkTempDir) {
-      const rewriteTempDir = (text: string): string =>
-        text.includes(sourceTempDir) ? text.replaceAll(sourceTempDir, forkTempDir) : text;
-      const rewriteMessages = (messages: WireMessage[]): void => {
-        for (const msg of messages) {
-          if (typeof msg.content === "string") {
-            msg.content = rewriteTempDir(msg.content);
-          } else if (Array.isArray(msg.content)) {
-            for (const part of msg.content) {
-              if (part.type === "text") part.text = rewriteTempDir(part.text);
+    const forkReferences = {
+      messages: session.messages,
+      archivedMessages: session.archivedMessages,
+      transcript: session.transcript,
+      historySummary: session.historySummary,
+      todos: session.todos,
+    };
+    try {
+      await this.rt.store.copyShellOutputAsync(source.id, session.id, { referencedBy: forkReferences });
+      await this.rt.store.copyTempImagesAsync(source.id, session.id, { referencedBy: forkReferences });
+      session.workspace.allowReadableDir(forkTempDir);
+      if (sourceTempDir !== forkTempDir) {
+        const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+        const canonicalizeDir = (dir: string): string => {
+          try {
+            return path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
+          } catch {
+            return dir;
+          }
+        };
+        const pairs: Array<[string, string]> = [[sourceTempDir, forkTempDir]];
+        const canonicalSource = canonicalizeDir(sourceTempDir);
+        const canonicalFork = canonicalizeDir(forkTempDir);
+        if (canonicalSource !== sourceTempDir && canonicalSource !== canonicalFork) {
+          pairs.push([canonicalSource, canonicalFork]);
+        }
+        const rewriters = pairs.map(([fromDir, toDir]) => {
+          const fromJson = JSON.stringify(fromDir).slice(1, -1);
+          const toJson = JSON.stringify(toDir).slice(1, -1);
+          const toPosix = path.sep === "/" ? toDir : toDir.replaceAll(path.sep, "/");
+          const winPathPattern =
+            process.platform === "win32"
+              ? new RegExp(
+                  escapeRegex(fromDir).replace(/(?:\\\\|\/)+/gu, "(?:\\\\\\\\|[\\\\/])+"),
+                  "giu",
+                )
+              : undefined;
+          return (text: string): string => {
+            if (winPathPattern !== undefined) {
+              return text.replace(winPathPattern, (match) =>
+                match.slice(2).includes("\\\\") ? toJson : match.includes("\\") ? toDir : toPosix,
+              );
             }
+            let next = text;
+            if (fromJson !== fromDir && next.includes(fromJson)) {
+              next = next.replaceAll(fromJson, toJson);
+            }
+            if (next.includes(fromDir)) {
+              next = next.replaceAll(fromDir, toDir);
+            }
+            return next;
+          };
+        });
+        const rewriteTempDir = (text: string): string => {
+          let next = text;
+          for (const rewrite of rewriters) next = rewrite(next);
+          return next;
+        };
+        const rewriteValue = (value: unknown): void => {
+          if (value === null || typeof value !== "object") return;
+          if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) {
+              const item = value[i];
+              if (typeof item === "string") value[i] = rewriteTempDir(item);
+              else rewriteValue(item);
+            }
+            return;
           }
-        }
-      };
-      rewriteMessages(session.messages);
-      rewriteMessages(session.archivedMessages);
-      if (session.historySummary !== undefined) {
-        session.historySummary = rewriteTempDir(session.historySummary);
-      }
-      for (const entry of session.transcript) {
-        if (typeof entry.text === "string") entry.text = rewriteTempDir(entry.text);
-        if (Array.isArray(entry.parts)) {
-          for (const part of entry.parts) {
-            if (part.type === "text") part.text = rewriteTempDir(part.text);
+          const record = value as Record<string, unknown>;
+          const isMediaPart = record.type === "image" || record.type === "audio" || record.type === "file";
+          for (const key of Object.keys(record)) {
+            if (isMediaPart && key === "data") continue;
+            const nested = record[key];
+            if (typeof nested === "string") record[key] = rewriteTempDir(nested);
+            else rewriteValue(nested);
           }
+        };
+        rewriteValue(session.messages);
+        rewriteValue(session.archivedMessages);
+        if (session.historySummary !== undefined) {
+          session.historySummary = rewriteTempDir(session.historySummary);
         }
+        rewriteValue(session.transcript);
+        rewriteValue(session.todos);
       }
+      if (options?.persist !== false) {
+        await this.rt.store.saveAsync(toStoredSession(session));
+      }
+      if (options?.linkParent !== false) await this.linkForkAsync(source, session);
+    } catch (error) {
+      await this.rt.store.deleteAsync(session.id).catch(() => {});
+      throw error;
     }
-    if (options?.persist !== false) {
-      await this.rt.store.saveAsync(toStoredSession(session));
-    }
-    if (options?.linkParent !== false) await this.linkForkAsync(source, session);
     return session;
   }
 
@@ -849,8 +912,8 @@ export class SessionManager {
       branch.title = requested.length <= 100 ? requested : `${requested.slice(0, 97)}...`;
       branch.titleManuallySet = true;
     }
-    await this.persistSessionAsync(branch);
     try {
+      await this.persistSessionAsync(branch);
       await this.linkForkAsync(source, branch);
     } catch (error) {
       await this.rt.store.deleteAsync(branch.id).catch(() => {});

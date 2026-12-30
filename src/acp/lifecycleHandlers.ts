@@ -413,7 +413,11 @@ export function registerLifecycleHandlers(app: acp.AgentApp, ctx: AcpAppContext)
       }
       let forked: AgentSession;
       try {
-        forked = await core.forkSession(source, cwd, additional, clientPrompt, { linkParent: false, persist: false });
+        forked = await core.forkSession(source, cwd, additional, clientPrompt, {
+          linkParent: false,
+          persist: false,
+          ...(checkpoint === undefined ? {} : { checkpoint }),
+        });
       } catch (error) {
         if (error instanceof WorkspaceError) {
           throw acp.RequestError.invalidParams({ cwd, additionalDirectories: additional }, error.message);
@@ -424,11 +428,9 @@ export function registerLifecycleHandlers(app: acp.AgentApp, ctx: AcpAppContext)
         ? catalog.ensureLoaded({ maxWaitMs: STARTUP_CATALOG_GRACE_MS })
         : Promise.resolve<CatalogModel[]>([]);
       let availableCommands: acp.AvailableCommand[];
+      let configOptions: acp.SessionConfigOption[];
+      let linkedParent = false;
       try {
-        if (checkpoint !== undefined) {
-          core.applyCursorCheckpoint(forked, checkpoint);
-          forked.transcript = forked.transcript.filter((entry) => !entry.event?.type.startsWith("subagent_"));
-        }
         const mcpPromise = connectMcpForSession(
           forked,
           Array.isArray(raw.mcpServers) ? (raw.mcpServers as acp.McpServer[]) : [],
@@ -446,20 +448,38 @@ export function registerLifecycleHandlers(app: acp.AgentApp, ctx: AcpAppContext)
             return true;
           });
         }
+        linkedParent = true;
+        const sourceModels = sessionModels.get(sessionId);
+        if (sourceModels !== undefined) sessionModels.set(forked.id, sourceModels);
+        await modelsPromise;
+        const models = await modelsForSession(forked, { maxWaitMs: 0 });
+        configOptions = configOptionsForSession(models, forked);
+        applyModelMetadata(forked, forked.config ?? config, models);
+        await publishAvailableCommands(context.client, forked, availableCommands);
       } catch (error) {
         void modelsPromise.catch(() => []);
+        sessions.delete(forked.id);
+        sessionModels.delete(forked.id);
         closeMcp(forked.id);
-        await store.deleteAsync(forked.id);
+        if (linkedParent) {
+          if (sourceIsActive) {
+            source.childSessionIds = (source.childSessionIds ?? []).filter((id) => id !== forked.id);
+            await core.persistSessionAsync(source, undefined, { requireExisting: true }).catch(() => {});
+          } else {
+            await store.updateAsync(sessionId, (storedParent) => {
+              if (storedParent.childSessionIds === undefined) return false;
+              const next = storedParent.childSessionIds.filter((id) => id !== forked.id);
+              if (next.length === storedParent.childSessionIds.length) return false;
+              storedParent.childSessionIds = next;
+              storedParent.updatedAt = new Date().toISOString();
+              return true;
+            }).catch(() => {});
+          }
+        }
+        await store.deleteAsync(forked.id).catch(() => {});
         throw error;
       }
       sessions.set(forked.id, forked);
-      const sourceModels = sessionModels.get(sessionId);
-      if (sourceModels !== undefined) sessionModels.set(forked.id, sourceModels);
-      await modelsPromise;
-      const models = await modelsForSession(forked, { maxWaitMs: 0 });
-      const configOptions = configOptionsForSession(models, forked);
-      applyModelMetadata(forked, forked.config ?? config, models);
-      await publishAvailableCommands(context.client, forked, availableCommands);
       activateMcpAfterResponse(forked, context.client);
       return { sessionId: forked.id, configOptions };
       });

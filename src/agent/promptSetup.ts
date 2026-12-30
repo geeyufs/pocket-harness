@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { isAbortError } from "../abort.js";
 import { configIssues, type HarnessConfig } from "../config.js";
 import { discoverCommands, expandCustomCommand } from "../extensibility.js";
@@ -5,11 +6,11 @@ import { compressImageBufferAsync } from "../imageCompress.js";
 import { isCompressibleImageMime } from "../imageDecoders.js";
 import { sentRequestModel } from "../llm.js";
 import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
-import type { StoredCursor } from "../sessionStore.js";
+import type { StoredCursor, TranscriptEntry } from "../sessionStore.js";
 import { MAX_READ_IMAGE_BYTES, MAX_READ_RAW_IMAGE_BYTES } from "../tools/common.js";
 import { detectImageMimeType, readBoundedFileBuffer, requiredImageHeaderBytes } from "../tools/read/common.js";
 import { TurnFileRecorder } from "../turnFiles.js";
-import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage } from "../types.js";
+import type { AgentHost, PromptContent, StopReason, WireContentPart, WireImage, WireMessage } from "../types.js";
 import { backupGitBeforeTurn, matchRestoreGitCommand, runGitBackupAction, startTimedGitBackup } from "./gitBackupFlow.js";
 import { matchRecycleBinCommand, runRecycleBinCommand } from "./recycleBinFlow.js";
 import { newId, titleFromPrompt, transcriptEntry, userRequest } from "./helpers.js";
@@ -111,6 +112,9 @@ export async function preparePromptTurn(
   let committedTempFiles = false;
   let stopTimedGitBackup: (() => Promise<void>) | undefined;
   let handedOffTimedBackup = false;
+  let turnMutated = false;
+  let turnCommitted = false;
+  let rollbackPendingTurn: (() => void) | undefined;
   try {
   let processedPromptImages: ProcessedPromptImage[] = [];
   let compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
@@ -349,7 +353,6 @@ export async function preparePromptTurn(
     }
   }
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
-  rt.checkpoints.pushUndoCheckpoint(session);
   let promptParts = compressedPromptParts?.map((entry) => entry.part);
   let modelPromptParts: WireContentPart[] | undefined;
   if (compressedPromptParts !== undefined) {
@@ -412,17 +415,20 @@ export async function preparePromptTurn(
   const automaticTitles = Boolean(prompt.generateTitle) && sessionCfg.automaticSessionTitles !== false;
   const titleRequest = prompt.wrappedRequestText ?? prompt.titleText ?? originalUserText;
   let firstTitle: SessionTitleInput | undefined;
+  let pendingTitle: string | undefined;
   if (localCommand) {
     userEntry.titleText = null;
     if ((!automaticTitles || prompt.generateTitle === "acp") && session.subagentParentSessionId === undefined) {
-      session.title ??= titleFromPrompt(titleRequest);
+      if (session.title === undefined) {
+        pendingTitle = titleFromPrompt(titleRequest);
+      }
     }
   } else if (session.subagentParentSessionId === undefined) {
     const originalTitleText = userRequest(titleRequest);
     const text = titleInput(originalTitleText);
     userEntry.titleText = text;
     if (session.title === undefined && !session.transcript.some((entry) => entry.role === "user" && entry.titleText !== null)) {
-      session.title = titleFromPrompt(originalTitleText) ?? (hasAttachments || prompt.titleText === "" ? "Attachment" : undefined);
+      pendingTitle = titleFromPrompt(originalTitleText) ?? (hasAttachments || prompt.titleText === "" ? "Attachment" : undefined);
       if (automaticTitles && !session.titleManuallySet) {
         firstTitle = { messageId: userEntry.id, text };
       }
@@ -437,36 +443,97 @@ export async function preparePromptTurn(
       text: `Earlier images will be omitted from requests to "${activeModel}" because it does not support image input.`,
     });
   }
-  session.transcript.push(userEntry);
-  session.messages.push({
-    role: "user",
-    content: effectiveModelParts !== undefined ? effectiveModelParts : userText,
-  });
-  committedTempFiles = true;
-  await rt.checkpoints.deleteUndoneSubagents(session);
-  if (promptCancelled()) {
-    await rt.core.persistSessionAsync(session, host);
-    return { kind: "stop", stopReason: "cancelled" };
-  }
+  if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+  let cursor: StoredCursor | undefined;
   if (checkpoint !== undefined && host.cursorCreated !== undefined) {
-    const cursor: StoredCursor = {
+    cursor = {
       id: newId("cur"), messageId: userEntry.id,
       ...(liveAnchorMessageId === undefined ? {} : { liveAnchorMessageId }),
     };
-    await rt.store.saveCursorAsync(session.id, cursor.id, checkpoint);
+    try {
+      await rt.store.saveCursorAsync(session.id, cursor.id, checkpoint);
+    } catch (error) {
+      await rt.store.deleteCursorAsync(session.id, cursor.id).catch(() => {});
+      throw error;
+    }
+    if (promptCancelled()) {
+      await rt.store.deleteCursorAsync(session.id, cursor.id).catch(() => {});
+      return { kind: "stop", stopReason: "cancelled" };
+    }
+  }
+  const previousUndoStack = session.undoStack === undefined ? undefined : [...session.undoStack];
+  const previousRedoStack = session.redoStack === undefined ? undefined : [...session.redoStack];
+  const previousTitle = session.title;
+  const previousTitleManuallySet = session.titleManuallySet;
+  const previousCursors = session.cursors === undefined ? undefined : [...session.cursors];
+  let assignedTitle: string | undefined;
+  let pushedUserEntry: TranscriptEntry | undefined;
+  let pushedUserMessage: WireMessage | undefined;
+  rollbackPendingTurn = () => {
+    if (pushedUserEntry !== undefined) {
+      const idx = session.transcript.lastIndexOf(pushedUserEntry);
+      if (idx !== -1) session.transcript.splice(idx, 1);
+    }
+    if (pushedUserMessage !== undefined) {
+      const idx = session.messages.lastIndexOf(pushedUserMessage);
+      if (idx !== -1) session.messages.splice(idx, 1);
+    }
+    if (
+      assignedTitle !== undefined &&
+      session.title === assignedTitle &&
+      session.titleManuallySet === previousTitleManuallySet
+    ) {
+      session.title = previousTitle;
+    }
+    session.undoStack = previousUndoStack;
+    session.redoStack = previousRedoStack;
+    session.cursors = previousCursors;
+  };
+  turnMutated = true;
+  rt.checkpoints.pushUndoCheckpoint(session);
+  if (pendingTitle !== undefined && session.title === undefined) {
+    session.title = pendingTitle;
+    assignedTitle = pendingTitle;
+  }
+  const userMessage: WireMessage = {
+    role: "user",
+    content: effectiveModelParts !== undefined ? effectiveModelParts : userText,
+  };
+  session.transcript.push(userEntry);
+  pushedUserEntry = userEntry;
+  session.messages.push(userMessage);
+  pushedUserMessage = userMessage;
+  let invalidated: StoredCursor[] = [];
+  if (cursor !== undefined) {
     const cursors = session.cursors ?? (session.cursors = []);
     cursors.push(cursor);
-    const invalidated = cursors.length > MAX_CHECKPOINTS ? cursors.splice(0, cursors.length - MAX_CHECKPOINTS) : [];
+    invalidated = cursors.length > MAX_CHECKPOINTS ? cursors.splice(0, cursors.length - MAX_CHECKPOINTS) : [];
+  }
+  const cleanupDiscardedRedoState = async (): Promise<void> => {
+    await rt.checkpoints.deleteUndoneSubagents(session);
+    if (previousRedoStack !== undefined && previousRedoStack.length > 0) {
+      await rt.store.pruneTempImagesAsync(session.id, { onlyReferencedBy: previousRedoStack }).catch(() => {});
+    }
+  };
+  try {
     await rt.core.persistSessionAsync(session, host);
+    turnCommitted = true;
+    if (session.deleted !== true) committedTempFiles = true;
+  } catch (error) {
+    if (cursor !== undefined) {
+      await rt.store.deleteCursorIfUnreferencedAsync(session.id, cursor.id).catch(() => {});
+    }
+    throw error;
+  }
+  if (session.deleted !== true) await cleanupDiscardedRedoState();
+  if (cursor !== undefined && host.cursorCreated !== undefined) {
     for (const old of invalidated) {
       try { await rt.store.deleteCursorAsync(session.id, old.id); }
       catch (error) { host.debug?.(`Could not remove expired cursor ${old.id}: ${errorMessage(error)}`); }
     }
     await host.cursorCreated(cursor, invalidated.map((old) => old.id));
-  } else {
-    await rt.core.persistSessionAsync(session, host);
-    if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   }
+  if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
 
   handedOffTimedBackup = true;
   return {
@@ -478,11 +545,20 @@ export async function preparePromptTurn(
     firstTitle,
   };
   } finally {
+    if (turnMutated && !turnCommitted) {
+      rollbackPendingTurn?.();
+    }
     if (!handedOffTimedBackup && stopTimedGitBackup !== undefined) {
       await stopTimedGitBackup();
     }
     if (!committedTempFiles && createdTempFiles.length > 0) {
-      await cleanupTempSessionImages(createdTempFiles);
+      if (turnMutated && session.deleted !== true) {
+        await rt.store.pruneTempImagesAsync(session.id, {
+          onlyNames: new Set(createdTempFiles.map((filePath) => path.basename(filePath))),
+        }).catch(() => {});
+      } else {
+        await cleanupTempSessionImages(createdTempFiles);
+      }
     }
   }
 }

@@ -219,7 +219,7 @@ export class HarnessCore {
     return this.rt.sessions.loadSessionAsync(id, cwd, additionalDirectories, clientSystemPrompt, options);
   }
 
-  forkSession(source: AgentSession, cwd?: string, additionalDirectories?: readonly string[], clientSystemPrompt?: ClientSystemPrompt, options?: { linkParent?: boolean; persist?: boolean }): Promise<AgentSession> {
+  forkSession(source: AgentSession, cwd?: string, additionalDirectories?: readonly string[], clientSystemPrompt?: ClientSystemPrompt, options?: { linkParent?: boolean; persist?: boolean; checkpoint?: SessionCheckpoint }): Promise<AgentSession> {
     return this.rt.sessions.forkSession(source, cwd, additionalDirectories, clientSystemPrompt, options);
   }
 

@@ -105,12 +105,27 @@ export class SessionStore {
     return this.rt.attachments.loadTurnFiles(id, turnId, activeTurnId);
   }
 
-  copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
-    return this.rt.attachments.copyShellOutputAsync(sourceId, targetId);
+  copyShellOutputAsync(
+    sourceId: string,
+    targetId: string,
+    options?: { includeIds?: ReadonlySet<string>; referencedBy?: unknown },
+  ): Promise<void> {
+    return this.rt.attachments.copyShellOutputAsync(sourceId, targetId, options);
   }
 
-  copyTempImagesAsync(sourceId: string, targetId: string): Promise<void> {
-    return this.rt.attachments.copyTempImagesAsync(sourceId, targetId);
+  copyTempImagesAsync(
+    sourceId: string,
+    targetId: string,
+    options?: { includeNames?: ReadonlySet<string>; referencedBy?: unknown },
+  ): Promise<void> {
+    return this.rt.attachments.copyTempImagesAsync(sourceId, targetId, options);
+  }
+
+  pruneTempImagesAsync(
+    id: string,
+    options?: { onlyNames?: ReadonlySet<string>; onlyReferencedBy?: unknown },
+  ): Promise<void> {
+    return this.rt.attachments.pruneTempImagesAsync(id, options);
   }
 
   assertAttachmentCapacityAsync(id: string, value: { messages: WireMessage[]; archivedMessages: WireMessage[]; transcript: TranscriptEntry[] }, parts: readonly WireContentPart[] = []): Promise<void> {
@@ -127,6 +142,10 @@ export class SessionStore {
 
   deleteCursorAsync(id: string, cursorId: string): Promise<void> {
     return this.rt.cursors.deleteCursorAsync(id, cursorId);
+  }
+
+  deleteCursorIfUnreferencedAsync(id: string, cursorId: string): Promise<void> {
+    return this.rt.cursors.deleteCursorIfUnreferencedAsync(id, cursorId);
   }
 
   getSummaryAsync(id: string): Promise<SessionSummary> {

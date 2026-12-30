@@ -1,6 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { rmdirIfEmpty } from "../fsCleanup.js";
 import { MAX_TURN_FILE_CHECKPOINT_BYTES, TURN_FILE_HISTORY_LIMIT, TURN_FILE_ID, parseTurnFileCheckpoint, type TurnFileCheckpoint } from "../turnFiles.js";
 import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "../shellOutput.js";
 import type { WireContentPart, WireMessage } from "../types.js";
@@ -8,6 +9,96 @@ import { ensureDirDurableAsync, retryWhileLockedAsync, syncParentDirAsync, write
 import { ARRAY_FIELDS, ATTACHMENT_REF_PATTERN, ATTACHMENT_REF_PREFIX, ATTACHMENT_REF_SCAN, type JournalRecord, MAX_SESSION_IMAGE_BYTES, SESSION_ID_PATTERN, SessionAttachmentLimitError, SessionNotFoundError, SNAPSHOT_GENERATION_KEY, type TranscriptEntry } from "./types.js";
 import { decodeAttachmentData, mapSessionAttachments, parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
+
+const SHELL_OUTPUT_ID_TOKEN = /(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])/gu;
+const TEMP_IMAGE_BOUNDARY_CHAR = /[A-Za-z0-9_-]/u;
+
+function walkReferenceStrings(value: unknown, visit: (text: string) => boolean): boolean {
+  if (typeof value === "string") return visit(value);
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (walkReferenceStrings(item, visit)) return true;
+    }
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  const isMediaPart = record.type === "image" || record.type === "audio" || record.type === "file";
+  for (const [key, nested] of Object.entries(record)) {
+    if (isMediaPart && key === "data") continue;
+    if (walkReferenceStrings(nested, visit)) return true;
+  }
+  return false;
+}
+
+function collectReferencedShellOutputIds(
+  value: unknown,
+  candidates: ReadonlySet<string>,
+  found = new Set<string>(),
+): Set<string> {
+  if (candidates.size === 0 || found.size >= candidates.size) return found;
+  walkReferenceStrings(value, (text) => {
+    if (text.length < 32) return false;
+    for (const match of text.matchAll(SHELL_OUTPUT_ID_TOKEN)) {
+      const id = match[0]!;
+      if (candidates.has(id)) {
+        found.add(id);
+        if (found.size >= candidates.size) return true;
+      }
+    }
+    return false;
+  });
+  return found;
+}
+
+function collectReferencedTempImageNames(
+  value: unknown,
+  tempDir: string,
+  candidates: ReadonlySet<string>,
+  found = new Set<string>(),
+): Set<string> {
+  if (candidates.size === 0 || found.size >= candidates.size) return found;
+  const caseInsensitive = process.platform === "win32";
+  const dirBase = path.basename(tempDir);
+  const marker = caseInsensitive ? dirBase.toLowerCase() : dirBase;
+  const normalizedCandidates = [...candidates].map((name) => ({
+    name,
+    needle: caseInsensitive ? name.toLowerCase() : name,
+  }));
+  walkReferenceStrings(value, (text) => {
+    if (text.length <= marker.length) return false;
+    const haystack = caseInsensitive ? text.toLowerCase() : text;
+    let pos = haystack.indexOf(marker);
+    while (pos !== -1) {
+      const before = pos > 0 ? haystack[pos - 1] : undefined;
+      if (before === undefined || !TEMP_IMAGE_BOUNDARY_CHAR.test(before)) {
+        let sepEnd = pos + marker.length;
+        while (sepEnd < haystack.length && (haystack[sepEnd] === "/" || haystack[sepEnd] === "\\")) {
+          sepEnd += 1;
+        }
+        if (sepEnd > pos + marker.length) {
+          for (const candidate of normalizedCandidates) {
+            if (found.has(candidate.name)) continue;
+            if (!haystack.startsWith(candidate.needle, sepEnd)) continue;
+            const after = haystack[sepEnd + candidate.needle.length];
+            if (after !== undefined) {
+              if (TEMP_IMAGE_BOUNDARY_CHAR.test(after)) continue;
+              if (after === ".") {
+                const afterDot = haystack[sepEnd + candidate.needle.length + 1];
+                if (afterDot !== undefined && TEMP_IMAGE_BOUNDARY_CHAR.test(afterDot)) continue;
+              }
+            }
+            found.add(candidate.name);
+            if (found.size >= candidates.size) return true;
+          }
+        }
+      }
+      pos = haystack.indexOf(marker, pos + marker.length);
+    }
+    return false;
+  });
+  return found;
+}
 
 export class SessionStoreAttachments {
   constructor(private readonly rt: SessionStoreRuntime) {}
@@ -78,7 +169,12 @@ export class SessionStoreAttachments {
     return undefined;
   }
 
-  async copyShellOutputAsync(sourceId: string, targetId: string): Promise<void> {
+  async copyShellOutputAsync(
+    sourceId: string,
+    targetId: string,
+    options?: { includeIds?: ReadonlySet<string>; referencedBy?: unknown },
+  ): Promise<void> {
+    if (options?.includeIds !== undefined && options.includeIds.size === 0) return;
     const source = this.rt.paths.shellOutputDirectory(sourceId);
     const target = this.rt.paths.shellOutputDirectory(targetId);
     let captures: fs.Dirent[];
@@ -89,9 +185,23 @@ export class SessionStoreAttachments {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
+    let eligible = captures.filter(
+      (capture) =>
+        capture.isDirectory() &&
+        SHELL_OUTPUT_ID.test(capture.name) &&
+        (options?.includeIds === undefined || options.includeIds.has(capture.name)),
+    );
+    if (eligible.length === 0) return;
+    if (options?.referencedBy !== undefined) {
+      const referenced = collectReferencedShellOutputIds(
+        options.referencedBy,
+        new Set(eligible.map((capture) => capture.name)),
+      );
+      eligible = eligible.filter((capture) => referenced.has(capture.name));
+      if (eligible.length === 0) return;
+    }
     try {
-      for (const capture of captures) {
-        if (!capture.isDirectory() || !SHELL_OUTPUT_ID.test(capture.name)) continue;
+      for (const capture of eligible) {
         const from = path.join(source, capture.name);
         const files = await fs.promises.readdir(from, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
           if (error.code === "ENOENT") return [];
@@ -116,7 +226,12 @@ export class SessionStoreAttachments {
     }
   }
 
-  async copyTempImagesAsync(sourceId: string, targetId: string): Promise<void> {
+  async copyTempImagesAsync(
+    sourceId: string,
+    targetId: string,
+    options?: { includeNames?: ReadonlySet<string>; referencedBy?: unknown },
+  ): Promise<void> {
+    if (options?.includeNames !== undefined && options.includeNames.size === 0) return;
     const source = this.rt.paths.tempImageDirectory(sourceId);
     const target = this.rt.paths.tempImageDirectory(targetId);
     let entries: fs.Dirent[];
@@ -127,8 +242,21 @@ export class SessionStoreAttachments {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    const files = entries.filter((entry) => entry.isFile());
+    let files = entries.filter(
+      (entry) =>
+        entry.isFile() &&
+        (options?.includeNames === undefined || options.includeNames.has(entry.name)),
+    );
     if (files.length === 0) return;
+    if (options?.referencedBy !== undefined) {
+      const referenced = collectReferencedTempImageNames(
+        options.referencedBy,
+        source,
+        new Set(files.map((file) => file.name)),
+      );
+      files = files.filter((file) => referenced.has(file.name));
+      if (files.length === 0) return;
+    }
     try {
       await fs.promises.mkdir(target, { recursive: true, mode: 0o700 });
       for (const file of files) {
@@ -144,6 +272,111 @@ export class SessionStoreAttachments {
       await fs.promises.rm(target, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
+  }
+
+  async pruneTempImagesAsync(
+    id: string,
+    options?: { onlyNames?: ReadonlySet<string>; onlyReferencedBy?: unknown },
+  ): Promise<void> {
+    if (!SESSION_ID_PATTERN.test(id)) throw new Error("Invalid session id.");
+    if (options?.onlyNames !== undefined && options.onlyNames.size === 0) return;
+    await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
+      const dir = this.rt.paths.tempImageDirectory(id);
+      let entries: fs.Dirent[];
+      try {
+        if (!(await fs.promises.lstat(dir)).isDirectory()) return;
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw error;
+      }
+      let candidateNames = new Set(
+        entries
+          .filter((entry) => entry.isFile() && (options?.onlyNames === undefined || options.onlyNames.has(entry.name)))
+          .map((entry) => entry.name),
+      );
+      if (candidateNames.size === 0) {
+        if (entries.length === 0) await rmdirIfEmpty(dir).catch(() => {});
+        return;
+      }
+      if (options?.onlyReferencedBy !== undefined) {
+        candidateNames = collectReferencedTempImageNames(options.onlyReferencedBy, dir, candidateNames);
+        if (candidateNames.size === 0) return;
+      }
+      if (!(await this.rt.cursors.ensurePendingCursorDirSyncedAsync(id))) return;
+      let composite: Awaited<ReturnType<SessionStoreRuntime["summaries"]["readCompositeLockedAsync"]>> | undefined;
+      try {
+        composite = await this.rt.summaries.readCompositeLockedAsync(id, false, false);
+      } catch (error) {
+        if (error instanceof SessionNotFoundError) {
+          if (options?.onlyNames === undefined) return;
+          composite = undefined;
+        } else {
+          throw error;
+        }
+      }
+      const referenced = composite === undefined
+        ? new Set<string>()
+        : collectReferencedTempImageNames(composite.state, dir, candidateNames);
+      if (referenced.size < candidateNames.size) {
+        const cursors = path.join(this.rt.sessionsDir, `${id}.cursors`);
+        let cursorNames: string[] = [];
+        try { cursorNames = await fs.promises.readdir(cursors); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        const deletedCursorNames = new Set<string>();
+        for (const name of cursorNames) {
+          const deletedMatch = /^(.+\.json)\.deleted$/u.exec(name);
+          if (deletedMatch !== null) deletedCursorNames.add(deletedMatch[1]!);
+        }
+        const referencedChunks = new Set<string>();
+        for (const name of cursorNames) {
+          if (!name.endsWith(".json") || deletedCursorNames.has(name)) continue;
+          let raw: string;
+          try { raw = await fs.promises.readFile(path.join(cursors, name), "utf8"); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw error;
+          }
+          const parsed: unknown = JSON.parse(raw);
+          const manifest = parseCursorManifest(parsed);
+          collectReferencedTempImageNames(parsed, dir, candidateNames, referenced);
+          if (referenced.size >= candidateNames.size) break;
+          if (manifest !== undefined) {
+            for (const field of ARRAY_FIELDS) {
+              for (const hash of manifest.arrays[field] ?? []) referencedChunks.add(hash);
+            }
+          }
+        }
+        if (referenced.size < candidateNames.size) {
+          for (const hash of referencedChunks) {
+            const chunkFile = this.rt.paths.cursorChunkPath(id, hash);
+            let raw: string;
+            try { raw = await fs.promises.readFile(chunkFile, "utf8"); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                throw new Error("Cursor checkpoint chunk is missing.");
+              }
+              throw error;
+            }
+            const parsed: unknown = JSON.parse(raw);
+            if (!Array.isArray(parsed) || NodeCrypto.createHash("sha256").update(raw).digest("hex") !== hash) {
+              throw new Error("Cursor checkpoint chunk is corrupt.");
+            }
+            collectReferencedTempImageNames(parsed, dir, candidateNames, referenced);
+            if (referenced.size >= candidateNames.size) break;
+          }
+        }
+      }
+      for (const name of candidateNames) {
+        if (referenced.has(name)) continue;
+        try {
+          await retryWhileLockedAsync(() => fs.promises.unlink(path.join(dir, name)));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      await rmdirIfEmpty(dir).catch(() => {});
+    }));
   }
 
   async attachmentInventoryAsync(id: string): Promise<Map<string, number>> {

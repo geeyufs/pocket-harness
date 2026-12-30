@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { MAX_TURN_FILE_CHECKPOINT_BYTES, TURN_FILE_HISTORY_LIMIT, TURN_FILE_ID, parseTurnFileCheckpoint, type TurnFileCheckpoint } from "../turnFiles.js";
 import { SHELL_OUTPUT_COMPLETE_FILE, SHELL_OUTPUT_ID, SHELL_OUTPUT_TRUNCATION_FILES } from "../shellOutput.js";
 import type { WireContentPart, WireMessage } from "../types.js";
-import { syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
+import { ensureDirDurableAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
 import { ARRAY_FIELDS, ATTACHMENT_REF_PATTERN, ATTACHMENT_REF_PREFIX, ATTACHMENT_REF_SCAN, type JournalRecord, MAX_SESSION_IMAGE_BYTES, SESSION_ID_PATTERN, SessionAttachmentLimitError, SessionNotFoundError, SNAPSHOT_GENERATION_KEY, type TranscriptEntry } from "./types.js";
 import { decodeAttachmentData, mapSessionAttachments, parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
@@ -183,7 +183,7 @@ export class SessionStoreAttachments {
     });
     if (!write || pending.size === 0) return mapped;
     const dir = this.rt.paths.attachmentDir(id);
-    await fs.promises.mkdir(dir, { recursive: true });
+    await ensureDirDurableAsync(dir, this.rt.snapshotFsync);
     for (const [hash, bytes] of pending) {
       const target = path.join(dir, hash);
       const temp = path.join(dir, `.${hash}.${NodeCrypto.randomUUID()}.tmp`);
@@ -202,6 +202,7 @@ export class SessionStoreAttachments {
         }
       }
     }
+    if (this.rt.snapshotFsync) await syncParentDirAsync(path.join(dir, "entry"));
     return mapped;
   }
 
@@ -347,6 +348,7 @@ export class SessionStoreAttachments {
       await this.pruneAttachmentsAsync(id);
       return;
     }
+    if (!(await this.rt.cursors.ensurePendingCursorDirSyncedAsync(id))) return;
     const cursors = path.join(this.rt.sessionsDir, `${id}.cursors`);
     let cursorNames: string[] = [];
     try { cursorNames = await fs.promises.readdir(cursors); }

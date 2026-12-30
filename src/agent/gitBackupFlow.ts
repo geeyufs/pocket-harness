@@ -64,12 +64,12 @@ function usesSavedHarnessLimit(): boolean {
 }
 
 async function saveHarnessLimit(limit: number, signal: AbortSignal): Promise<number> {
-  const { readJsonFile, writeFileAtomic } = await import("../configUi/validation.js");
+  const { ensureDirDurableSync, readJsonFile, writeFileAtomic } = await import("../configUi/validation.js");
   const projectFile = path.join(projectRoot(), "config.json");
   const projectConfig = readJsonFile(projectFile);
   if (projectConfig.issue) throw new Error(projectConfig.issue);
   const file = projectConfig.data.gitBackupMaxMb === undefined ? path.join(userConfigDir(), "config.json") : projectFile;
-  await fs.mkdir(path.dirname(file), { recursive: true });
+  ensureDirDurableSync(path.dirname(file));
   const release = await acquireBakeryLock(`${file}.lock`, { lockTimeoutMs: 2_000, lockStaleMs: 10_000 });
   try {
     throwIfAborted(signal);

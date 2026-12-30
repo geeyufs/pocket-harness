@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
 import { makeAcpHost } from "../dist/acp.js";
-import { acquireBakeryLockSync, warmCurrentProcessIdentity } from "../dist/fileLock.js";
+import { acquireBakeryLock, acquireBakeryLockSync, warmCurrentProcessIdentity } from "../dist/fileLock.js";
 import { isValidAttachmentData, SessionAttachmentLimitError, SessionConflictError, SessionNotFoundError, SessionStore } from "../dist/sessionStore.js";
 import { HarnessCore } from "../dist/agent.js";
 
@@ -677,7 +677,7 @@ test("session store uses write locks, clears stale locks, and detects conflictin
 
     // On platforms with exact OS process identity checks, verify a matching live
     // pidIdentity past the ceiling is kept, while a mismatched (reused PID) one is reclaimed.
-    if (process.platform === "win32" || process.platform === "linux") {
+    if (process.platform === "win32" || process.platform === "linux" || process.platform === "darwin") {
       await warmCurrentProcessIdentity();
       const farPast = new Date(Date.now() - 10 * 60_000);
       const probePath = path.join(sessionsDir, "probe-id.lock");
@@ -1342,7 +1342,7 @@ test("first bakery lock does not block synchronously on process identity lookup"
     }).trim();
     const parsed = JSON.parse(output);
     assert.ok(parsed.lockMs < 150, `expected first lock to avoid blocking PowerShell startup, took ${Math.round(parsed.lockMs)}ms`);
-    if (process.platform === "win32" || process.platform === "linux") {
+    if (process.platform === "win32" || process.platform === "linux" || process.platform === "darwin") {
       assert.equal(parsed.hasIdentity, true);
     }
   } finally {
@@ -1529,17 +1529,28 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
     }
     assert.equal(syncCalled, true, "default SessionStore must fsync snapshots");
 
-    // 2. Transient EBUSY on journal appendFile is retried and saveAsync completes cleanly.
+    // 2. Transient EBUSY on journal append is retried, flushes to disk, and saveAsync completes cleanly.
     let ebusyInjected = false;
-    const origAppendFile = fs.promises.appendFile;
-    fs.promises.appendFile = async (...appendArgs) => {
-      if (!ebusyInjected && String(appendArgs[0]).endsWith(".jsonl")) {
+    let journalSynced = false;
+    const origOpenForJournal = fs.promises.open;
+    fs.promises.open = async (...openArgs) => {
+      const target = String(openArgs[0]);
+      const flags = openArgs[1];
+      if (!ebusyInjected && target.endsWith(".jsonl") && flags === "a") {
         ebusyInjected = true;
         const err = new Error("EBUSY: resource busy or locked");
         err.code = "EBUSY";
         throw err;
       }
-      return origAppendFile.apply(fs.promises, appendArgs);
+      const handle = await origOpenForJournal.apply(fs.promises, openArgs);
+      if (target.endsWith(".jsonl") && flags === "a") {
+        const origSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          journalSynced = true;
+          return origSync();
+        };
+      }
+      return handle;
     };
     try {
       const current = await defaultStore.loadAsync("durable-1");
@@ -1548,9 +1559,10 @@ test("PH-11: snapshots flush by default, journal writes retry transient EBUSY lo
       current.messages.push({ role: "user", content: "hello after transient lock" });
       await defaultStore.saveAsync(current);
     } finally {
-      fs.promises.appendFile = origAppendFile;
+      fs.promises.open = origOpenForJournal;
     }
     assert.equal(ebusyInjected, true);
+    assert.equal(journalSynced, true, "default SessionStore must fsync journal appends");
     const reloaded = await defaultStore.loadAsync("durable-1");
     assert.equal(reloaded.title, "Step 2");
     assert.equal(reloaded.messages.at(-1).content, "hello after transient lock");
@@ -1705,6 +1717,313 @@ test("saveAsync with writeSummary: false defers summary file rewrites until a fu
     await store.saveAsync(updated);
     const summaryAfter = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
     assert.equal(summaryAfter.updatedAt, "2026-01-01T00:00:05.000Z");
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("shared bakery locks retry transient release unlinks, avoid self-deadlock, and record startup identity on the first async lock", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dataDir = tempDir("lock-release-resilience");
+  try {
+    // 1. Brief transient EBUSY on release() is retried and removes the ticket immediately.
+    const lockPath1 = path.join(dataDir, "brief.lock");
+    const lockDir1 = `${lockPath1}.d`;
+    const release1 = await acquireBakeryLock(lockPath1, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
+    const ticket1 = fs.readdirSync(lockDir1).find((name) => name.startsWith("ticket-"));
+    assert.ok(ticket1);
+    const ticket1Path = path.join(lockDir1, ticket1);
+    let briefFailures = 0;
+    const origUnlinkSync = fs.unlinkSync;
+    fs.unlinkSync = (target) => {
+      if (String(target) === ticket1Path && briefFailures < 2) {
+        briefFailures += 1;
+        throw Object.assign(new Error("EBUSY: simulated antivirus scan"), { code: "EBUSY" });
+      }
+      return origUnlinkSync(target);
+    };
+    try {
+      release1();
+    } finally {
+      fs.unlinkSync = origUnlinkSync;
+    }
+    assert.equal(briefFailures, 2);
+    assert.equal(fs.existsSync(ticket1Path), false);
+
+    // 2. Prolonged EBUSY beyond sync retries does not block later locks in the same process
+    // and is removed by background async retry once the transient lock clears.
+    const lockPath2 = path.join(dataDir, "prolonged.lock");
+    const lockDir2 = `${lockPath2}.d`;
+    const release2 = await acquireBakeryLock(lockPath2, { lockTimeoutMs: 2_000, lockStaleMs: 5_000 });
+    const ticket2 = fs.readdirSync(lockDir2).find((name) => name.startsWith("ticket-"));
+    assert.ok(ticket2);
+    const ticket2Path = path.join(lockDir2, ticket2);
+    let asyncFailures = 0;
+    let asyncCleared = false;
+    const origPromisesUnlink = fs.promises.unlink;
+    fs.unlinkSync = (target) => {
+      if (String(target) === ticket2Path) {
+        throw Object.assign(new Error("EBUSY: prolonged antivirus lock"), { code: "EBUSY" });
+      }
+      return origUnlinkSync(target);
+    };
+    fs.promises.unlink = async (target) => {
+      if (String(target) === ticket2Path && asyncFailures < 2) {
+        asyncFailures += 1;
+        throw Object.assign(new Error("EBUSY: prolonged antivirus lock"), { code: "EBUSY" });
+      }
+      const res = await origPromisesUnlink.call(fs.promises, target);
+      if (String(target) === ticket2Path) asyncCleared = true;
+      return res;
+    };
+    try {
+      release2();
+      // Even while ticket2Path is still on disk and sync unlink fails, re-acquiring in-process succeeds immediately.
+      assert.equal(fs.existsSync(ticket2Path), true);
+      const release2Next = await acquireBakeryLock(lockPath2, { lockTimeoutMs: 500, lockStaleMs: 5_000 });
+      release2Next();
+
+      const waitDeadline = Date.now() + 2_000;
+      while (!asyncCleared && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(asyncFailures, 2);
+      assert.equal(fs.existsSync(ticket2Path), false);
+    } finally {
+      fs.unlinkSync = origUnlinkSync;
+      fs.promises.unlink = origPromisesUnlink;
+    }
+
+    // 3. In a fresh process with no prior warm-up, the very first async acquireBakeryLock records pidIdentity
+    // and reclaims a mismatched stale pidIdentity after staleMs (without waiting 5+ minutes).
+    if (process.platform === "win32" || process.platform === "linux" || process.platform === "darwin") {
+      const freshLockPath = path.join(dataDir, "fresh-async.lock");
+      const moduleUrl = new URL("../dist/fileLock.js", import.meta.url).href;
+      const script = `
+        import * as fs from "node:fs";
+        import * as path from "node:path";
+        import { acquireBakeryLock } from ${JSON.stringify(moduleUrl)};
+        const lockPath = ${JSON.stringify(freshLockPath)};
+        const lockDir = lockPath + ".d";
+        const release = await acquireBakeryLock(lockPath, { lockTimeoutMs: 2000, lockStaleMs: 1000 });
+        const ticket = fs.readdirSync(lockDir).find((name) => name.startsWith("ticket-"));
+        const meta = JSON.parse(fs.readFileSync(path.join(lockDir, ticket), "utf8"));
+        release();
+        // Plant a stale lock with current live PID but a mismatched startup identity, aged just past staleMs.
+        fs.mkdirSync(lockDir, { recursive: true });
+        const reused = path.join(lockDir, "ticket-1-44444444-4444-4444-4444-444444444444");
+        fs.writeFileSync(reused, JSON.stringify({
+          pid: process.pid,
+          pidIdentity: process.platform + ":mismatched",
+          createdAt: Date.now() - 5000,
+          token: "44444444-4444-4444-4444-444444444444",
+          ticket: 1,
+        }), "utf8");
+        const staleAt = new Date(Date.now() - 5000);
+        fs.utimesSync(reused, staleAt, staleAt);
+        const release2 = await acquireBakeryLock(lockPath, { lockTimeoutMs: 2000, lockStaleMs: 1000 });
+        const reclaimed = !fs.existsSync(reused);
+        release2();
+        console.log(JSON.stringify({ pidIdentity: meta.pidIdentity, reclaimed }));
+      `;
+      const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+        encoding: "utf8",
+        timeout: 15_000,
+      }).trim();
+      const parsed = JSON.parse(output);
+      assert.match(String(parsed.pidIdentity ?? ""), /^(win32:\d+|linux:\d+|darwin:.+)$/u);
+      assert.equal(parsed.reclaimed, true);
+
+      // 4. Remote live PID with a mismatched startup identity is reclaimed after staleMs,
+      // and lock timeouts / abort signals are respected instead of hanging on remote lookups.
+      const { spawn } = await import("node:child_process");
+      const remote = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      try {
+        const remoteLockPath = path.join(dataDir, "remote-pid.lock");
+        const remoteLockDir = `${remoteLockPath}.d`;
+        fs.mkdirSync(remoteLockDir, { recursive: true });
+        const remoteTicket = path.join(remoteLockDir, "ticket-1-55555555-5555-5555-5555-555555555555");
+        fs.writeFileSync(remoteTicket, JSON.stringify({
+          pid: remote.pid,
+          pidIdentity: `${process.platform}:mismatched-remote`,
+          createdAt: Date.now() - 5_000,
+          token: "55555555-5555-5555-5555-555555555555",
+          ticket: 1,
+        }), "utf8");
+        const staleAt = new Date(Date.now() - 5_000);
+        fs.utimesSync(remoteTicket, staleAt, staleAt);
+        const releaseRemote = await acquireBakeryLock(remoteLockPath, { lockTimeoutMs: 5_000, lockStaleMs: 1_000 });
+        assert.equal(fs.existsSync(remoteTicket), false);
+        releaseRemote();
+
+        // Tight timeout and abort signal against a contended remote live lock stay bounded.
+        const remote2 = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        try {
+          const budgetLockPath = path.join(dataDir, "budget.lock");
+          const budgetLockDir = `${budgetLockPath}.d`;
+          fs.mkdirSync(budgetLockDir, { recursive: true });
+          const budgetTicket = path.join(budgetLockDir, "ticket-1-66666666-6666-6666-6666-666666666666");
+          fs.writeFileSync(budgetTicket, JSON.stringify({
+            pid: remote2.pid,
+            createdAt: Date.now() - 5_000,
+            token: "66666666-6666-6666-6666-666666666666",
+            ticket: 1,
+          }), "utf8");
+          fs.utimesSync(budgetTicket, staleAt, staleAt);
+          const started = performance.now();
+          await assert.rejects(
+            () => acquireBakeryLock(budgetLockPath, { lockTimeoutMs: 30, lockStaleMs: 1_000 }),
+            /Timed out waiting for lock/u,
+          );
+          const elapsed = performance.now() - started;
+          assert.ok(elapsed < 150, `expected 30ms lock timeout to stay bounded, took ${Math.round(elapsed)}ms`);
+
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(new Error("cancelled-lock")), 20);
+          const abortStarted = performance.now();
+          await assert.rejects(
+            () => acquireBakeryLock(budgetLockPath, { lockTimeoutMs: 5_000, lockStaleMs: 1_000, signal: controller.signal }),
+            (err) => err?.name === "AbortError" || /cancelled-lock/u.test(String(err)),
+          );
+          const abortElapsed = performance.now() - abortStarted;
+          assert.ok(abortElapsed < 150, `expected aborted lock wait to stop promptly, took ${Math.round(abortElapsed)}ms`);
+        } finally {
+          remote2.kill();
+        }
+      } finally {
+        remote.kill();
+      }
+    }
+  } finally {
+    removeDir(dataDir);
+  }
+});
+
+test("journal appends, journal repairs, and rewind cursor checkpoints flush to disk by default", async () => {
+  const dataDir = tempDir("durable-all-saves");
+  try {
+    const store = new SessionStore(dataDir);
+    const id = "flush-all-1";
+    const base = makeSession(id, { title: "Initial", updatedAt: "2026-01-01T00:00:00.000Z" });
+    await store.saveAsync(base);
+
+    const events = [];
+    let failSyncMode = null;
+    const origOpen = fs.promises.open;
+    const origRename = fs.promises.rename;
+    fs.promises.open = async (...openArgs) => {
+      const target = String(openArgs[0]);
+      const flags = openArgs[1];
+      const handle = await origOpen.apply(fs.promises, openArgs);
+      const origSync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        if (failSyncMode === "journal-ebusy" && target.endsWith(".jsonl")) {
+          failSyncMode = null;
+          throw Object.assign(new Error("EBUSY: transient sync lock"), { code: "EBUSY" });
+        }
+        if (failSyncMode === "journal-eio" && target.endsWith(".jsonl")) {
+          failSyncMode = null;
+          throw Object.assign(new Error("EIO: disk flush error"), { code: "EIO" });
+        }
+        if (failSyncMode === "cursor-eio" && target.includes(`${id}.cursors`)) {
+          failSyncMode = null;
+          throw Object.assign(new Error("EIO: cursor flush error"), { code: "EIO" });
+        }
+        events.push(`sync:${path.basename(target)}:${String(flags)}`);
+        return origSync();
+      };
+      return handle;
+    };
+    fs.promises.rename = async (from, to) => {
+      events.push(`rename:${path.basename(String(from))}->${path.basename(String(to))}`);
+      return origRename.call(fs.promises, from, to);
+    };
+    try {
+      // 1. Everyday journal append retries transient sync EBUSY without duplicating the record and flushes.
+      events.length = 0;
+      failSyncMode = "journal-ebusy";
+      const turn1 = {
+        ...base,
+        updatedAt: "2026-01-01T00:00:05.000Z",
+        messages: [...base.messages, { role: "assistant", content: "turn one" }],
+      };
+      await store.saveAsync(turn1);
+      assert.ok(events.some((e) => e.startsWith(`sync:${id}.jsonl:`)));
+      const journalPath = path.join(dataDir, "sessions", `${id}.jsonl`);
+      const journalLines = fs.readFileSync(journalPath, "utf8").trim().split("\n");
+      assert.equal(journalLines.length, 1, "transient sync retry must not duplicate the journal line");
+
+      // 2. Hard I/O sync failure on journal append surfaces as an error instead of being swallowed.
+      failSyncMode = "journal-eio";
+      const turn2 = {
+        ...turn1,
+        updatedAt: "2026-01-01T00:00:10.000Z",
+        messages: [...turn1.messages, { role: "user", content: "turn two" }],
+      };
+      await assert.rejects(() => store.saveAsync(turn2), /EIO: disk flush error/u);
+
+      // 3. Tail-truncation journal repair flushes the truncated journal.
+      fs.appendFileSync(journalPath, '{"v":1,"g":1,"truncated', "utf8");
+      events.length = 0;
+      const freshReader1 = new SessionStore(dataDir);
+      await freshReader1.loadAsync(id);
+      assert.ok(events.some((e) => e === `sync:${id}.jsonl:r+`), `expected sync on tail-truncated journal, got ${JSON.stringify(events)}`);
+
+      // 4. Full atomic journal rewrite repair flushes temp file before rename.
+      const reloadedAfterRepair = await store.loadAsync(id);
+      const compacted = {
+        ...reloadedAfterRepair,
+        updatedAt: "2026-01-01T00:00:15.000Z",
+        messages: [...reloadedAfterRepair.messages, { role: "assistant", content: "compacted" }],
+      };
+      await store.saveAsync(compacted, { compactSnapshot: true });
+      const turnAfterCompact = {
+        ...compacted,
+        updatedAt: "2026-01-01T00:00:20.000Z",
+        messages: [...compacted.messages, { role: "user", content: "after compact" }],
+      };
+      await store.saveAsync(turnAfterCompact);
+      const existingJournal = fs.readFileSync(journalPath, "utf8");
+      fs.writeFileSync(journalPath, `${JSON.stringify({ v: 1, g: 1, meta: { title: "stale-gen" } })}\n${existingJournal}`, "utf8");
+      events.length = 0;
+      const freshReader2 = new SessionStore(dataDir);
+      await freshReader2.loadAsync(id);
+      const rewriteSyncIdx = events.findIndex((e) => e.startsWith(`sync:${id}.jsonl.`) && e.includes(".tmp:"));
+      const rewriteRenameIdx = events.findIndex((e) => e.endsWith(`->${id}.jsonl`));
+      assert.ok(rewriteSyncIdx >= 0 && rewriteRenameIdx > rewriteSyncIdx, `expected journal rewrite sync before rename, got ${JSON.stringify(events)}`);
+
+      // 5. Rewind cursor checkpoint flushes chunks and manifest before renaming, and flush error cleans up temp.
+      const checkpoint = {
+        messages: turn1.messages,
+        transcript: turn1.transcript,
+        archivedMessages: [],
+        title: turn1.title,
+      };
+      failSyncMode = "cursor-eio";
+      await assert.rejects(() => store.saveCursorAsync(id, "cur_fail", checkpoint), /EIO: cursor flush error/u);
+      const cursorDir = path.join(dataDir, "sessions", `${id}.cursors`);
+      assert.deepEqual(fs.readdirSync(cursorDir).filter((n) => n.endsWith(".tmp")), []);
+      assert.equal(fs.existsSync(path.join(cursorDir, "cur_fail.json")), false);
+
+      events.length = 0;
+      await store.saveCursorAsync(id, "cur_ok", checkpoint);
+      const chunkSyncIdx = events.findIndex((e) => e.includes(".json.") && e.includes(".tmp:") && !e.includes("cur_ok.json."));
+      const manifestSyncIdx = events.findIndex((e) => e.startsWith("sync:cur_ok.json."));
+      const manifestRenameIdx = events.findIndex((e) => e.endsWith("->cur_ok.json"));
+      assert.ok(chunkSyncIdx >= 0, `expected chunk sync, got ${JSON.stringify(events)}`);
+      assert.ok(manifestSyncIdx > chunkSyncIdx && manifestRenameIdx > manifestSyncIdx, `expected chunk sync -> manifest sync -> manifest rename, got ${JSON.stringify(events)}`);
+      const loaded = await store.loadCursorAsync(id, "cur_ok");
+      assert.equal(loaded.messages.length, turn1.messages.length);
+    } finally {
+      fs.promises.open = origOpen;
+      fs.promises.rename = origRename;
+    }
   } finally {
     removeDir(dataDir);
   }

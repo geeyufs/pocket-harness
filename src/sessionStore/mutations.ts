@@ -50,6 +50,7 @@ export class SessionStoreMutations {
           fs.promises.rm(this.rt.paths.tempImageDirectory(id), { recursive: true, force: true }),
         ]);
         this.rt.cache.delete(id);
+        this.rt.cursors.clearPendingCursorDirSync(id);
         this.rt.largeStrings.clear();
         for (const cursor of this.rt.cursorReferences.keys()) {
           if (path.dirname(cursor) === path.join(this.rt.sessionsDir, `${id}.cursors`) || path.dirname(cursor) === this.rt.paths.cursorChunkDir(id)) this.rt.cursorReferences.delete(cursor);
@@ -106,6 +107,7 @@ export class SessionStoreMutations {
         }
         await this.rt.summaries.addSubagentIndexEntryAsync(snapshotSession.subagentParentSessionId, id);
         await writeSnapshotAtomicAsync(snapshotPath, snapshotText, this.rt.snapshotFsync, false);
+        if (this.rt.snapshotFsync) await syncParentDirAsync(snapshotPath);
         await this.rt.summaries.rememberCommittedSaveAsync(id, snapshotSession, fingerprints, 0, generation, null, writeSummary);
         return;
       }
@@ -180,7 +182,11 @@ export class SessionStoreMutations {
         // Keep the old marker in case journal recovery restores the previous owner.
         await this.rt.summaries.addSubagentIndexEntryAsync(snapshotSession.subagentParentSessionId, id);
       }
-      const appendFailure = await appendJournalRecordAsync(journalPath, `${JSON.stringify(record)}\n`);
+      const appendFailure = await appendJournalRecordAsync(
+        journalPath,
+        `${JSON.stringify(record)}\n`,
+        this.rt.snapshotFsync,
+      );
       if (appendFailure !== undefined) {
         if (appendFailure.restored) {
           try { entry.signature = await this.rt.paths.fileSignatureAsync(id); }

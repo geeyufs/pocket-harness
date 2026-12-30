@@ -53,6 +53,36 @@ export async function syncParentDirAsync(filePath: string): Promise<void> {
   }
 }
 
+const pendingDirParentSyncsAsync = new Set<string>();
+
+export async function ensureDirDurableAsync(dirPath: string, fsync: boolean): Promise<void> {
+  const resolved = path.resolve(dirPath);
+  const firstCreated = await fs.promises.mkdir(resolved, { recursive: true });
+  if (!fsync) return;
+  if (firstCreated !== undefined) {
+    let current = resolved;
+    const topCreated = path.resolve(firstCreated);
+    while (true) {
+      pendingDirParentSyncsAsync.add(current);
+      if (current === topCreated) break;
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  if (pendingDirParentSyncsAsync.size === 0) return;
+  let current = resolved;
+  while (true) {
+    if (pendingDirParentSyncsAsync.has(current)) {
+      await syncParentDirAsync(current);
+      pendingDirParentSyncsAsync.delete(current);
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 export async function writeSnapshotAtomicAsync(
   filePath: string,
   text: string,
@@ -60,7 +90,7 @@ export async function writeSnapshotAtomicAsync(
   ensureDir = true,
   mode?: number,
 ): Promise<void> {
-  if (ensureDir) await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  if (ensureDir) await ensureDirDurableAsync(path.dirname(filePath), fsync);
   const tempPath = `${filePath}.${process.pid}.${Date.now().toString(36)}.${NodeCrypto.randomUUID().slice(0, 8)}.tmp`;
   let renamed = false;
   try {
@@ -88,19 +118,33 @@ export async function writeSnapshotAtomicAsync(
   }
 }
 
-export async function rewriteJournalAtomicAsync(journalPath: string, text: string): Promise<void> {
-  const tempPath = `${journalPath}.${NodeCrypto.randomUUID()}.tmp`;
-  let renamed = false;
-  try {
-    await fs.promises.writeFile(tempPath, text, "utf8");
-    await retryWhileLockedAsync(() => fs.promises.rename(tempPath, journalPath));
-    renamed = true;
-  } finally {
-    if (!renamed) {
-      try { await fs.promises.unlink(tempPath); }
-      catch { /* The temp file may already have been renamed or never created. */ }
+export async function rewriteJournalAtomicAsync(
+  journalPath: string,
+  text: string,
+  fsync = true,
+): Promise<void> {
+  await writeSnapshotAtomicAsync(journalPath, text, fsync, false);
+  if (fsync) await syncParentDirAsync(journalPath);
+}
+
+export async function truncateFileAsync(
+  filePath: string,
+  byteLength: number,
+  fsync = true,
+): Promise<void> {
+  await retryWhileLockedAsync(async () => {
+    if (fsync) {
+      const handle = await fs.promises.open(filePath, "r+");
+      try {
+        await handle.truncate(byteLength);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    } else {
+      await fs.promises.truncate(filePath, byteLength);
     }
-  }
+  });
 }
 
 export function snapshotSessionForSave(session: StoredSession): StoredSession {
@@ -139,9 +183,19 @@ export function snapshotSessionForSave(session: StoredSession): StoredSession {
   };
 }
 
+async function syncFileAsync(filePath: string): Promise<void> {
+  const handle = await fs.promises.open(filePath, "r+");
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function appendJournalRecordAsync(
   journalPath: string,
   line: string,
+  fsync = true,
 ): Promise<{ error: unknown; restored: boolean } | undefined> {
   let originalSize = 0;
   let existed = false;
@@ -167,11 +221,37 @@ export async function appendJournalRecordAsync(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  let wroteAll = false;
   for (let attempt = 0; ; attempt++) {
     try {
-      await fs.promises.appendFile(journalPath, line, "utf8");
+      if (!wroteAll) {
+        if (fsync) {
+          const handle = await fs.promises.open(journalPath, "a");
+          try {
+            await handle.writeFile(line, "utf8");
+            wroteAll = true;
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+        } else {
+          await fs.promises.appendFile(journalPath, line, "utf8");
+          wroteAll = true;
+        }
+      } else if (fsync) {
+        await syncFileAsync(journalPath);
+      }
+      if (fsync && !existed) await syncParentDirAsync(journalPath);
       return undefined;
     } catch (error) {
+      if (wroteAll) {
+        const delay = LOCK_RETRY_DELAYS_MS[attempt];
+        if (delay !== undefined && isTransientLockError(error)) {
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          continue;
+        }
+        return { error, restored: false };
+      }
       let restored = false;
       try {
         const bytes = Buffer.from(line, "utf8");
@@ -194,8 +274,15 @@ export async function appendJournalRecordAsync(
             return { buf, offset };
           });
           if (actual.offset === appended && actual.buf.equals(bytes.subarray(0, appended))) {
-            if (appended === bytes.length) return undefined;
-            if (appended > 0) await retryWhileLockedAsync(() => fs.promises.truncate(journalPath, originalSize));
+            if (appended === bytes.length) {
+              wroteAll = true;
+              if (fsync) {
+                await retryWhileLockedAsync(() => syncFileAsync(journalPath));
+                if (!existed) await syncParentDirAsync(journalPath);
+              }
+              return undefined;
+            }
+            if (appended > 0) await truncateFileAsync(journalPath, originalSize, fsync);
             restored = true;
           }
         }

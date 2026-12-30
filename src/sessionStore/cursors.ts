@@ -1,11 +1,14 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { ensureDirDurableAsync, syncParentDirAsync, writeSnapshotAtomicAsync } from "./io.js";
 import { ARRAY_FIELDS, type CursorManifest } from "./types.js";
 import { parseCursorManifest } from "./validation.js";
 import type { SessionStoreRuntime } from "./runtime.js";
 
 export class SessionStoreCursors {
+  private readonly pendingCursorDirSyncs = new Set<string>();
+
   constructor(private readonly rt: SessionStoreRuntime) {}
 
   async readCursorChunkAsync(id: string, hash: string): Promise<unknown[]> {
@@ -39,8 +42,8 @@ export class SessionStoreCursors {
     const checkpointSnapshot = structuredClone(checkpoint);
     await this.rt.paths.enqueueSessionOp(id, () => this.rt.paths.withLockAsync(id, async () => {
       if ((this.rt.deleteEpochs.get(id) ?? 0) !== startEpoch) return;
-      await fs.promises.mkdir(path.dirname(target), { recursive: true });
-      const temp = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+      const cursorDir = path.dirname(target);
+      await ensureDirDurableAsync(cursorDir, this.rt.snapshotFsync);
       let replacing = false;
       try {
         await fs.promises.access(target);
@@ -49,6 +52,7 @@ export class SessionStoreCursors {
         replacing = false;
       }
       let committed = false;
+      let dirSyncFailed = false;
       try {
         const stored = await this.rt.attachments.prepareAttachmentsAsync(id, checkpointSnapshot, true);
         if (stored === null || typeof stored !== "object" || Array.isArray(stored)) {
@@ -56,6 +60,7 @@ export class SessionStoreCursors {
         }
         const data = { ...(stored as Record<string, unknown>) };
         const arrays: CursorManifest["arrays"] = {};
+        let lastChunkPath: string | undefined;
         for (const field of ARRAY_FIELDS) {
           const items = data[field];
           if (!Array.isArray(items)) continue;
@@ -72,37 +77,53 @@ export class SessionStoreCursors {
               chunkExists = false;
             }
             if (!chunkExists) {
-              await fs.promises.mkdir(path.dirname(chunk), { recursive: true });
-              const chunkTemp = `${chunk}.${NodeCrypto.randomUUID()}.tmp`;
-              let chunkRenamed = false;
-              try {
-                await fs.promises.writeFile(chunkTemp, text, { encoding: "utf8", mode: 0o600 });
-                await fs.promises.rename(chunkTemp, chunk);
-                chunkRenamed = true;
-              } finally {
-                if (!chunkRenamed) {
-                  try { await fs.promises.unlink(chunkTemp); } catch { /* Renamed or never created. */ }
-                }
-              }
+              await writeSnapshotAtomicAsync(chunk, text, this.rt.snapshotFsync, true, 0o600);
+              lastChunkPath = chunk;
             }
             hashes.push(hash);
           }
           arrays[field] = hashes;
           delete data[field];
         }
+        if (this.rt.snapshotFsync && lastChunkPath !== undefined) {
+          await syncParentDirAsync(lastChunkPath);
+        }
         const persisted: CursorManifest = { __pocketHarnessCursor: 1, data, arrays };
-        await fs.promises.writeFile(temp, JSON.stringify(persisted), { encoding: "utf8", mode: 0o600 });
-        await fs.promises.rename(temp, target);
+        await writeSnapshotAtomicAsync(target, JSON.stringify(persisted), this.rt.snapshotFsync, false, 0o600);
+        if (this.rt.snapshotFsync) {
+          this.pendingCursorDirSyncs.add(cursorDir);
+          try {
+            await syncParentDirAsync(target);
+            this.pendingCursorDirSyncs.delete(cursorDir);
+          } catch (error) {
+            dirSyncFailed = true;
+            throw error;
+          }
+        }
         committed = true;
       } finally {
-        if (!committed) {
-          try { await fs.promises.unlink(temp); } catch { /* Renamed or never created. */ }
-        }
-        if (!committed || replacing) {
+        if (!dirSyncFailed && !this.pendingCursorDirSyncs.has(cursorDir) && (!committed || replacing)) {
           try { await this.rt.attachments.pruneAttachmentsAsync(id); } catch { /* Keep data if cleanup cannot safely complete. */ }
         }
       }
     }));
+  }
+
+  async ensurePendingCursorDirSyncedAsync(id: string): Promise<boolean> {
+    if (!this.rt.snapshotFsync) return true;
+    const cursorDir = path.join(this.rt.sessionsDir, `${id}.cursors`);
+    if (!this.pendingCursorDirSyncs.has(cursorDir)) return true;
+    try {
+      await syncParentDirAsync(path.join(cursorDir, "entry"));
+      this.pendingCursorDirSyncs.delete(cursorDir);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  clearPendingCursorDirSync(id: string): void {
+    this.pendingCursorDirSyncs.delete(path.join(this.rt.sessionsDir, `${id}.cursors`));
   }
 
   async deleteCursorAsync(id: string, cursorId: string): Promise<void> {

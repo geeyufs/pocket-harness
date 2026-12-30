@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
 import { MAX_TIMER_DELAY_MS, MIN_MAX_REQUEST_BYTES, REASONING_EFFORTS, WEB_SEARCH_PROVIDER_TYPES, parseApiStyle, parseChatModelCompatibility, parseCompactionEffortSetting, parseModelReasoningEffort, parseReasoningEffort, parseWebSearchProviderType, type ReasoningEffort, type SavedModelCost, type SavedModelMetadata, type WebSearchProviderConfig } from "../config.js";
 import { validateCompactionBudgetConfig, type CompactBuffer } from "../context.js";
@@ -126,9 +126,76 @@ export function readJsonFile(filePath: string): { exists: boolean; revision: str
   }
 }
 
+const UNSUPPORTED_DIR_FSYNC_CODES = new Set(["EINVAL", "EBADF", "EPERM", "EROFS", "ENOTSUP", "EOPNOTSUPP", "EISDIR"]);
+const TRANSIENT_RENAME_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+const RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160] as const;
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const pendingDirParentSyncs = new Set<string>();
+
+function syncParentDirSync(filePath: string): void {
+  if (process.platform === "win32") return;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(path.dirname(filePath), "r");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+    if (!UNSUPPORTED_DIR_FSYNC_CODES.has(code)) throw error;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function renameSyncWithWindowsRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+      const delayMs = process.platform === "win32" ? RENAME_RETRY_DELAYS_MS[attempt] : undefined;
+      if (delayMs === undefined || !TRANSIENT_RENAME_CODES.has(code)) throw error;
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, delayMs);
+    }
+  }
+}
+
+export function ensureDirDurableSync(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  const firstCreated = fs.mkdirSync(resolved, { recursive: true });
+  if (firstCreated !== undefined) {
+    let current = resolved;
+    const topCreated = path.resolve(firstCreated);
+    while (true) {
+      pendingDirParentSyncs.add(current);
+      if (current === topCreated) break;
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  if (pendingDirParentSyncs.size === 0) return;
+  let current = resolved;
+  while (true) {
+    if (pendingDirParentSyncs.has(current)) {
+      syncParentDirSync(current);
+      pendingDirParentSyncs.delete(current);
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 export function writeFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  ensureDirDurableSync(dir);
   let fileMode = 0o600;
   try {
     fileMode = fs.statSync(filePath).mode & 0o777;
@@ -136,21 +203,35 @@ export function writeFileAtomic(filePath: string, content: string): void {
     // New file defaults to owner read/write only.
   }
   const tempPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  let renamed = false;
   try {
-    fs.writeFileSync(tempPath, content, { encoding: "utf8", mode: fileMode });
+    const fd = fs.openSync(tempPath, "wx", fileMode);
     try {
-      fs.chmodSync(tempPath, fileMode);
-    } catch {
-      // Ignore on filesystems that do not support POSIX chmod.
+      fs.writeFileSync(fd, content, "utf8");
+      try {
+        fs.fchmodSync(fd, fileMode);
+      } catch {
+        // Ignore on filesystems/platforms that do not support POSIX fchmod.
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
     }
-    fs.renameSync(tempPath, filePath);
+    renameSyncWithWindowsRetry(tempPath, filePath);
+    renamed = true;
+    syncParentDirSync(filePath);
   } catch (error) {
-    try {
-      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
-    } catch {
-      // Ignore cleanup failures.
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup failures.
+      }
+      throw error;
     }
-    throw error;
+    const wrapped = error instanceof Error ? error : new Error(String(error));
+    (wrapped as Error & { fileReplaced?: boolean }).fileReplaced = true;
+    throw wrapped;
   }
 }
 

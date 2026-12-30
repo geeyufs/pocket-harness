@@ -14,7 +14,7 @@ import { acquireBakeryLock } from "../fileLock.js";
 import { listRunningAgents, runIfNoRunningAgents } from "../runningAgents.js";
 import { APP_TITLE } from "../version.js";
 import { enrichModelsWithCatalog, fetchProviderCatalog, MAX_BODY_BYTES, MODELS_DEV_URL, type ProviderCatalogResponse } from "./catalog.js";
-import { ALL_CONFIG_KEYS, isPlainObject, KNOWN_KEY_SET, normalizeEffectiveValue, readJsonFile, resolveRawKeyValue, validateAndSanitizePatch, writeFileAtomic } from "./validation.js";
+import { ALL_CONFIG_KEYS, ensureDirDurableSync, isPlainObject, KNOWN_KEY_SET, normalizeEffectiveValue, readJsonFile, resolveRawKeyValue, validateAndSanitizePatch, writeFileAtomic } from "./validation.js";
 import { buildState, buildTestConfig, type ConfigUiOptions, type ConfigUiServer } from "./state.js";
 import { renderRecycleBin } from "../recycleBin/page.js";
 
@@ -245,9 +245,9 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
           return { status: 200 as const };
         };
         try {
+          ensureDirDurableSync(path.dirname(targetPath));
           const result = allowSaveWhileRunning
             ? await (async () => {
-                fs.mkdirSync(path.dirname(targetPath), { recursive: true });
                 const releaseLock = await acquireBakeryLock(`${targetPath}.lock`, {
                   lockTimeoutMs: 2_000,
                   lockStaleMs: 10_000,
@@ -272,6 +272,13 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
             return;
           }
         } catch (error) {
+          if (error instanceof Error && (error as Error & { fileReplaced?: boolean }).fileReplaced === true) {
+            try {
+              options.onSaved?.();
+            } catch {
+              // Keep reporting the underlying durability error.
+            }
+          }
           sendJson(response, 500, {
             error: `Could not save settings: ${error instanceof Error ? error.message : String(error)}`,
           });

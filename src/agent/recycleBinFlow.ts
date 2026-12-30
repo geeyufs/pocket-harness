@@ -114,12 +114,12 @@ export function protectionFor(rt: AgentRuntime, session: AgentSession, host: Age
 }
 
 async function saveEnabled(enabled: boolean, signal: AbortSignal): Promise<void> {
-  const { readJsonFile, writeFileAtomic } = await import("../configUi/validation.js");
+  const { ensureDirDurableSync, readJsonFile, writeFileAtomic } = await import("../configUi/validation.js");
   const project = path.join(projectRoot(), "config.json");
   const projectSettings = readJsonFile(project);
   if (projectSettings.issue) throw new Error(projectSettings.issue);
   const file = projectSettings.data.recycleBinEnabled !== undefined ? project : path.join(userConfigDir(), "config.json");
-  await fs.mkdir(path.dirname(file), { recursive: true });
+  ensureDirDurableSync(path.dirname(file));
   const release = await acquireBakeryLock(`${file}.lock`, { lockTimeoutMs: 2_000, lockStaleMs: 10_000 });
   try {
     throwIfAborted(signal);

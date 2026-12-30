@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { acquireLockAsync } from "./io.js";
+import { acquireLockAsync, ensureDirDurableAsync } from "./io.js";
 import { SESSION_ID_PATTERN } from "./types.js";
 import type { SessionStoreRuntime } from "./runtime.js";
 
@@ -9,7 +9,7 @@ export class SessionStorePaths {
 
   async ensureSessionsDirAsync(): Promise<void> {
     if (this.rt.sessionsDirReady) return;
-    await fs.promises.mkdir(this.rt.sessionsDir, { recursive: true });
+    await ensureDirDurableAsync(this.rt.sessionsDir, this.rt.snapshotFsync);
     this.rt.sessionsDirReady = true;
   }
 

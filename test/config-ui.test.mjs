@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2040,6 +2040,98 @@ test("config UI validation accepts independent 5%/10% summary presets and reject
       else process.env.POCKET_HARNESS_CONTEXT_WINDOW = prevContext;
       if (prevBuffer === undefined) delete process.env.POCKET_HARNESS_COMPACT_BUFFER;
       else process.env.POCKET_HARNESS_COMPACT_BUFFER = prevBuffer;
+    }
+  } finally {
+    await server.close();
+    dirs.cleanup();
+  }
+});
+
+test("settings saves flush temp files before replacing config.json and preserve the existing file on flush failure", async () => {
+  const dirs = makeTempDirs();
+  const server = await startConfigUiServer({
+    projectDir: dirs.projectDir,
+    userDir: dirs.userDir,
+    env: {},
+  });
+  const configPath = path.join(dirs.userDir, "config.json");
+  try {
+    const events = [];
+    let failNextFsync = false;
+    const origOpenSync = fs.openSync;
+    const origFsyncSync = fs.fsyncSync;
+    const origCloseSync = fs.closeSync;
+    const origRenameSync = fs.renameSync;
+    const trackedFds = new Map();
+    fs.openSync = (...args) => {
+      const fd = origOpenSync.apply(fs, args);
+      const target = String(args[0]);
+      if (target.startsWith(configPath) && target.endsWith(".tmp")) {
+        trackedFds.set(fd, target);
+      }
+      return fd;
+    };
+    fs.closeSync = (fd) => {
+      trackedFds.delete(fd);
+      return origCloseSync.call(fs, fd);
+    };
+    fs.fsyncSync = (fd) => {
+      if (trackedFds.has(fd)) {
+        if (failNextFsync) {
+          failNextFsync = false;
+          throw Object.assign(new Error("EIO: simulated settings flush failure"), { code: "EIO" });
+        }
+        events.push("fsync");
+      }
+      return origFsyncSync.call(fs, fd);
+    };
+    fs.renameSync = (from, to) => {
+      if (String(to) === configPath) events.push("rename");
+      return origRenameSync.call(fs, from, to);
+    };
+    try {
+      const first = await apiFetch(server, "/api/config", {
+        method: "POST",
+        body: JSON.stringify({
+          scope: "personal",
+          values: { model: "initial-model" },
+        }),
+      });
+      assert.equal(first.status, 200);
+      assert.deepEqual(events, ["fsync", "rename"]);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).model, "initial-model");
+
+      // A disk flush failure during a subsequent save must fail cleanly, leave the previous
+      // valid config.json intact, remove temp files, and still allow a later save to succeed.
+      events.length = 0;
+      failNextFsync = true;
+      const failed = await apiFetch(server, "/api/config", {
+        method: "POST",
+        body: JSON.stringify({
+          scope: "personal",
+          values: { model: "should-not-write" },
+        }),
+      });
+      assert.equal(failed.status, 500);
+      assert.deepEqual(events, []);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).model, "initial-model");
+      assert.deepEqual(fs.readdirSync(dirs.userDir).filter((name) => name.endsWith(".tmp")), []);
+
+      const recovered = await apiFetch(server, "/api/config", {
+        method: "POST",
+        body: JSON.stringify({
+          scope: "personal",
+          values: { model: "recovered-model" },
+        }),
+      });
+      assert.equal(recovered.status, 200);
+      assert.deepEqual(events, ["fsync", "rename"]);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).model, "recovered-model");
+    } finally {
+      fs.openSync = origOpenSync;
+      fs.fsyncSync = origFsyncSync;
+      fs.closeSync = origCloseSync;
+      fs.renameSync = origRenameSync;
     }
   } finally {
     await server.close();

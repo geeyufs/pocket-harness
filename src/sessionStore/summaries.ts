@@ -1,7 +1,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { rewriteJournalAtomicAsync, syncParentDirAsync } from "./io.js";
+import { rewriteJournalAtomicAsync, syncParentDirAsync, truncateFileAsync } from "./io.js";
 import { applyJournalRecord, computeFingerprints } from "./journal.js";
 import { type ArrayFingerprints, MAX_SNAPSHOT_CACHE_SESSIONS, SESSION_ID_PATTERN, SessionNotFoundError, type SessionSummary, SNAPSHOT_GENERATION_KEY, type StoredSession } from "./types.js";
 import { isValidJournalRecord, markLastTranscriptEntryPersisted, messageHasAttachment, metaFromSession, parseStoredSession, parseSummaryFile, summaryFromSession, transcriptEntryHasAttachment } from "./validation.js";
@@ -264,10 +264,10 @@ export class SessionStoreSummaries {
       if (rewriteJournal && repairJournal) {
         if (truncateTailOnly) {
           const complete = journalText.slice(0, journalText.lastIndexOf("\n") + 1);
-          await fs.promises.truncate(journalPath, Buffer.byteLength(complete, "utf8"));
+          await truncateFileAsync(journalPath, Buffer.byteLength(complete, "utf8"), this.rt.snapshotFsync);
         } else {
           const repaired = validLines.length > 0 ? `${validLines.join("\n")}\n` : "";
-          await rewriteJournalAtomicAsync(journalPath, repaired);
+          await rewriteJournalAtomicAsync(journalPath, repaired, this.rt.snapshotFsync);
         }
       }
     }

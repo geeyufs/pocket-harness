@@ -1,6 +1,6 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -29,12 +29,34 @@ export interface AcquireLockOptions {
 }
 
 const DEFAULT_POLL_MS = 15;
-const MIN_LIVE_PID_RECLAIM_MS = 5 * 60_000;
+const REMOTE_IDENTITY_CACHE_MS = 2_000;
 const TICKET_PATTERN = /^ticket-(\d+)-([0-9a-f-]+)$/iu;
 const CHOOSING_PREFIX = "choosing-";
+const TRANSIENT_UNLINK_CODES = new Set(["EBUSY", "EPERM", "EACCES", "UNKNOWN"]);
+const SYNC_UNLINK_RETRY_DELAYS_MS = [5, 15] as const;
+const ASYNC_UNLINK_RETRY_DELAYS_MS = [25, 50, 100, 200, 400, 800, 1_500, 3_000, 5_000] as const;
+const MAX_RELEASED_TOKENS = 1_000;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 let cachedCurrentProcessIdentity: string | null = null;
 let warmCurrentProcessIdentityPromise: Promise<string | undefined> | undefined;
+const remoteIdentityCache = new Map<number, { identity: string | undefined; checkedAt: number }>();
+const inFlightRemoteIdentity = new Map<number, Promise<string | undefined>>();
+const releasedLocalTokens = new Set<string>();
+const pendingUnlinksByToken = new Map<string, number>();
+
+function darwinPsEnv(): NodeJS.ProcessEnv {
+  return { ...buildChildEnv(process.env), LC_ALL: "C", TZ: "UTC" };
+}
+
+function parseDarwinStartOutput(raw: string): string | undefined {
+  const normalized = raw.trim().replace(/\s+/gu, " ");
+  return normalized.length > 0 ? `darwin:${normalized}` : undefined;
+}
+
+function parseWindowsTicksOutput(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  return /^\d+$/u.test(trimmed) ? `win32:${trimmed}` : undefined;
+}
 
 function readProcessIdentity(pid: number): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
@@ -52,8 +74,8 @@ function readProcessIdentity(pid: number): string | undefined {
           `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`,
         ],
         { encoding: "utf8", timeout: 2_000, windowsHide: true, env: buildChildEnv(process.env), stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      return /^\d+$/u.test(out) ? `win32:${out}` : undefined;
+      );
+      return parseWindowsTicksOutput(out);
     }
     if (process.platform === "linux") {
       const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -64,19 +86,193 @@ function readProcessIdentity(pid: number): string | undefined {
       const startTicks = fields[19] ?? "";
       return /^\d+$/u.test(startTicks) ? `linux:${startTicks}` : undefined;
     }
+    if (process.platform === "darwin") {
+      const out = NodeChildProcess.execFileSync(
+        "/bin/ps",
+        ["-o", "lstart=", "-p", String(pid)],
+        { encoding: "utf8", timeout: 2_000, env: darwinPsEnv(), stdio: ["ignore", "pipe", "ignore"] },
+      );
+      return parseDarwinStartOutput(out);
+    }
   } catch {
     return undefined;
   }
   return undefined;
 }
 
+function execProcessIdentityAsync(pid: number): Promise<string | undefined> {
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(undefined);
+  if (pid === process.pid && cachedCurrentProcessIdentity !== null) {
+    return Promise.resolve(cachedCurrentProcessIdentity);
+  }
+  if (process.platform === "linux") {
+    return Promise.resolve(readProcessIdentity(pid));
+  }
+  if (process.platform !== "win32" && process.platform !== "darwin") {
+    return Promise.resolve(undefined);
+  }
+  return new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    const finish = (value: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      process.removeListener("exit", onExit);
+      resolve(value);
+    };
+    let child: NodeChildProcess.ChildProcess | undefined;
+    const onExit = (): void => {
+      try {
+        child?.kill();
+      } catch {
+        // Already exited.
+      }
+    };
+    try {
+      if (process.platform === "darwin") {
+        child = NodeChildProcess.execFile(
+          "/bin/ps",
+          ["-o", "lstart=", "-p", String(pid)],
+          { encoding: "utf8", timeout: 2_000, env: darwinPsEnv() },
+          (error, stdout) => {
+            if (error !== null) {
+              finish(undefined);
+              return;
+            }
+            finish(parseDarwinStartOutput(String(stdout ?? "")));
+          },
+        );
+      } else {
+        child = NodeChildProcess.execFile(
+          windowsSystem32Path("WindowsPowerShell", "v1.0", "powershell.exe"),
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`,
+          ],
+          {
+            encoding: "utf8",
+            timeout: 2_000,
+            windowsHide: true,
+            env: buildChildEnv(process.env),
+          },
+          (error, stdout) => {
+            if (error !== null) {
+              finish(undefined);
+              return;
+            }
+            finish(parseWindowsTicksOutput(String(stdout ?? "")));
+          },
+        );
+      }
+      child.unref();
+      (child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+      (child.stderr as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
+      (child.stdin as (NodeJS.WritableStream & { unref?: () => void }) | null)?.unref?.();
+      process.once("exit", onExit);
+    } catch {
+      finish(undefined);
+    }
+  });
+}
+
+function readCachedProcessIdentitySync(pid: number): string | undefined {
+  if (pid === process.pid && cachedCurrentProcessIdentity !== null) {
+    return cachedCurrentProcessIdentity;
+  }
+  const now = Date.now();
+  const cached = remoteIdentityCache.get(pid);
+  if (cached !== undefined && now - cached.checkedAt < REMOTE_IDENTITY_CACHE_MS) {
+    return cached.identity;
+  }
+  const identity = readProcessIdentity(pid);
+  remoteIdentityCache.set(pid, { identity, checkedAt: now });
+  return identity;
+}
+
+async function awaitIdentityWithinBudget(
+  promise: Promise<string | undefined>,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  signal?.throwIfAborted();
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) return undefined;
+  if (!Number.isFinite(remainingMs) && signal === undefined) return await promise;
+  return await new Promise<string | undefined>((resolve, reject) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+    };
+    const finish = (value: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = (): void => {
+      fail(signal!.reason);
+    };
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        fail(signal.reason);
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (Number.isFinite(remainingMs)) {
+      timer = setTimeout(() => finish(undefined), remainingMs);
+      timer.unref?.();
+    }
+    promise.then(finish, fail);
+  });
+}
+
+async function readCachedProcessIdentityAsync(
+  pid: number,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  signal?.throwIfAborted();
+  if (pid === process.pid && cachedCurrentProcessIdentity !== null) {
+    return cachedCurrentProcessIdentity;
+  }
+  const now = Date.now();
+  const cached = remoteIdentityCache.get(pid);
+  if (cached !== undefined && now - cached.checkedAt < REMOTE_IDENTITY_CACHE_MS) {
+    return cached.identity;
+  }
+  if (deadline - now <= 0) return undefined;
+  let pending = inFlightRemoteIdentity.get(pid);
+  if (pending === undefined) {
+    pending = execProcessIdentityAsync(pid).then((identity) => {
+      remoteIdentityCache.set(pid, { identity, checkedAt: Date.now() });
+      return identity;
+    }).finally(() => {
+      if (inFlightRemoteIdentity.get(pid) === pending) {
+        inFlightRemoteIdentity.delete(pid);
+      }
+    });
+    inFlightRemoteIdentity.set(pid, pending);
+  }
+  return await awaitIdentityWithinBudget(pending, deadline, signal);
+}
+
 /**
  * Resolve the current process's OS-native start identity without blocking the
- * event loop on Windows. Subsequent locks in this process automatically include
- * the cached identity once available.
+ * event loop on Windows or macOS. Subsequent locks in this process automatically
+ * include the cached identity once available.
  */
 export function warmCurrentProcessIdentity(): Promise<string | undefined> {
-  if (process.platform !== "win32" && process.platform !== "linux") {
+  if (process.platform !== "win32" && process.platform !== "linux" && process.platform !== "darwin") {
     return Promise.resolve(undefined);
   }
   if (cachedCurrentProcessIdentity !== null) {
@@ -90,61 +286,24 @@ export function warmCurrentProcessIdentity(): Promise<string | undefined> {
   if (warmCurrentProcessIdentityPromise !== undefined) {
     return warmCurrentProcessIdentityPromise;
   }
-  warmCurrentProcessIdentityPromise = new Promise<string | undefined>((resolve) => {
-    let settled = false;
-    const finish = (value: string | undefined): void => {
-      if (settled) return;
-      settled = true;
-      process.removeListener("exit", onExit);
-      if (value !== undefined) {
-        cachedCurrentProcessIdentity = value;
-      } else {
-        warmCurrentProcessIdentityPromise = undefined;
-      }
-      resolve(value);
-    };
-    let child: NodeChildProcess.ChildProcess | undefined;
-    const onExit = (): void => {
-      try {
-        child?.kill();
-      } catch {
-        // Already exited.
-      }
-    };
-    try {
-      child = NodeChildProcess.execFile(
-        windowsSystem32Path("WindowsPowerShell", "v1.0", "powershell.exe"),
-        [
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          `$p = Get-Process -Id ${process.pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().Ticks`,
-        ],
-        {
-          encoding: "utf8",
-          timeout: 2_000,
-          windowsHide: true,
-          env: buildChildEnv(process.env),
-        },
-        (error, stdout) => {
-          if (error !== null) {
-            finish(undefined);
-            return;
-          }
-          const trimmed = String(stdout ?? "").trim();
-          finish(/^\d+$/u.test(trimmed) ? `win32:${trimmed}` : undefined);
-        },
-      );
-      child.unref();
-      (child.stdout as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
-      (child.stderr as (NodeJS.ReadableStream & { unref?: () => void }) | null)?.unref?.();
-      (child.stdin as (NodeJS.WritableStream & { unref?: () => void }) | null)?.unref?.();
-      process.once("exit", onExit);
-    } catch {
-      finish(undefined);
+  warmCurrentProcessIdentityPromise = execProcessIdentityAsync(process.pid).then((value) => {
+    if (value !== undefined) {
+      cachedCurrentProcessIdentity = value;
+    } else {
+      warmCurrentProcessIdentityPromise = undefined;
     }
+    return value;
   });
   return warmCurrentProcessIdentityPromise;
+}
+
+async function resolveCurrentProcessIdentityForLock(
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  signal?.throwIfAborted();
+  if (cachedCurrentProcessIdentity !== null) return cachedCurrentProcessIdentity;
+  return await awaitIdentityWithinBudget(warmCurrentProcessIdentity(), deadline, signal);
 }
 
 function currentProcessIdentity(): string | undefined {
@@ -156,7 +315,7 @@ function currentProcessIdentity(): string | undefined {
     }
     return cachedCurrentProcessIdentity;
   }
-  if (process.platform === "win32") {
+  if (process.platform === "win32" || process.platform === "darwin") {
     if (cachedCurrentProcessIdentity !== null) return cachedCurrentProcessIdentity;
     void warmCurrentProcessIdentity();
     return undefined;
@@ -234,20 +393,52 @@ function readLockSnapshot(filePath: string): LockSnapshot | undefined {
   }
 }
 
-// Dead owners are reclaimed immediately. A live PID is never evicted solely for
-// exceeding staleMs. Beyond a much larger ceiling, if the owner recorded an exact
-// OS-native process identity (Linux boot-relative start ticks, Windows FILETIME
-// creation ticks), we compare it exactly so clock jumps and fast PID reuse cannot
-// confuse owners, while a blocked event loop or sync I/O call is never evicted.
+// Dead owners and tokens already released by this process are reclaimed immediately.
+// A live PID is never evicted solely for exceeding staleMs. Once staleMs elapses
+// without a heartbeat, if the owner recorded an exact OS-native process identity
+// (Linux boot-relative start ticks, Windows FILETIME creation ticks, macOS ps lstart),
+// we compare it so recycled PIDs are reclaimed while a blocked live owner is never evicted.
 function isLockSnapshotStale(snapshot: LockSnapshot, staleMs: number): boolean {
   const now = Date.now();
   const meta = snapshot.meta;
   if (meta?.pid !== undefined) {
-    if (!isProcessAlive(meta.pid)) return true;
-    const reuseLimitMs = Math.max(staleMs * 30, MIN_LIVE_PID_RECLAIM_MS);
-    if (now - snapshot.mtimeMs <= reuseLimitMs) return false;
+    if (meta.pid === process.pid && meta.token !== undefined && releasedLocalTokens.has(meta.token)) {
+      return true;
+    }
+    if (!isProcessAlive(meta.pid)) {
+      remoteIdentityCache.delete(meta.pid);
+      return true;
+    }
+    if (now - snapshot.mtimeMs <= staleMs) return false;
     if (meta.pidIdentity === undefined) return false;
-    const actualIdentity = readProcessIdentity(meta.pid);
+    const actualIdentity = readCachedProcessIdentitySync(meta.pid);
+    if (actualIdentity === undefined) return false;
+    return actualIdentity !== meta.pidIdentity;
+  }
+  if (now - snapshot.mtimeMs > staleMs) return true;
+  if (meta?.createdAt !== undefined && now - meta.createdAt > staleMs) return true;
+  return false;
+}
+
+async function isLockSnapshotStaleAsync(
+  snapshot: LockSnapshot,
+  staleMs: number,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const now = Date.now();
+  const meta = snapshot.meta;
+  if (meta?.pid !== undefined) {
+    if (meta.pid === process.pid && meta.token !== undefined && releasedLocalTokens.has(meta.token)) {
+      return true;
+    }
+    if (!isProcessAlive(meta.pid)) {
+      remoteIdentityCache.delete(meta.pid);
+      return true;
+    }
+    if (now - snapshot.mtimeMs <= staleMs) return false;
+    if (meta.pidIdentity === undefined) return false;
+    const actualIdentity = await readCachedProcessIdentityAsync(meta.pid, deadline, signal);
     if (actualIdentity === undefined) return false;
     return actualIdentity !== meta.pidIdentity;
   }
@@ -272,12 +463,125 @@ function startLockHeartbeat(filePath: string, token: string, staleMs: number): (
   return () => clearInterval(timer);
 }
 
+function isTransientUnlinkError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+  return TRANSIENT_UNLINK_CODES.has(code);
+}
+
+function markTokenReleased(token: string): void {
+  releasedLocalTokens.add(token);
+  if (releasedLocalTokens.size > MAX_RELEASED_TOKENS) {
+    for (const candidate of releasedLocalTokens) {
+      if (!pendingUnlinksByToken.has(candidate)) {
+        releasedLocalTokens.delete(candidate);
+        if (releasedLocalTokens.size <= MAX_RELEASED_TOKENS) break;
+      }
+    }
+  }
+}
+
+function finishPendingUnlinkToken(token: string | undefined, removed: boolean): void {
+  if (token === undefined) return;
+  const remaining = (pendingUnlinksByToken.get(token) ?? 1) - 1;
+  if (remaining <= 0) {
+    pendingUnlinksByToken.delete(token);
+    if (removed) releasedLocalTokens.delete(token);
+  } else {
+    pendingUnlinksByToken.set(token, remaining);
+  }
+}
+
+function scheduleBackgroundUnlink(filePath: string, lockDir: string, token?: string): void {
+  if (token !== undefined) {
+    pendingUnlinksByToken.set(token, (pendingUnlinksByToken.get(token) ?? 0) + 1);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  let settled = false;
+  const onExit = (): void => {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // Best-effort cleanup on process exit.
+    }
+    cleanupEmptyDir(lockDir);
+  };
+  const done = (removed: boolean): void => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    process.removeListener("exit", onExit);
+    if (removed) cleanupEmptyDir(lockDir);
+    finishPendingUnlinkToken(token, removed);
+  };
+  process.once("exit", onExit);
+
+  let attempt = 0;
+  const run = (): void => {
+    const delayMs = ASYNC_UNLINK_RETRY_DELAYS_MS[Math.min(attempt, ASYNC_UNLINK_RETRY_DELAYS_MS.length - 1)]!;
+    attempt += 1;
+    timer = setTimeout(() => {
+      void fs.promises.unlink(filePath).then(
+        () => done(true),
+        (error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") {
+            done(true);
+            return;
+          }
+          if (isTransientUnlinkError(error)) {
+            run();
+            return;
+          }
+          done(false);
+        },
+      );
+    }, delayMs);
+    timer.unref?.();
+  };
+  run();
+}
+
 function safeUnlink(filePath: string): boolean {
   try {
     fs.unlinkSync(filePath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+function releaseLockFileSync(filePath: string, lockDir: string, token?: string): boolean {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      if (!isTransientUnlinkError(error)) return false;
+      const delayMs = SYNC_UNLINK_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined) {
+        scheduleBackgroundUnlink(filePath, lockDir, token);
+        return false;
+      }
+      sleepSync(delayMs);
+    }
+  }
+}
+
+async function releaseLockFileAsync(filePath: string, lockDir: string, token?: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fs.promises.unlink(filePath);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      if (!isTransientUnlinkError(error)) return false;
+      const delayMs = SYNC_UNLINK_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined) {
+        scheduleBackgroundUnlink(filePath, lockDir, token);
+        return false;
+      }
+      await delay(delayMs);
+    }
   }
 }
 
@@ -322,6 +626,10 @@ function checkWaitStatus(
     if (name.startsWith(CHOOSING_PREFIX)) {
       const otherToken = name.slice(CHOOSING_PREFIX.length);
       if (otherToken === myToken) continue;
+      if (releasedLocalTokens.has(otherToken)) {
+        safeUnlink(entryPath);
+        continue;
+      }
       const snap = readLockSnapshot(entryPath);
       if (snap === undefined) {
         // The contender finished choosing after readdirSync; re-list so its new ticket is compared.
@@ -341,6 +649,10 @@ function checkWaitStatus(
     const otherToken = match[2]!;
     if (otherToken === myToken) continue;
     if (!Number.isSafeInteger(otherTicket) || otherTicket <= 0) continue;
+    if (releasedLocalTokens.has(otherToken)) {
+      safeUnlink(entryPath);
+      continue;
+    }
 
     const snap = readLockSnapshot(entryPath);
     if (snap === undefined) continue;
@@ -377,7 +689,10 @@ function registerTicketSync(
       if (Number.isSafeInteger(parsed) && parsed > maxTicket) maxTicket = parsed;
     }
   } catch (error) {
-    safeUnlink(choosingPath);
+    markTokenReleased(token);
+    if (releaseLockFileSync(choosingPath, lockDir, token) && !pendingUnlinksByToken.has(token)) {
+      releasedLocalTokens.delete(token);
+    }
     throw error;
   }
   const ticket = maxTicket + 1;
@@ -392,10 +707,13 @@ function registerTicketSync(
       heartbeat: true,
     });
   } catch (error) {
-    safeUnlink(choosingPath);
+    markTokenReleased(token);
+    if (releaseLockFileSync(choosingPath, lockDir, token) && !pendingUnlinksByToken.has(token)) {
+      releasedLocalTokens.delete(token);
+    }
     throw error;
   }
-  const choosingRemoved = safeUnlink(choosingPath);
+  const choosingRemoved = releaseLockFileSync(choosingPath, lockDir);
   return { choosingPath, choosingRemoved, ticketPath, ticket };
 }
 
@@ -443,16 +761,33 @@ export function acquireBakeryLockSync(
       token,
       options.lockStaleMs,
     );
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       stopHeartbeat();
-      if (!ticketInfo!.choosingRemoved) safeUnlink(ticketInfo!.choosingPath);
-      safeUnlink(ticketInfo!.ticketPath);
+      markTokenReleased(token);
+      let allRemoved = true;
+      if (!ticketInfo!.choosingRemoved && !releaseLockFileSync(ticketInfo!.choosingPath, lockDir, token)) {
+        allRemoved = false;
+      }
+      if (!releaseLockFileSync(ticketInfo!.ticketPath, lockDir, token)) {
+        allRemoved = false;
+      }
+      if (allRemoved && !pendingUnlinksByToken.has(token)) {
+        releasedLocalTokens.delete(token);
+      }
       cleanupEmptyDir(lockDir);
     };
   } catch (error) {
     if (ticketInfo !== undefined) {
-      safeUnlink(ticketInfo.choosingPath);
-      safeUnlink(ticketInfo.ticketPath);
+      markTokenReleased(token);
+      let allRemoved = true;
+      if (!releaseLockFileSync(ticketInfo.choosingPath, lockDir, token)) allRemoved = false;
+      if (!releaseLockFileSync(ticketInfo.ticketPath, lockDir, token)) allRemoved = false;
+      if (allRemoved && !pendingUnlinksByToken.has(token)) {
+        releasedLocalTokens.delete(token);
+      }
       cleanupEmptyDir(lockDir);
     }
     throw error;
@@ -482,8 +817,8 @@ async function safeUnlinkAsync(filePath: string): Promise<boolean> {
   try {
     await fs.promises.unlink(filePath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
@@ -501,6 +836,8 @@ async function checkWaitStatusAsync(
   myToken: string,
   myTicket: number,
   staleMs: number,
+  deadline: number,
+  signal?: AbortSignal,
 ): Promise<"ready" | "wait" | "evicted"> {
   let entries: string[];
   try {
@@ -520,11 +857,15 @@ async function checkWaitStatusAsync(
     if (name.startsWith(CHOOSING_PREFIX)) {
       const otherToken = name.slice(CHOOSING_PREFIX.length);
       if (otherToken === myToken) continue;
+      if (releasedLocalTokens.has(otherToken)) {
+        await safeUnlinkAsync(entryPath);
+        continue;
+      }
       const snap = await readLockSnapshotAsync(entryPath);
       if (snap === undefined) {
         return "wait";
       }
-      if (isLockSnapshotStale(snap, staleMs)) {
+      if (await isLockSnapshotStaleAsync(snap, staleMs, deadline, signal)) {
         await safeUnlinkAsync(entryPath);
         return "wait";
       }
@@ -537,10 +878,14 @@ async function checkWaitStatusAsync(
     const otherToken = match[2]!;
     if (otherToken === myToken) continue;
     if (!Number.isSafeInteger(otherTicket) || otherTicket <= 0) continue;
+    if (releasedLocalTokens.has(otherToken)) {
+      await safeUnlinkAsync(entryPath);
+      continue;
+    }
 
     const snap = await readLockSnapshotAsync(entryPath);
     if (snap === undefined) continue;
-    if (isLockSnapshotStale(snap, staleMs)) {
+    if (await isLockSnapshotStaleAsync(snap, staleMs, deadline, signal)) {
       await safeUnlinkAsync(entryPath);
       continue;
     }
@@ -554,10 +899,10 @@ async function checkWaitStatusAsync(
 async function registerTicketAsync(
   lockDir: string,
   token: string,
+  pidIdentity: string | undefined,
 ): Promise<{ choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number }> {
   await fs.promises.mkdir(lockDir, { recursive: true });
   const choosingPath = path.join(lockDir, `${CHOOSING_PREFIX}${token}`);
-  const pidIdentity = currentProcessIdentity();
   await writeUniqueLockFileAsync(choosingPath, {
     pid: process.pid,
     ...(pidIdentity === undefined ? {} : { pidIdentity }),
@@ -573,7 +918,10 @@ async function registerTicketAsync(
       if (Number.isSafeInteger(parsed) && parsed > maxTicket) maxTicket = parsed;
     }
   } catch (error) {
-    await safeUnlinkAsync(choosingPath);
+    markTokenReleased(token);
+    if ((await releaseLockFileAsync(choosingPath, lockDir, token)) && !pendingUnlinksByToken.has(token)) {
+      releasedLocalTokens.delete(token);
+    }
     throw error;
   }
   const ticket = maxTicket + 1;
@@ -588,10 +936,13 @@ async function registerTicketAsync(
       heartbeat: true,
     });
   } catch (error) {
-    await safeUnlinkAsync(choosingPath);
+    markTokenReleased(token);
+    if ((await releaseLockFileAsync(choosingPath, lockDir, token)) && !pendingUnlinksByToken.has(token)) {
+      releasedLocalTokens.delete(token);
+    }
     throw error;
   }
-  const choosingRemoved = await safeUnlinkAsync(choosingPath);
+  const choosingRemoved = await releaseLockFileAsync(choosingPath, lockDir);
   return { choosingPath, choosingRemoved, ticketPath, ticket };
 }
 
@@ -602,16 +953,19 @@ export async function acquireBakeryLock(
   const lockDir = `${lockPath}.d`;
   const token = NodeCrypto.randomUUID();
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
-  const deadline = Date.now() + options.lockTimeoutMs;
   const timeoutMessage =
     options.timeoutMessage ?? `Timed out waiting for lock ${lockPath}.`;
+  const deadline = Date.now() + options.lockTimeoutMs;
+  const pidIdentity = await resolveCurrentProcessIdentityForLock(deadline, options.signal);
+  options.signal?.throwIfAborted();
+  if (Date.now() >= deadline) throw new Error(timeoutMessage);
 
   let ticketInfo: { choosingPath: string; choosingRemoved: boolean; ticketPath: string; ticket: number } | undefined;
   try {
     while (ticketInfo === undefined) {
       options.signal?.throwIfAborted();
       try {
-        ticketInfo = await registerTicketAsync(lockDir, token);
+        ticketInfo = await registerTicketAsync(lockDir, token, pidIdentity);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           if (Date.now() >= deadline) throw new Error(timeoutMessage);
@@ -629,6 +983,8 @@ export async function acquireBakeryLock(
         token,
         ticketInfo.ticket,
         options.lockStaleMs,
+        deadline,
+        options.signal,
       );
       if (status === "ready") break;
       if (status === "evicted") throw new Error(timeoutMessage);
@@ -642,16 +998,33 @@ export async function acquireBakeryLock(
       token,
       options.lockStaleMs,
     );
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       stopHeartbeat();
-      if (!ticketInfo!.choosingRemoved) safeUnlink(ticketInfo!.choosingPath);
-      safeUnlink(ticketInfo!.ticketPath);
+      markTokenReleased(token);
+      let allRemoved = true;
+      if (!ticketInfo!.choosingRemoved && !releaseLockFileSync(ticketInfo!.choosingPath, lockDir, token)) {
+        allRemoved = false;
+      }
+      if (!releaseLockFileSync(ticketInfo!.ticketPath, lockDir, token)) {
+        allRemoved = false;
+      }
+      if (allRemoved && !pendingUnlinksByToken.has(token)) {
+        releasedLocalTokens.delete(token);
+      }
       cleanupEmptyDir(lockDir);
     };
   } catch (error) {
     if (ticketInfo !== undefined) {
-      await safeUnlinkAsync(ticketInfo.choosingPath);
-      await safeUnlinkAsync(ticketInfo.ticketPath);
+      markTokenReleased(token);
+      let allRemoved = true;
+      if (!(await releaseLockFileAsync(ticketInfo.choosingPath, lockDir, token))) allRemoved = false;
+      if (!(await releaseLockFileAsync(ticketInfo.ticketPath, lockDir, token))) allRemoved = false;
+      if (allRemoved && !pendingUnlinksByToken.has(token)) {
+        releasedLocalTokens.delete(token);
+      }
       cleanupEmptyDir(lockDir);
     }
     throw error;

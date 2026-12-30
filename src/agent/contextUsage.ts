@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as path from "node:path";
 import { shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
 import { DEFAULT_ARCHIVED_MESSAGE_LIMIT, MIN_LEARNED_REQUEST_BYTES, archiveMessagesForStorage, assessCompactionBudgets, compactionThreshold, countUserTurns, effectiveContextWindow, effectiveInputBudget, estimateMessageTokens, estimateRequestBytes, estimateRequestTokens, requestedKeepRecentTokens, requestedSummaryMaxTokens, resolveCompactionReserve, resolveKeepRecentTokens, trimArchivedMessages, wireContentText, type CompactionSkillSummary, type CompactionTrigger, type ConversationSummaryContext } from "../context.js";
@@ -10,6 +11,10 @@ import type { AgentHost, McpToolBinding, TokenUsage, ToolDefinition, WireMessage
 import { repairWireMessages } from "./helpers.js";
 import { type AgentSession, isPrunedToolOutput, PLAN_TOOLS } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
+
+export function toolDefinitionsFingerprint(tools: readonly ToolDefinition[]): string {
+  return NodeCrypto.createHash("sha256").update(JSON.stringify(tools)).digest("hex");
+}
 
 export class ContextUsageManager {
   constructor(private readonly rt: AgentRuntime) {}
@@ -256,8 +261,42 @@ export class ContextUsageManager {
   ): void {
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
+    session.providerPromptToolsFingerprint = undefined;
+    session.providerPromptToolsUnverified = undefined;
     if (options?.preserveResponseChain !== true) {
       session.providerResponseState = undefined;
+    }
+  }
+
+  hasValidProviderMeasurement(
+    session: AgentSession,
+    tools?: readonly ToolDefinition[],
+  ): boolean {
+    if (
+      session.providerPromptTokens === undefined ||
+      session.providerPromptMessageCount === undefined ||
+      session.providerPromptMessageCount > session.messages.length
+    ) {
+      return false;
+    }
+    if (
+      tools !== undefined &&
+      (session.providerPromptToolsUnverified === true ||
+        (session.providerPromptToolsFingerprint !== undefined &&
+          session.providerPromptToolsFingerprint !== toolDefinitionsFingerprint(tools)))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  setSessionMcpTools(session: AgentSession, bindings: McpToolBinding[]): void {
+    const before = toolDefinitionsFingerprint(this.sessionTools(session));
+    session.mcpTools = bindings;
+    this.rt.extensions.rebindPluginTools(session);
+    const after = toolDefinitionsFingerprint(this.sessionTools(session));
+    if (before !== after && session.providerPromptToolsFingerprint === undefined) {
+      this.clearProviderMeasurement(session, { preserveResponseChain: true });
     }
   }
 
@@ -490,19 +529,15 @@ export class ContextUsageManager {
     session: AgentSession,
     tools: readonly ToolDefinition[],
   ): number {
-    if (
-      session.providerPromptTokens === undefined ||
-      session.providerPromptMessageCount === undefined ||
-      session.providerPromptMessageCount > session.messages.length
-    ) {
+    if (!this.hasValidProviderMeasurement(session, tools)) {
       return this.estimatedContextTokens(session, tools);
     }
     const tokenScale = session.tokenEstimateRatio ?? 1;
     let extra = 0;
-    for (let index = session.providerPromptMessageCount; index < session.messages.length; index++) {
+    for (let index = session.providerPromptMessageCount!; index < session.messages.length; index++) {
       extra += estimateMessageTokens(session.messages[index]!, tokenScale);
     }
-    return session.providerPromptTokens + extra;
+    return session.providerPromptTokens! + extra;
   }
 
   estimatedContextTokens(session: AgentSession, tools: readonly ToolDefinition[]): number {

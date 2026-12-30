@@ -4,10 +4,10 @@ import type { CachedSkillFile } from "../extensibility.js";
 import type { LlmResult } from "../llm.js";
 import type { SessionStore } from "../sessionStore.js";
 import type { ForegroundCancelResult } from "../tools.js";
-import type { AgentHost, ClientSystemPrompt, PromptContent, StopReason, TokenUsage, WireMessage } from "../types.js";
+import type { AgentHost, ClientSystemPrompt, McpToolBinding, PromptContent, StopReason, TokenUsage, WireMessage } from "../types.js";
 import type { AgentSession, SessionCheckpoint } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
-import { ContextUsageManager } from "./contextUsage.js";
+import { ContextUsageManager, toolDefinitionsFingerprint } from "./contextUsage.js";
 import { CompactionManager } from "./compaction.js";
 import { AutoCompactionManager } from "./autoCompaction.js";
 import { ExtensionsManager } from "./extensions.js";
@@ -167,6 +167,20 @@ export class HarnessCore {
 
   rebindPluginTools(session: AgentSession): void {
     return this.rt.extensions.rebindPluginTools(session);
+  }
+
+  setSessionMcpTools(session: AgentSession, bindings: McpToolBinding[]): void {
+    return this.rt.context.setSessionMcpTools(session, bindings);
+  }
+
+  setSessionPlanMode(session: AgentSession, planMode: boolean): void {
+    if (Boolean(session.planMode) === planMode) return;
+    const before = toolDefinitionsFingerprint(this.rt.context.sessionTools(session));
+    session.planMode = planMode;
+    const after = toolDefinitionsFingerprint(this.rt.context.sessionTools(session));
+    if (before !== after && session.providerPromptToolsFingerprint === undefined) {
+      this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: true });
+    }
   }
 
   publishEndCursor(session: AgentSession, host: AgentHost): Promise<void> {

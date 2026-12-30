@@ -61,6 +61,7 @@ export interface StoredSession {
   contextUsedTokens?: number;
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
+  providerPromptToolsFingerprint?: string;
   tokenEstimateRatio?: number;
   learnedRequestByteLimit?: number;
   lastCacheUsage?: CacheUsage;

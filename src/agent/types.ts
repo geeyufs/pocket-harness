@@ -90,6 +90,8 @@ export interface SessionCheckpoint {
   contextUsedTokens?: number;
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
+  providerPromptToolsFingerprint?: string;
+  providerPromptToolsUnverified?: boolean;
   tokenEstimateRatio?: number;
   learnedRequestByteLimit?: number;
   title?: string;
@@ -207,6 +209,8 @@ export interface AgentSession {
   contextUsedTokens?: number;
   providerPromptTokens?: number;
   providerPromptMessageCount?: number;
+  providerPromptToolsFingerprint?: string;
+  providerPromptToolsUnverified?: boolean;
   tokenEstimateRatio?: number;
   learnedRequestByteLimit?: number;
   precomputedCompaction?: PrecomputedCompaction;

@@ -298,8 +298,7 @@ export function createMcpSessionService(deps: McpSessionServiceDeps) {
         }, callerSessionId);
       },
       onToolsChanged: (bindings: AgentSession["mcpTools"]) => {
-        session.mcpTools = bindings;
-        deps.core.rebindPluginTools(session);
+        deps.core.setSessionMcpTools(session, bindings);
       },
     };
   };

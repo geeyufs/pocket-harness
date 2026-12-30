@@ -15,6 +15,7 @@ import { writeTokenLog } from "../debugLog.js";
 import { truncateMiddle } from "../tools.js";
 import type { AgentHost, StopReason, ToolDefinition, WireContent, WireContentPart, WireMessage } from "../types.js";
 import { beginCompactionTransaction, emitModelUsage, errorMessage, newId } from "./helpers.js";
+import { toolDefinitionsFingerprint } from "./contextUsage.js";
 import { DROPPED_IMAGE_HISTORY_NOTICE } from "./oversizedImages.js";
 import { type AgentSession, type AutomaticCompactionAttempt, HarnessError, isCompactionSizeFailure, isPrunedToolOutput, MAX_AUTOMATIC_COMPACTION_FAILURES, MAX_COMPACTION_OUTPUT_RETRIES, MediaCompactionError, MIN_COMPACTION_OUTPUT_TOKENS } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -268,7 +269,10 @@ export class CompactionManager {
           attachments.length === 0 &&
           candidate === session.model &&
           options.tools !== undefined &&
-          session.providerPromptTokens !== undefined
+          session.providerPromptTokens !== undefined &&
+          session.providerPromptToolsUnverified !== true &&
+          (session.providerPromptToolsFingerprint === undefined ||
+            session.providerPromptToolsFingerprint === toolDefinitionsFingerprint(options.tools))
             ? this.resolveCacheReusePrefix(session, messagesToCompact, activeRequest)
             : undefined;
         const lastPrefixMessage = cacheReusePrefix?.at(-1);
@@ -320,12 +324,11 @@ export class CompactionManager {
             tokenScale,
           );
           const estimatedCacheReuseTokens =
-            session.providerPromptTokens !== undefined &&
-            session.providerPromptMessageCount !== undefined &&
-            cacheReusePrefix.length >= session.providerPromptMessageCount
-              ? session.providerPromptTokens +
+            this.rt.context.hasValidProviderMeasurement(session, options.tools) &&
+            cacheReusePrefix.length >= session.providerPromptMessageCount!
+              ? session.providerPromptTokens! +
                 cacheReusePrefix
-                  .slice(session.providerPromptMessageCount)
+                  .slice(session.providerPromptMessageCount!)
                   .reduce((sum, message) => sum + estimateMessageTokens(message, tokenScale), 0) +
                 cacheReusePromptTokens
               : estimateRequestTokens(
@@ -907,10 +910,7 @@ export class CompactionManager {
     // Pruning newest eligible outputs first keeps the longest unchanged prefix for prompt caching.
     let changed = false;
     let estimate = this.rt.context.currentContextTokens(session, tools);
-    let usingProviderEstimate =
-      session.providerPromptTokens !== undefined &&
-      session.providerPromptMessageCount !== undefined &&
-      session.providerPromptMessageCount <= session.messages.length;
+    let usingProviderEstimate = this.rt.context.hasValidProviderMeasurement(session, tools);
     let localEstimate = usingProviderEstimate ? this.rt.context.estimatedContextTokens(session, tools) : estimate;
     for (const candidate of candidates) {
       if (estimate <= threshold) break;

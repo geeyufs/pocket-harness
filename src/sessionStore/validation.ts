@@ -410,6 +410,10 @@ export function parseStoredSession(value: unknown): StoredSession {
     Number.isInteger(record.providerPromptMessageCount) && record.providerPromptMessageCount >= 0
       ? { providerPromptMessageCount: record.providerPromptMessageCount }
       : {}),
+    ...(typeof record.providerPromptToolsFingerprint === "string" &&
+    /^[a-f0-9]{64}$/u.test(record.providerPromptToolsFingerprint)
+      ? { providerPromptToolsFingerprint: record.providerPromptToolsFingerprint }
+      : {}),
     ...(typeof record.tokenEstimateRatio === "number" &&
     Number.isFinite(record.tokenEstimateRatio) && record.tokenEstimateRatio > 0
       ? { tokenEstimateRatio: record.tokenEstimateRatio }
@@ -552,6 +556,7 @@ export function metaFromSession(session: StoredSession): Record<string, unknown>
   if (session.contextUsedTokens !== undefined) meta.contextUsedTokens = session.contextUsedTokens;
   if (session.providerPromptTokens !== undefined) meta.providerPromptTokens = session.providerPromptTokens;
   if (session.providerPromptMessageCount !== undefined) meta.providerPromptMessageCount = session.providerPromptMessageCount;
+  if (session.providerPromptToolsFingerprint !== undefined) meta.providerPromptToolsFingerprint = session.providerPromptToolsFingerprint;
   if (session.tokenEstimateRatio !== undefined) meta.tokenEstimateRatio = session.tokenEstimateRatio;
   if (session.learnedRequestByteLimit !== undefined) meta.learnedRequestByteLimit = session.learnedRequestByteLimit;
   if (session.lastCacheUsage !== undefined) meta.lastCacheUsage = session.lastCacheUsage;

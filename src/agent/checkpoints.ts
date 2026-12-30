@@ -26,6 +26,12 @@ export class CheckpointManager {
       ...(session.providerPromptMessageCount === undefined
         ? {}
         : { providerPromptMessageCount: session.providerPromptMessageCount }),
+      ...(session.providerPromptToolsFingerprint === undefined
+        ? {}
+        : { providerPromptToolsFingerprint: session.providerPromptToolsFingerprint }),
+      ...(session.providerPromptToolsUnverified === true
+        ? { providerPromptToolsUnverified: true }
+        : {}),
       ...(session.tokenEstimateRatio === undefined
         ? {}
         : { tokenEstimateRatio: session.tokenEstimateRatio }),
@@ -68,6 +74,17 @@ export class CheckpointManager {
     session.contextUsedTokens = checkpoint.contextUsedTokens;
     session.providerPromptTokens = checkpoint.providerPromptTokens;
     session.providerPromptMessageCount = checkpoint.providerPromptMessageCount;
+    session.providerPromptToolsFingerprint =
+      typeof checkpoint.providerPromptToolsFingerprint === "string" &&
+      /^[a-f0-9]{64}$/u.test(checkpoint.providerPromptToolsFingerprint)
+        ? checkpoint.providerPromptToolsFingerprint
+        : undefined;
+    session.providerPromptToolsUnverified =
+      checkpoint.providerPromptToolsUnverified === true ||
+      (session.providerPromptTokens !== undefined &&
+        session.providerPromptToolsFingerprint === undefined)
+        ? true
+        : undefined;
     session.tokenEstimateRatio = checkpoint.tokenEstimateRatio;
     session.learnedRequestByteLimit = checkpoint.learnedRequestByteLimit;
     if (session.titleManuallySet !== true) session.title = checkpoint.title;

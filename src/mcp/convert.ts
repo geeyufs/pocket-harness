@@ -241,6 +241,73 @@ export function boundMcpOutcome(outcome: McpCallOutcome): McpCallOutcome {
   };
 }
 
+function serializeStructuredContent(value: unknown): string {
+  try {
+    const serialized = JSON.stringify(value, null, 2);
+    if (serialized !== undefined) return serialized;
+  } catch {
+    // Fall back to string conversion for non-serializable values.
+  }
+  return String(value);
+}
+
+function jsonDeepEqual(left: unknown, right: unknown, depth = 0): boolean {
+  if (depth > 64) return false;
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) {
+    return false;
+  }
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left)) {
+    const rightArr = right as unknown[];
+    if (left.length !== rightArr.length) return false;
+    for (let i = 0; i < left.length; i++) {
+      if (!jsonDeepEqual(left[i], rightArr[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const leftObj = left as Record<string, unknown>;
+  const rightObj = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftObj).filter((key) => leftObj[key] !== undefined);
+  const rightKeys = Object.keys(rightObj).filter((key) => rightObj[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(rightObj, key) || rightObj[key] === undefined) return false;
+    if (!jsonDeepEqual(leftObj[key], rightObj[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function stripOptionalJsonFence(text: string): string {
+  const trimmed = text.trim();
+  const match = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(trimmed);
+  return match === null ? trimmed : match[1]!.trim();
+}
+
+function textBlockMatchesStructuredContent(text: string, structured: unknown): boolean {
+  if (typeof structured === "string" && text.trim() === structured.trim()) return true;
+  const candidate = stripOptionalJsonFence(text);
+  if (candidate.length === 0) return false;
+  const first = candidate[0]!;
+  if (
+    first !== "{" &&
+    first !== "[" &&
+    first !== '"' &&
+    first !== "-" &&
+    first !== "t" &&
+    first !== "f" &&
+    first !== "n" &&
+    (first < "0" || first > "9")
+  ) {
+    return false;
+  }
+  try {
+    return jsonDeepEqual(JSON.parse(candidate), structured);
+  } catch {
+    return false;
+  }
+}
+
 export async function convertMcpCallResult(
   rawResult: unknown,
   toolName: string,
@@ -249,12 +316,14 @@ export async function convertMcpCallResult(
   const result = isRecord(rawResult) ? rawResult : {};
   const content = Array.isArray(result.content) ? result.content : [];
   const textParts: string[] = [];
+  const rawTextPartIndices: number[] = [];
   const acpContent: ToolContent[] = [];
   const images: WireImage[] = [];
 
   for (const block of content) {
     if (!isRecord(block)) continue;
     if (block.type === "text" && typeof block.text === "string") {
+      rawTextPartIndices.push(textParts.length);
       textParts.push(block.text);
       acpContent.push({
         type: "content",
@@ -332,21 +401,65 @@ export async function convertMcpCallResult(
     }
   }
 
-  if (textParts.length === 0 && result.structuredContent !== undefined) {
-    try {
-      textParts.push(JSON.stringify(result.structuredContent, null, 2));
-    } catch {
-      textParts.push(String(result.structuredContent));
-    }
-  }
   const isError = result.isError === true;
-  let text = textParts.join("\n\n").trim();
-  if (text.length === 0) {
-    text = isError
-      ? `Error: ${toolName} failed with no error text.`
-      : `${toolName} completed with no text output.`;
+  let boundedText: string;
+  if (result.structuredContent !== undefined) {
+    const preJoined = textParts.join("\n\n");
+    const leadingTrim = preJoined.length - preJoined.trimStart().length;
+    const preText = preJoined.trim();
+    const headChars = Math.max(0, Math.floor(MAX_MODEL_TOOL_TEXT * 0.6));
+    const tailStart = Math.max(0, preText.length - (MAX_MODEL_TOOL_TEXT - headChars));
+    const partOffsets: Array<{ start: number; end: number }> = [];
+    let cursor = 0;
+    for (let i = 0; i < textParts.length; i++) {
+      if (i > 0) cursor += 2;
+      const start = Math.max(0, cursor - leadingTrim);
+      const end = Math.min(preText.length, cursor + textParts[i]!.length - leadingTrim);
+      partOffsets.push({ start, end });
+      cursor += textParts[i]!.length;
+    }
+    const serialized = serializeStructuredContent(result.structuredContent);
+    const alreadyInText = rawTextPartIndices.some((partIndex) => {
+      const blockText = textParts[partIndex]!;
+      if (!textBlockMatchesStructuredContent(blockText, result.structuredContent)) return false;
+      if (preText.length <= MAX_MODEL_TOOL_TEXT) return true;
+      if (textParts.length === 1 && serialized.length > MAX_MODEL_TOOL_TEXT) return true;
+      const span = partOffsets[partIndex]!;
+      return span.end <= headChars || span.start >= tailStart;
+    });
+    if (alreadyInText) {
+      boundedText = truncateMiddle(preText, MAX_MODEL_TOOL_TEXT);
+    } else if (preText.length === 0) {
+      boundedText = truncateMiddle(serialized, MAX_MODEL_TOOL_TEXT);
+    } else {
+      const structuredSection = `[Structured content]\n${serialized}`;
+      if (preText.length + 2 + structuredSection.length <= MAX_MODEL_TOOL_TEXT) {
+        boundedText = `${preText}\n\n${structuredSection}`;
+      } else if (structuredSection.length <= MAX_MODEL_TOOL_TEXT) {
+        const textBudget = Math.max(0, MAX_MODEL_TOOL_TEXT - structuredSection.length - 2);
+        if (textBudget === 0) {
+          boundedText = structuredSection;
+        } else {
+          const keptPre = truncateMiddle(preText, textBudget);
+          boundedText = `${keptPre}\n\n${structuredSection}`;
+        }
+      } else {
+        const maxReservedTextBudget = Math.min(preText.length, 4_000);
+        const keptPre = truncateMiddle(preText, maxReservedTextBudget);
+        const structuredBudget = Math.max(1_024, MAX_MODEL_TOOL_TEXT - keptPre.length - 2);
+        const keptStructured = truncateMiddle(structuredSection, structuredBudget);
+        boundedText = `${keptPre}\n\n${keptStructured}`;
+      }
+    }
+  } else {
+    let text = textParts.join("\n\n").trim();
+    if (text.length === 0) {
+      text = isError
+        ? `Error: ${toolName} failed with no error text.`
+        : `${toolName} completed with no text output.`;
+    }
+    boundedText = truncateMiddle(text, MAX_MODEL_TOOL_TEXT);
   }
-  const boundedText = truncateMiddle(text, MAX_MODEL_TOOL_TEXT);
   if (acpContent.length === 0) {
     acpContent.push({
       type: "content",

@@ -37,6 +37,8 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
     lastCompaction: session.lastCompaction === undefined ? undefined : { ...session.lastCompaction },
     providerPromptTokens: session.providerPromptTokens,
     providerPromptMessageCount: session.providerPromptMessageCount,
+    providerPromptToolsFingerprint: session.providerPromptToolsFingerprint,
+    providerPromptToolsUnverified: session.providerPromptToolsUnverified,
     learnedRequestByteLimit: session.learnedRequestByteLimit,
     providerResponseState: session.providerResponseState,
     compactionOutputCap: session.compactionOutputCap,
@@ -77,6 +79,8 @@ export function beginCompactionTransaction(session: AgentSession, host: AgentHos
         session.contextUsedTokens = original.contextUsedTokens;
         session.providerPromptTokens = original.providerPromptTokens;
         session.providerPromptMessageCount = original.providerPromptMessageCount;
+        session.providerPromptToolsFingerprint = original.providerPromptToolsFingerprint;
+        session.providerPromptToolsUnverified = original.providerPromptToolsUnverified;
         session.learnedRequestByteLimit = original.learnedRequestByteLimit;
         session.providerResponseState = original.providerResponseState;
         session.compactionOutputCap = original.compactionOutputCap;
@@ -331,6 +335,7 @@ export function toStoredSession(session: AgentSession): StoredSession {
       : { contextUsedTokens: session.contextUsedTokens }),
     ...(session.providerPromptTokens === undefined ? {} : { providerPromptTokens: session.providerPromptTokens }),
     ...(session.providerPromptMessageCount === undefined ? {} : { providerPromptMessageCount: session.providerPromptMessageCount }),
+    ...(session.providerPromptToolsFingerprint === undefined ? {} : { providerPromptToolsFingerprint: session.providerPromptToolsFingerprint }),
     ...(session.tokenEstimateRatio === undefined ? {} : { tokenEstimateRatio: session.tokenEstimateRatio }),
     ...(session.learnedRequestByteLimit === undefined ? {} : { learnedRequestByteLimit: session.learnedRequestByteLimit }),
     ...(session.lastCacheUsage === undefined ? {} : { lastCacheUsage: session.lastCacheUsage }),

@@ -409,8 +409,16 @@ export class SessionManager {
         : { totalContextWindow: initialTotalContextWindow }),
       ...(stored.tokenUsage === undefined ? {} : { tokenUsage: { ...stored.tokenUsage } }),
       ...(strippedResumeMessages
-        ? { providerPromptTokens: undefined, providerPromptMessageCount: undefined }
-        : {}),
+        ? {
+            providerPromptTokens: undefined,
+            providerPromptMessageCount: undefined,
+            providerPromptToolsFingerprint: undefined,
+            providerPromptToolsUnverified: undefined,
+          }
+        : stored.providerPromptTokens !== undefined &&
+            stored.providerPromptToolsFingerprint === undefined
+          ? { providerPromptToolsUnverified: true }
+          : {}),
       messages: filteredHydrated.messages,
       archivedMessages: [...archivedMessages],
       transcript: compactedTranscript,
@@ -488,7 +496,7 @@ export class SessionManager {
       session.updatedAt = new Date().toISOString();
       const hydrated = toStoredSession(session);
       Object.assign(stored, hydrated);
-      for (const key of ["providerResponseId", "providerResponseNextInputIndex", "providerPromptTokens", "providerPromptMessageCount"] as const) {
+      for (const key of ["providerResponseId", "providerResponseNextInputIndex", "providerPromptTokens", "providerPromptMessageCount", "providerPromptToolsFingerprint"] as const) {
         if (hydrated[key] === undefined) delete stored[key];
       }
       session.pendingTokenUsagePersist = false;
@@ -684,6 +692,12 @@ export class SessionManager {
       ...(source.providerPromptMessageCount === undefined
         ? {}
         : { providerPromptMessageCount: source.providerPromptMessageCount }),
+      ...(source.providerPromptToolsFingerprint === undefined
+        ? {}
+        : { providerPromptToolsFingerprint: source.providerPromptToolsFingerprint }),
+      ...(source.providerPromptToolsUnverified === true
+        ? { providerPromptToolsUnverified: true }
+        : {}),
       ...(source.tokenEstimateRatio === undefined
         ? {}
         : { tokenEstimateRatio: source.tokenEstimateRatio }),
@@ -827,6 +841,8 @@ export class SessionManager {
     session.compactionOutputCap = undefined;
     session.providerPromptTokens = undefined;
     session.providerPromptMessageCount = undefined;
+    session.providerPromptToolsFingerprint = undefined;
+    session.providerPromptToolsUnverified = undefined;
     session.tokenEstimateRatio = undefined;
     session.learnedRequestByteLimit = undefined;
     session.providerResponseState = undefined;

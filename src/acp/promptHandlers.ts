@@ -136,7 +136,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
       if (nextEffort !== undefined) {
         session.reasoningEffort = nextEffort;
       } else if (nextPlanMode !== undefined) {
-        session.planMode = nextPlanMode;
+        core.setSessionPlanMode(session, nextPlanMode);
       } else if (nextFullAccess !== undefined) {
         core.setSessionFullAccess(session, nextFullAccess);
       }
@@ -207,7 +207,7 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
               changed = true;
             }
             if (pending?.planMode !== undefined) {
-              target.planMode = pending.planMode;
+              core.setSessionPlanMode(target, pending.planMode);
               changed = true;
             }
             if (pending?.fullAccess !== undefined) {

@@ -18,6 +18,7 @@ import { writeTokenLog } from "../debugLog.js";
 import { modelSupportsImages } from "../providerProfile.js";
 import type { AgentEvent, AgentHost, PromptContent, StopReason, ToolDefinition, WireMessage } from "../types.js";
 import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import { toolDefinitionsFingerprint } from "./contextUsage.js";
 import type { AgentSession } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -864,9 +865,13 @@ export class PromptRunner {
           }
           session.providerPromptTokens = providerPromptTokens;
           session.providerPromptMessageCount = session.messages.length - 1;
+          session.providerPromptToolsFingerprint = toolDefinitionsFingerprint(tools);
+          session.providerPromptToolsUnverified = undefined;
         } else {
           session.providerPromptTokens = undefined;
           session.providerPromptMessageCount = undefined;
+          session.providerPromptToolsFingerprint = undefined;
+          session.providerPromptToolsUnverified = undefined;
         }
         const cacheUsage: AgentSession["lastCacheUsage"] | undefined =
           result.usage === undefined

@@ -7,6 +7,7 @@ import { writeTokenLog } from "../debugLog.js";
 import { MAX_ACP_TEXT_CHARS, MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, runHookCommand, truncateMiddle } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionOutcome, WireMessage } from "../types.js";
 import { boundPluginRawOutput, errorMessage, isPlainRecord, newId, samplingContentToWire } from "./helpers.js";
+import { toolDefinitionsFingerprint } from "./contextUsage.js";
 import { type AgentSession, CancelledWithOutputError, HarnessError, type HookOutcome } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
@@ -261,8 +262,13 @@ export class ExtensionsManager {
       }
       hooks.push(...loaded.hooks);
       session.hooks = hooks;
+      const beforeTools = toolDefinitionsFingerprint(this.rt.context.sessionTools(session));
       session.loadedPluginTools = loaded.tools;
       session.pluginTools = this.bindPluginTools(loaded.tools, session);
+      const afterTools = toolDefinitionsFingerprint(this.rt.context.sessionTools(session));
+      if (afterTools !== beforeTools && session.providerPromptToolsFingerprint === undefined) {
+        this.rt.context.clearProviderMeasurement(session, { preserveResponseChain: true });
+      }
       if (loaded.names.length > 0) {
         host.debug?.(`Loaded plugins: ${loaded.names.join(", ")}.`);
       }

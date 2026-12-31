@@ -9,6 +9,7 @@ import { parseSearchFilesArgs } from "./search/args.js";
 import { parseGlobArgs } from "./search/glob.js";
 import { describeFileOperation, parseEditSpecs } from "./edit/ops.js";
 import { parseResolveConflictsArgs } from "./edit/conflicts.js";
+import { describeReplaceInFiles } from "./edit/replaceInFiles.js";
 import { parseApplyPatchOptions, parseUnifiedPatch } from "./edit/patch.js";
 import { parseScriptLanguageArg } from "./shell/process.js";
 import { MAX_BACKGROUND_JOB_TIMEOUT_MS, parseShellOutputArgs } from "./shell/jobs.js";
@@ -532,6 +533,8 @@ export function describeToolCall(
         requiresPermission: true,
       };
     }
+    case "replace_in_files":
+      return describeReplaceInFiles(args, workspace);
     case "shell": {
       const command = requiredString(args, "command");
       if (command.trim().length === 0) {

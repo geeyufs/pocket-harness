@@ -80,17 +80,31 @@ export class ContextUsageManager {
     if (session.planMode) {
       return builtins.flatMap((tool) => {
         if (PLAN_TOOLS.has(tool.function.name)) return [tool];
-        if (tool.function.name !== "apply_patch") return [];
-        return [
-          {
-            ...tool,
-            function: {
-              ...tool.function,
-              description:
-                "Read-only dry-run patch check in plan mode: validate whether a unified diff patch or edits array applies cleanly without writing files (optionally against a git revision via rev). Must pass dry_run: true.",
+        if (tool.function.name === "apply_patch") {
+          return [
+            {
+              ...tool,
+              function: {
+                ...tool.function,
+                description:
+                  "Read-only dry-run patch check in plan mode: validate whether a unified diff patch or edits array applies cleanly without writing files (optionally against a git revision via rev). Must pass dry_run: true.",
+              },
             },
-          },
-        ];
+          ];
+        }
+        if (tool.function.name === "replace_in_files") {
+          return [
+            {
+              ...tool,
+              function: {
+                ...tool.function,
+                description:
+                  "Read-only dry-run multi-file replace preview in plan mode: preview matched files, replacement counts, and sample changes without writing files. Must pass dry_run: true.",
+              },
+            },
+          ];
+        }
+        return [];
       });
     }
     const bindings = allBindings.filter(

@@ -284,6 +284,11 @@ export function buildSystemPrompt(
           '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts").',
         ]
       : []),
+    ...(!disabledTools.has("replace_in_files")
+      ? [
+          '- Use replace_in_files for bulk mechanical find-and-replace across many files (supports include/exclude globs, literal or regex mode, dry_run: true preview, and atomic rollback) instead of writing one-off shell scripts.',
+        ]
+      : []),
     ...(!disabledTools.has("resolve_conflicts")
       ? [
           '- Use resolve_conflicts to resolve text Git merge conflict hunks cleanly by hunk index ("ours", "theirs", "both", or "custom") instead of manually editing conflict markers. It writes the file without staging it—follow up with git_write (action: "stage") to mark it resolved in Git.',

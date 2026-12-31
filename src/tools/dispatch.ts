@@ -11,6 +11,7 @@ import { toolGlob } from "./search/glob.js";
 import { PartialRollbackError } from "./edit/atomic.js";
 import { type PreparedEdit, prepareFileDeletion, prepareFileTransfer, toolEditBatch, toolEditFile, toolWriteFile } from "./edit/ops.js";
 import { toolResolveConflicts } from "./edit/conflicts.js";
+import { toolReplaceInFiles } from "./edit/replaceInFiles.js";
 import { toolJobInput, toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput } from "./shell/jobs.js";
 import { toolRunScript, toolShell } from "./shell/script.js";
 import { toolInspectGit } from "./git/inspect.js";
@@ -50,7 +51,8 @@ export async function executeTool(
       case "edit_file":
       case "edit_batch":
       case "apply_patch":
-      case "resolve_conflicts": {
+      case "resolve_conflicts":
+      case "replace_in_files": {
         const edit = await prepareEdit(name, args, context);
         if (edit.descriptor?.explicitApproval) {
           throw new ToolInputError("This deletion requires an interactive client to approve the preview.");
@@ -409,6 +411,7 @@ export function toolKindForName(name: string): ToolKind {
     case "edit_batch":
     case "apply_patch":
     case "resolve_conflicts":
+    case "replace_in_files":
     case "restore_turn":
     case "restore_git":
       return "edit";
@@ -451,6 +454,7 @@ export async function prepareEdit(name: string, args: Record<string, unknown>, c
     case "edit_batch": return toolEditBatch(args, context);
     case "apply_patch": return toolApplyPatch(args, context);
     case "resolve_conflicts": return toolResolveConflicts(args, context);
+    case "replace_in_files": return toolReplaceInFiles(args, context);
     default: throw new Error("Expected a file edit.");
   }
 }

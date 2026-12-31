@@ -249,4 +249,75 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "replace_in_files",
+      description:
+        "Find and replace text (or a regex) across multiple files in one permission-gated atomic operation, or preview matches without writing using dry_run: true (also available in plan mode). Honors .gitignore and skips noisy/generated and binary files by default. All matched files are validated before writing and rolled back if any write fails.",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: {
+            type: "string",
+            description: "Exact text to find (default) or regex pattern when regex: true.",
+          },
+          replacement: {
+            type: "string",
+            description:
+              'Replacement text (use "" to delete). Literal when regex is false; supports $1, $<name>, $$ when regex is true.',
+          },
+          path: {
+            type: "string",
+            description:
+              "Optional file or folder to scope the replacement (defaults to workspace cwd). Cannot be combined with paths.",
+          },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 50,
+            items: { type: "string" },
+            description: "Optional list of files or folders to scope the replacement. Cannot be combined with path.",
+          },
+          include: {
+            type: "string",
+            description: 'Optional glob filter relative to each target folder, e.g. "**/*.ts" or "src/**/*.{ts,tsx}".',
+          },
+          exclude: {
+            type: "string",
+            description: "Optional glob exclusion filter relative to each target folder.",
+          },
+          regex: {
+            type: "boolean",
+            description: "Treat pattern as a regular expression. Defaults to false (exact literal match).",
+          },
+          case_sensitive: {
+            type: "boolean",
+            description: "Match case sensitively. Defaults to true.",
+          },
+          include_noisy: {
+            type: "boolean",
+            description: "Include noisy/generated/minified files (such as lockfiles). Defaults to false.",
+          },
+          include_ignored: {
+            type: "boolean",
+            description: "Include files ignored by .gitignore. Defaults to false.",
+          },
+          dry_run: {
+            type: "boolean",
+            description:
+              "Preview matched files, replacement counts, and sample changes without writing or requiring approval. Defaults to false.",
+          },
+          max_files: {
+            type: "integer",
+            minimum: 1,
+            maximum: 2000,
+            description: "Maximum number of matched files allowed before aborting without writing. Defaults to 1000 (max 2000).",
+          },
+        },
+        required: ["pattern", "replacement"],
+        additionalProperties: false,
+      },
+    },
+  },
 ];

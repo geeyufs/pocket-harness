@@ -70,7 +70,9 @@ export class ToolRunnerManager {
       return output;
     };
 
-    const isReadOnlyDryRun = call.name === "apply_patch" && args.dry_run === true;
+    const isReadOnlyDryRun =
+      (call.name === "apply_patch" || call.name === "replace_in_files") &&
+      args.dry_run === true;
     if (session.planMode && !PLAN_TOOLS.has(call.name) && !isReadOnlyDryRun) {
       return await emitBlockedCall(`Error: Plan mode is read only. Tool "${call.name}" is unavailable.`);
     }
@@ -124,7 +126,7 @@ export class ToolRunnerManager {
       } else if (
         fileOperation || (call.name === "apply_patch" && deletionProtection !== undefined && !isReadOnlyDryRun) ||
         (session.fullAccess !== true &&
-          PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name) &&
+          (PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name) || call.name === "replace_in_files") &&
           initialDescriptor?.requiresPermission !== false)
       ) {
         edit = await prepareEdit(call.name, args, context);
@@ -400,7 +402,10 @@ export class ToolRunnerManager {
         permissionRequest.content = commitApproval.preview;
         return;
       }
-      if (edit !== undefined || !PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name)) return;
+      if (
+        edit !== undefined ||
+        (!PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name) && descriptor.name !== "replace_in_files")
+      ) return;
       const prepared = await prepareEdit(descriptor.name, args, {
         workspace: session.workspace,
         config: this.rt.context.configForSession(session),

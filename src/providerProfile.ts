@@ -76,7 +76,7 @@ export function providerProfile(
     if (!responses && CHAT_EFFORT_PROVIDERS.has(host)) profile.thinking = "chat-effort";
     if (!responses && host === "api.together.xyz") profile.thinking = "together";
     if (!responses && host === "api.commandcode.ai") profile.thinking = "commandcode";
-    if (responses && (host === "api.openai.com" || host === "api.x.ai")) profile.thinking = "responses-effort";
+    if (responses && (host === "api.openai.com" || host === "api.x.ai" || host === "api.commandcode.ai")) profile.thinking = "responses-effort";
   }
   if (responses) return profile;
   const compatibility = metadata?.chatCompatibility;

@@ -283,9 +283,20 @@ test("OpenRouter enables Claude caching and preserves request overrides", async 
   }
 });
 
-test("Command Code exposes Off for models that advertise it and sends literal reasoning_effort off", async (t) => {
+test("Command Code exposes Off for models that advertise it in both Chat Completions and Responses modes", async (t) => {
   const baseUrl = "https://api.commandcode.ai/provider/v1";
-  const server = await startRecordingServer((_, response) => sendChatOk(response));
+  const server = await startRecordingServer((request, response) => {
+    if (request.url.endsWith("/responses")) {
+      sendResponsesJson(response, {
+        id: "resp_cc_1",
+        status: "completed",
+        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      });
+      return;
+    }
+    sendChatOk(response);
+  });
   mockProviderTransport(t, baseUrl, server);
   try {
     const modelCatalog = {
@@ -294,17 +305,22 @@ test("Command Code exposes Off for models that advertise it and sends literal re
       "MiniMaxAI/MiniMax-M3": { supportedEfforts: ["off"] },
     };
     const baseConfig = makeConfig(baseUrl, ".", { model: "deepseek/deepseek-v4-pro", modelCatalog });
+    const responsesConfig = { ...baseConfig, apiStyle: "responses" };
 
     assert.deepEqual(modelReasoningOptions(baseConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
     assert.deepEqual(modelReasoningEfforts(baseConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
     assert.deepEqual(modelReasoningOptions(baseConfig, "deepseek/deepseek-v4-flash-fast"), ["low", "high", "max"]);
     assert.deepEqual(modelReasoningOptions(baseConfig, "MiniMaxAI/MiniMax-M3"), ["off"]);
+    assert.deepEqual(modelReasoningOptions(responsesConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
+    assert.deepEqual(modelReasoningEfforts(responsesConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
+    assert.deepEqual(modelReasoningOptions(responsesConfig, "deepseek/deepseek-v4-flash-fast"), ["low", "high", "max"]);
+    assert.deepEqual(modelReasoningOptions(responsesConfig, "MiniMaxAI/MiniMax-M3"), ["off"]);
     assert.deepEqual(
-      modelReasoningOptions({ ...baseConfig, apiStyle: "responses" }, "deepseek/deepseek-v4-pro"),
+      modelReasoningOptions({ ...baseConfig, baseUrl: "https://api.example.com/v1" }, "deepseek/deepseek-v4-pro"),
       ["low", "high", "max"],
     );
     assert.deepEqual(
-      modelReasoningOptions({ ...baseConfig, baseUrl: "https://api.example.com/v1" }, "deepseek/deepseek-v4-pro"),
+      modelReasoningOptions({ ...responsesConfig, baseUrl: "https://api.example.com/v1" }, "deepseek/deepseek-v4-pro"),
       ["low", "high", "max"],
     );
 
@@ -314,6 +330,11 @@ test("Command Code exposes Off for models that advertise it and sends literal re
     await send({ ...baseConfig, reasoningEffort: undefined });
     await send({ ...baseConfig, model: "deepseek/deepseek-v4-flash-fast", reasoningEffort: "off" });
     await send({ ...baseConfig, model: "MiniMaxAI/MiniMax-M3", reasoningEffort: "off" });
+    await send({ ...responsesConfig, reasoningEffort: "off" });
+    await send({ ...responsesConfig, reasoningEffort: "high" });
+    await send({ ...responsesConfig, reasoningEffort: undefined });
+    await send({ ...responsesConfig, model: "deepseek/deepseek-v4-flash-fast", reasoningEffort: "off" });
+    await send({ ...responsesConfig, model: "MiniMaxAI/MiniMax-M3", reasoningEffort: "off" });
 
     assert.equal(server.requests[0].body.reasoning_effort, "off");
     assert.equal(server.requests[0].body.thinking, undefined);
@@ -322,6 +343,14 @@ test("Command Code exposes Off for models that advertise it and sends literal re
     assert.equal(server.requests[2].body.reasoning_effort, undefined);
     assert.equal(server.requests[3].body.reasoning_effort, undefined);
     assert.equal(server.requests[4].body.reasoning_effort, "off");
+
+    assert.deepEqual(server.requests[5].body.reasoning, { effort: "none" });
+    assert.equal(server.requests[5].body.reasoning_effort, undefined);
+    assert.equal(server.requests[5].body.thinking, undefined);
+    assert.deepEqual(server.requests[6].body.reasoning, { effort: "high", summary: "auto" });
+    assert.equal(server.requests[7].body.reasoning, undefined);
+    assert.equal(server.requests[8].body.reasoning, undefined);
+    assert.deepEqual(server.requests[9].body.reasoning, { effort: "none" });
   } finally {
     await server.close();
   }

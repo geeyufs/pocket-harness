@@ -174,7 +174,16 @@ export function isCompactionSizeFailure(error: unknown): boolean {
 
 export interface PendingSteerEntry {
   prompt: PromptContent;
+  expandedText?: string;
+  rewindEligible?: boolean;
   hookPromise?: Promise<HookOutcome>;
+  attachmentPrepPromise?: Promise<{
+    ok: true;
+    processed: import("./promptSetup.js").ProcessedPromptAttachments;
+  } | {
+    ok: false;
+    error: unknown;
+  }>;
   onConsumed?: () => void;
   shouldDeliver?: () => boolean;
 }
@@ -196,7 +205,7 @@ export interface ActiveTurnSteerState {
 export interface SteerSessionResult {
   accepted: boolean;
   rewinding: boolean;
-  reason?: "disabled" | "not_active" | "empty" | "unsupported_attachment";
+  reason?: "disabled" | "not_active" | "empty" | "unsupported_attachment" | "unsupported_command";
   error?: string;
 }
 

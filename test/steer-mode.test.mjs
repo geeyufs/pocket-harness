@@ -1105,3 +1105,122 @@ test("a steer accepted on the last allowed step (maxSteps=1) is reported as unpr
     tmp.cleanup();
   }
 });
+
+test("steer rejects built-in chat commands and resolves file-backed image attachments", async () => {
+  const tmp = makeTempDir("ph-steer-cmd-img-");
+  const requests = [];
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let finishFirst;
+  const waitFirst = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+
+  // Minimal valid 2x2 24-bit BMP (converted to JPEG by processPromptAttachments).
+  const bmpBytes = Buffer.from([
+    0x42, 0x4d, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+    0x28, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x13, 0x0b, 0x00, 0x00,
+    0x13, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0x00,
+    0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
+  ]);
+  const imgPath = path.join(tmp.dir, "dot.bmp");
+  fs.writeFileSync(imgPath, bmpBytes);
+
+  const mock = await startMockServer(async (req, res, body) => {
+    if (req.url?.endsWith("/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "test-model" }] }));
+      return;
+    }
+    requests.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    if (requests.length === 1) {
+      res.write(sseChunk({ content: "Starting..." }));
+      releaseFirst();
+      await waitFirst;
+      res.write(sseChunk({}, "stop"));
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    res.write(sseChunk({ content: "Saw the steered image." }));
+    res.write(sseChunk({}, "stop"));
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+
+  try {
+    const cfg = makeConfig(tmp.dir, mock.baseUrl, { steerMode: true, steerRewindStep: false });
+    const core = new HarnessCore(cfg, new SessionStore(tmp.dir));
+    const session = await core.newSession(tmp.dir);
+    session.supportsImages = true;
+    const host = makeHost();
+
+    const turn = core.prompt(session, { text: "Initial" }, host, new AbortController().signal);
+    await firstStarted;
+
+    const badCmd = core.steerSession(session, { text: "/undo" });
+    assert.equal(badCmd.accepted, false);
+    assert.equal(badCmd.reason, "unsupported_command");
+
+    const imgSteer = core.steerSession(session, {
+      text: "Check this image",
+      images: [{ data: "", mimeType: "image/bmp", sourcePath: imgPath }],
+    });
+    assert.equal(imgSteer.accepted, true);
+    finishFirst();
+
+    const stopReason = await turn;
+    assert.equal(stopReason, "end_turn");
+    assert.equal(requests.length, 2);
+    const secondUserMsg = requests[1].messages.at(-1);
+    assert.ok(Array.isArray(secondUserMsg.content));
+    const imgPart = secondUserMsg.content.find((part) => part.type === "image_url");
+    assert.ok(imgPart !== undefined, "expected resolved image_url part in steered request");
+    assert.ok(imgPart.image_url.url.startsWith("data:image/jpeg;base64,") && imgPart.image_url.url.length > 30);
+  } finally {
+    await mock.close();
+    tmp.cleanup();
+  }
+});
+
+test("CliHost.suspendIdlePrompt preserves draft across a wake-up turn and restores it afterward", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const rl = readline.createInterface({ input, output, terminal: true });
+  const host = new CliHost("test-model", true, { isTTY: true });
+  host.setReadline(rl);
+  try {
+    const userPromptPromise = host.readUserPrompt("› ");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    input.write("draft before wake");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const resume = await host.suspendIdlePrompt();
+    const stopSteer = new AbortController();
+    const steerPromise = host.readSteerPrompt(stopSteer.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    input.write(" + more");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    stopSteer.abort();
+    assert.equal(await steerPromise, undefined);
+
+    resume();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    input.write(" done\r");
+    assert.equal(await userPromptPromise, "draft before wake + more done");
+
+    // Queued prompt passed to resume() resolves readUserPrompt immediately before newer input.
+    const nextPromptPromise = host.readUserPrompt("› ");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const resumeQueued = await host.suspendIdlePrompt();
+    resumeQueued("queued from wake-up");
+    assert.equal(await nextPromptPromise, "queued from wake-up");
+  } finally {
+    rl.close();
+  }
+});

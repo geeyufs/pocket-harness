@@ -1508,3 +1508,273 @@ test("subagent_wait supports timeout_ms: 0 (unlimited until done) and rejects 1.
     removeDir(root);
   }
 });
+
+test("subagent_send and subagent_wait on the same subagent in one step serialize instead of returning stale output", async () => {
+  const root = tempDir();
+  let subId;
+  let waitAfterSendOutput = "";
+  let childTurnCount = 0;
+
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    const messages = body.messages ?? [];
+    const last = messages.at(-1);
+    const firstUser = messages.find((m) => m.role === "user")?.content ?? "";
+
+    if (firstUser === "First task") {
+      childTurnCount += 1;
+      if (childTurnCount === 1) {
+        sendSse(response, { content: "FIRST_RESULT_1" }, "stop");
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      sendSse(response, { content: "FOLLOWUP_RESULT_2" }, "stop");
+      return;
+    }
+
+    if (last.role === "user" && last.content === "Run sequential follow-up") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "p_start_sub",
+              type: "function",
+              function: {
+                name: "subagent",
+                arguments: JSON.stringify({ description: "Worker", prompt: "First task" }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "p_start_sub") {
+      subId = /subagent_id:\s*(\S+)/.exec(last.content)?.[1];
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "p_wait_1",
+              type: "function",
+              function: {
+                name: "subagent_wait",
+                arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "p_wait_1") {
+      // Emit subagent_send + subagent_wait for the SAME subagent in one tool batch.
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "p_send_2",
+              type: "function",
+              function: {
+                name: "subagent_send",
+                arguments: JSON.stringify({ subagent_id: subId, prompt: "Second task" }),
+              },
+            },
+            {
+              index: 1,
+              id: "p_wait_2",
+              type: "function",
+              function: {
+                name: "subagent_wait",
+                arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "p_wait_2") {
+      waitAfterSendOutput = last.content;
+      sendSse(response, { content: "Got follow-up result." }, "stop");
+      return;
+    }
+
+    sendSse(response, { content: "unexpected" }, "stop");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(root, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(server.address().port, root), store);
+    const session = await core.newSession(root);
+    const { host } = makeHost();
+
+    assert.equal(await core.prompt(session, { text: "Run sequential follow-up" }, host, new AbortController().signal), "end_turn");
+    assert.equal(childTurnCount, 2);
+    assert.match(waitAfterSendOutput, /FOLLOWUP_RESULT_2/);
+    assert.doesNotMatch(waitAfterSendOutput, /FIRST_RESULT_1/);
+  } finally {
+    server.close();
+    removeDir(root);
+  }
+});
+
+test("subagent_wait with timeout_ms 0 and subagent_cancel on the same subagent in one step do not deadlock", async () => {
+  const root = tempDir();
+  let subId;
+  let cancelOutput = "";
+
+  const server = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    const messages = body.messages ?? [];
+    const last = messages.at(-1);
+    const firstUser = messages.find((m) => m.role === "user")?.content ?? "";
+
+    if (firstUser === "Hold forever") {
+      // Stay open until aborted.
+      await new Promise((resolve) => {
+        request.on("close", resolve);
+        setTimeout(resolve, 5000);
+      });
+      if (!response.writableEnded) sendSse(response, { content: "late" }, "stop");
+      return;
+    }
+
+    if (last.role === "user" && last.content === "Wait and cancel") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "p_wc_start",
+              type: "function",
+              function: {
+                name: "subagent",
+                arguments: JSON.stringify({ description: "Slow worker", prompt: "Hold forever" }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "p_wc_start") {
+      subId = /subagent_id:\s*(\S+)/.exec(last.content)?.[1];
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "p_wc_wait",
+              type: "function",
+              function: {
+                name: "subagent_wait",
+                arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 0 }),
+              },
+            },
+            {
+              index: 1,
+              id: "p_wc_cancel",
+              type: "function",
+              function: {
+                name: "subagent_cancel",
+                arguments: JSON.stringify({ subagent_id: subId }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "p_wc_cancel") {
+      cancelOutput = last.content;
+      sendSse(response, { content: "Cancelled cleanly." }, "stop");
+      return;
+    }
+
+    sendSse(response, { content: "unexpected" }, "stop");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(root, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(server.address().port, root), store);
+    const session = await core.newSession(root);
+    const { host } = makeHost();
+
+    assert.equal(await core.prompt(session, { text: "Wait and cancel" }, host, new AbortController().signal), "end_turn");
+    assert.match(cancelOutput, /Cancelled subagent/i);
+  } finally {
+    server.close();
+    removeDir(root);
+  }
+});
+
+test("steerSession with rejectAtMaxSteps rejects on the final step so subagent wake-ups start a fresh turn", async () => {
+  const root = tempDir();
+  let releaseFirst;
+  const firstStarted = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let finishFirst;
+  const waitFirst = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // drain body
+    }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write(
+      `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "Last step" }, finish_reason: null }] })}\n\n`,
+    );
+    releaseFirst();
+    await waitFirst;
+    response.write(
+      `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+    );
+    response.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const store = new SessionStore(root, { snapshotFsync: false });
+    const core = new HarnessCore(makeConfig(server.address().port, root, { maxSteps: 1 }), store);
+    const session = await core.newSession(root);
+    const { host } = makeHost();
+
+    const turn = core.prompt(session, { text: "Single step" }, host, new AbortController().signal);
+    await firstStarted;
+    const rejected = core.steerSession(
+      session,
+      { text: "Subagent question", origin: "tool" },
+      { force: true, noRewind: true, rejectAtMaxSteps: true },
+    );
+    assert.equal(rejected.accepted, false);
+    assert.equal(rejected.reason, "not_active");
+    finishFirst();
+    assert.equal(await turn, "end_turn");
+  } finally {
+    server.close();
+    removeDir(root);
+  }
+});

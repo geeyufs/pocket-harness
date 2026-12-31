@@ -290,7 +290,7 @@ export class HarnessCore {
   steerSession(
     session: AgentSession,
     prompt: PromptContent,
-    options?: { force?: boolean; noRewind?: boolean },
+    options?: { force?: boolean; noRewind?: boolean; rejectAtMaxSteps?: boolean },
   ): SteerSessionResult {
     return this.rt.promptRunner.steer(session, prompt, options);
   }

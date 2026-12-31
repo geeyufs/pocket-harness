@@ -327,7 +327,12 @@ export class PromptToolBatchManager {
     // Reserve images as parallel calls finish, before any of them can emit
     // or persist their results, so their combined size obeys the quota.
     const reservedToolImages: ToolAttachment[] = [];
-    const batches: Array<{ kind: ToolBatchKind; calls: LlmToolCall[]; editPaths?: Set<string> }> = [];
+    const batches: Array<{
+      kind: ToolBatchKind;
+      calls: LlmToolCall[];
+      editPaths?: Set<string>;
+      subagentTargets?: Array<{ id?: string; mutates?: boolean }>;
+    }> = [];
     const { enabled, max } = recycleBinFileSettings(this.rt, session);
     for (const call of toolCalls) {
       const info = toolBatchInfo(session, call, stepBindings, enabled && max !== undefined);
@@ -342,8 +347,18 @@ export class PromptToolBatchManager {
         previous.calls.push(call);
         for (const target of info.editPaths) previous.editPaths.add(target);
       } else if (
+        info.kind === "subagent" &&
+        previous?.kind === "subagent"
+      ) {
+        previous.calls.push(call);
+        (previous.subagentTargets ??= []).push({
+          ...(info.subagentId === undefined ? {} : { id: info.subagentId }),
+          ...(info.subagentMutates === true ? { mutates: true } : {}),
+        });
+      } else if (
         info.kind !== "sequential" &&
         info.kind !== "edit" &&
+        info.kind !== "subagent" &&
         previous?.kind === info.kind
       ) {
         previous.calls.push(call);
@@ -352,6 +367,16 @@ export class PromptToolBatchManager {
           kind: info.kind,
           calls: [call],
           ...(info.editPaths === undefined ? {} : { editPaths: new Set(info.editPaths) }),
+          ...(info.kind === "subagent"
+            ? {
+                subagentTargets: [
+                  {
+                    ...(info.subagentId === undefined ? {} : { id: info.subagentId }),
+                    ...(info.subagentMutates === true ? { mutates: true } : {}),
+                  },
+                ],
+              }
+            : {}),
         });
       }
     }
@@ -470,58 +495,158 @@ export class PromptToolBatchManager {
           }, Math.max(0, readCheckpointDue - performance.now()));
         };
         try {
-          let nextSlot = 0;
-          const workerCount = Math.min(MAX_PARALLEL_TOOL_CALLS, batch.calls.length);
+          // For subagent batches, serialize conflicting operations targeting the same subagent_id
+          // using a ready-queue so blocked slots never occupy worker capacity, and never let a
+          // subagent_cancel get stuck behind an unbounded subagent_wait on the same subagent_id.
+          const slotDeps: number[][] = Array.from({ length: batch.calls.length }, () => []);
+          if (batch.kind === "subagent" && batch.subagentTargets !== undefined) {
+            const lastCancelIndexBySubagent = new Map<string, number>();
+            for (let i = 0; i < batch.calls.length; i++) {
+              const target = batch.subagentTargets[i];
+              if (target?.id !== undefined && batch.calls[i]!.name === "subagent_cancel") {
+                lastCancelIndexBySubagent.set(target.id, i);
+              }
+            }
+            const lastAnyBySubagent = new Map<string, number[]>();
+            const lastMutatingBySubagent = new Map<string, number>();
+            for (let i = 0; i < batch.calls.length; i++) {
+              const target = batch.subagentTargets[i];
+              const callName = batch.calls[i]!.name;
+              if (target?.id !== undefined) {
+                if (target.mutates === true) {
+                  const prior = lastAnyBySubagent.get(target.id);
+                  const hasLaterCancel = (lastCancelIndexBySubagent.get(target.id) ?? -1) > i;
+                  if (prior !== undefined) {
+                    for (const depIndex of prior) {
+                      if (hasLaterCancel && batch.calls[depIndex]!.name === "subagent_wait") continue;
+                      slotDeps[i]!.push(depIndex);
+                    }
+                  }
+                  lastMutatingBySubagent.set(target.id, i);
+                  lastAnyBySubagent.set(target.id, [i]);
+                } else {
+                  const priorMut = lastMutatingBySubagent.get(target.id);
+                  if (priorMut !== undefined) {
+                    slotDeps[i]!.push(priorMut);
+                  }
+                  const existing = lastAnyBySubagent.get(target.id);
+                  if (existing === undefined) lastAnyBySubagent.set(target.id, [i]);
+                  else existing.push(i);
+                }
+              }
+            }
+          }
+          const remainingDeps = slotDeps.map((deps) => deps.length);
+          const dependents: number[][] = Array.from({ length: batch.calls.length }, () => []);
+          for (let i = 0; i < slotDeps.length; i++) {
+            for (const dep of slotDeps[i]!) dependents[dep]!.push(i);
+          }
+          const readyQueue: number[] = [];
+          for (let i = 0; i < remainingDeps.length; i++) {
+            if (remainingDeps[i] === 0) readyQueue.push(i);
+          }
+          if (batch.kind === "subagent") {
+            readyQueue.sort((a, b) => {
+              const aWait = batch.calls[a]!.name === "subagent_wait" ? 1 : 0;
+              const bWait = batch.calls[b]!.name === "subagent_wait" ? 1 : 0;
+              return aWait - bWait || a - b;
+            });
+          }
+          let completedSlots = 0;
+          let activeOrdinary = 0;
+          let batchWorkerError = false;
+          const queueWaiters: Array<() => void> = [];
+          const wakeQueueWaiters = () => {
+            const waiters = queueWaiters.splice(0);
+            for (const wake of waiters) wake();
+          };
+          const cancelCallCount =
+            batch.kind === "subagent"
+              ? batch.calls.filter((call) => call.name === "subagent_cancel").length
+              : 0;
+          const workerCount = Math.min(batch.calls.length, MAX_PARALLEL_TOOL_CALLS + cancelCallCount);
+          const pickNextSlot = (): number | undefined => {
+            if (readyQueue.length === 0) return undefined;
+            if (batch.kind === "subagent") {
+              const cancelIndex = readyQueue.findIndex((slotIndex) => batch.calls[slotIndex]!.name === "subagent_cancel");
+              if (cancelIndex !== -1) {
+                return readyQueue.splice(cancelIndex, 1)[0];
+              }
+            }
+            if (activeOrdinary >= MAX_PARALLEL_TOOL_CALLS) return undefined;
+            return readyQueue.shift();
+          };
           const workers = Array.from({ length: workerCount }, async () => {
             while (true) {
-              const slot = nextSlot++;
-              if (slot >= batch.calls.length) return;
-              if (batchController.signal.aborted) {
-                outcomes[slot] = {
-                  output: "Error: Cancelled by the user before this tool ran.",
-                  images: [],
-                  cancelled: true,
-                };
-                continue;
+              let slot = pickNextSlot();
+              while (slot === undefined) {
+                if (completedSlots >= batch.calls.length || batchWorkerError) return;
+                await new Promise<void>((resolve) => {
+                  queueWaiters.push(resolve);
+                });
+                slot = pickNextSlot();
               }
-              const call = batch.calls[slot]!;
-              const outcome = await executeOneToolCall(call, batchController.signal);
-              enrichOutcome(call, outcome);
-              outcomes[slot] = outcome;
-              if (outcome.cancelled) {
-                batchController.abort();
-              }
-              // Checkpoint completed calls even while an earlier call is waiting for approval.
-              const nextSaved = savedSlots.findIndex((savedSlot) => savedSlot > slot);
-              const offset = nextSaved === -1 ? savedSlots.length : nextSaved;
-              savedSlots.splice(offset, 0, slot);
-              session.messages.length = batchMessageStart;
-              for (const savedSlot of savedSlots) session.messages.push(toolOutcomeMessage(batch.calls[savedSlot]!, outcomes[savedSlot]!));
-              const checkpointInstructions = instructionMessage([
-                ...returnedInstructions,
-                ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredInstructions ?? []),
-              ]);
-              if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
-              const checkpointSkills = skillDiscoveryMessage([
-                ...returnedSkills,
-                ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredSkills ?? []),
-              ]);
-              if (checkpointSkills !== undefined) session.messages.push(checkpointSkills);
-              const checkpointImages = imageMessage([
-                ...returnedImages,
-                ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
-              ]);
-              if (checkpointImages !== undefined) session.messages.push(checkpointImages);
-              if (batch.kind === "read") {
-                readCheckpointDue ??= performance.now() + READ_TOOL_CHECKPOINT_WINDOW_MS;
-                scheduleReadCheckpoint();
-                continue;
-              }
+              const isCancel = batch.kind === "subagent" && batch.calls[slot]!.name === "subagent_cancel";
+              if (!isCancel) activeOrdinary += 1;
               try {
-                await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
+                if (batchController.signal.aborted) {
+                  outcomes[slot] = {
+                    output: "Error: Cancelled by the user before this tool ran.",
+                    images: [],
+                    cancelled: true,
+                  };
+                  continue;
+                }
+                const call = batch.calls[slot]!;
+                const outcome = await executeOneToolCall(call, batchController.signal);
+                enrichOutcome(call, outcome);
+                outcomes[slot] = outcome;
+                if (outcome.cancelled) {
+                  batchController.abort();
+                }
+                // Checkpoint completed calls even while an earlier call is waiting for approval.
+                const nextSaved = savedSlots.findIndex((savedSlot) => savedSlot > slot);
+                const offset = nextSaved === -1 ? savedSlots.length : nextSaved;
+                savedSlots.splice(offset, 0, slot);
+                session.messages.length = batchMessageStart;
+                for (const savedSlot of savedSlots) session.messages.push(toolOutcomeMessage(batch.calls[savedSlot]!, outcomes[savedSlot]!));
+                const checkpointInstructions = instructionMessage([
+                  ...returnedInstructions,
+                  ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredInstructions ?? []),
+                ]);
+                if (checkpointInstructions !== undefined) session.messages.push(checkpointInstructions);
+                const checkpointSkills = skillDiscoveryMessage([
+                  ...returnedSkills,
+                  ...savedSlots.flatMap((savedSlot) => outcomes[savedSlot]!.discoveredSkills ?? []),
+                ]);
+                if (checkpointSkills !== undefined) session.messages.push(checkpointSkills);
+                const checkpointImages = imageMessage([
+                  ...returnedImages,
+                  ...savedSlots.map((savedSlot) => ({ toolName: batch.calls[savedSlot]!.name, images: outcomes[savedSlot]!.images })),
+                ]);
+                if (checkpointImages !== undefined) session.messages.push(checkpointImages);
+                if (batch.kind === "read") {
+                  readCheckpointDue ??= performance.now() + READ_TOOL_CHECKPOINT_WINDOW_MS;
+                  scheduleReadCheckpoint();
+                  continue;
+                }
+                try {
+                  await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
+                } catch (error) {
+                  batchController.abort();
+                  throw error;
+                }
               } catch (error) {
-                batchController.abort();
+                batchWorkerError = true;
                 throw error;
+              } finally {
+                if (!isCancel) activeOrdinary = Math.max(0, activeOrdinary - 1);
+                completedSlots += 1;
+                for (const depSlot of dependents[slot]!) {
+                  remainingDeps[depSlot] = Math.max(0, remainingDeps[depSlot]! - 1);
+                  if (remainingDeps[depSlot] === 0) readyQueue.push(depSlot);
+                }
+                wakeQueueWaiters();
               }
             }
           });

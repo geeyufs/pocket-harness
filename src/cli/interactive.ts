@@ -339,13 +339,24 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
   let activeController: AbortController | undefined;
   let activeTurnPromise: Promise<void> | undefined;
 
+  const CLI_ONLY_COMMANDS = /^\/(exit|quit|help|clear|resume|title|model|usage|sessions|image|images|clear-images|tree)(?:\s|$)/u;
+  const matchCliOnlyCommand = (text: string): string | undefined => {
+    const match = CLI_ONLY_COMMANDS.exec(text.trim());
+    return match === null ? undefined : `/${match[1]}`;
+  };
+  let queuedNextPrompt: string | undefined;
+
   const attachSubagentWake = (target: typeof session) => {
     target.onSubagentWake = async (wakeSession, wakePrompt) => {
       if (wakeSession !== session || wakeSession.deleted === true || wakeSession.backgroundWorkCancelled === true) {
         return "cancelled";
       }
       if (activeController !== undefined || activeTurnPromise !== undefined) {
-        const steered = core.steerSession(wakeSession, wakePrompt, { force: true, noRewind: true });
+        const steered = core.steerSession(wakeSession, wakePrompt, {
+          force: true,
+          noRewind: true,
+          rejectAtMaxSteps: true,
+        });
         if (steered.accepted) return "delivered";
         await activeTurnPromise?.catch(() => {});
         return "retry";
@@ -356,17 +367,61 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       let wakeOutcome: "delivered" | "cancelled" = "cancelled";
       let runWake!: Promise<void>;
       runWake = (async () => {
+        const resumeIdlePrompt = await host.suspendIdlePrompt();
+        const steerStopController = new AbortController();
+        let steerLoop: Promise<void> | undefined;
+        let wakeQueuedNextPrompt: string | undefined;
         host.startTurn();
         try {
           const sessionCfg = wakeSession.config ?? core.config;
           host.setLogging(sessionCfg.sessionsLog, sessionCfg.dataDir);
-          const stopReason = await core.prompt(wakeSession, wakePrompt, host, wakeController.signal);
+          steerLoop =
+            process.stdin.isTTY === true && sessionCfg.steerMode !== false
+              ? (async () => {
+                  while (!steerStopController.signal.aborted) {
+                    const steerLine = await host.readSteerPrompt(steerStopController.signal);
+                    if (steerLine === undefined || steerStopController.signal.aborted) break;
+                    const steerText = steerLine.trim();
+                    if (steerText.length === 0) continue;
+                    const cliCmd = matchCliOnlyCommand(steerText);
+                    if (cliCmd !== undefined) {
+                      process.stderr.write(
+                        `\n  [steer] Command "${cliCmd}" cannot be used while a turn is running. Wait for the turn to finish or cancel it first.\n`,
+                      );
+                      continue;
+                    }
+                    const steered = core.steerSession(wakeSession, { text: steerText });
+                    if (steered.accepted) {
+                      process.stderr.write(
+                        steered.rewinding
+                          ? "\n  [steer] Rewinding current step with your message...\n"
+                          : "\n  [steer] Queued for next step.\n",
+                      );
+                    } else if (steered.reason === "not_active") {
+                      wakeQueuedNextPrompt =
+                        wakeQueuedNextPrompt === undefined ? steerText : `${wakeQueuedNextPrompt}\n${steerText}`;
+                      process.stderr.write("\n  [steer] Turn finishing; queued as your next message.\n");
+                    } else if (steered.error !== undefined) {
+                      process.stderr.write(`\n  [steer] ${steered.error}\n`);
+                    }
+                  }
+                })()
+              : undefined;
+          let stopReason: import("../types.js").StopReason;
+          try {
+            stopReason = await core.prompt(wakeSession, wakePrompt, host, wakeController.signal);
+          } finally {
+            steerStopController.abort();
+            if (steerLoop !== undefined) await steerLoop;
+          }
           wakeOutcome = stopReason === "cancelled" ? "cancelled" : "delivered";
           host.endTurn(wakeSession.tokenUsage);
           if (stopReason !== "end_turn") {
             process.stderr.write(`[stopped: ${stopReason}]\n`);
           }
         } catch (error) {
+          steerStopController.abort();
+          if (steerLoop !== undefined) await steerLoop.catch(() => {});
           host.endTurn(wakeSession.tokenUsage);
           process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
         } finally {
@@ -375,6 +430,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
           }
           if (activeController === wakeController) activeController = undefined;
           if (activeTurnPromise === runWake) activeTurnPromise = undefined;
+          resumeIdlePrompt(wakeQueuedNextPrompt);
         }
       })();
       activeTurnPromise = runWake;
@@ -423,8 +479,6 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       `${options.resume === undefined ? "Session" : "Resumed session"}: ${session.id}\n` +
       `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /recycle-bin, /branch [title], /tree, /exit.\n`,
   );
-
-  let queuedNextPrompt: string | undefined;
 
   try {
     while (true) {
@@ -503,6 +557,12 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         const title = trimmed.slice("/branch".length).trim();
         const branch = await core.branchSessionAsync(session, title);
         core.cancelBackgroundWork(session);
+        if (activeTurnPromise !== undefined) {
+          activeController?.abort();
+          await activeTurnPromise.catch(() => {});
+        }
+        host.clearQueuedUserPrompts();
+        queuedNextPrompt = undefined;
         await applyCatalogMetadata(core, branch, runtime);
         session = branch;
         attachSubagentWake(session);
@@ -583,8 +643,21 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
           continue;
         }
         try {
+          if (sessionId === session.id) {
+            core.cancelBackgroundWork(session);
+            if (activeTurnPromise !== undefined) {
+              activeController?.abort();
+              await activeTurnPromise.catch(() => {});
+            }
+          }
           const resumed = await loadSessionForCli(core, sessionId, options.cwd, false, core.config.fullAccess === true);
           core.cancelBackgroundWork(session);
+          if (activeTurnPromise !== undefined) {
+            activeController?.abort();
+            await activeTurnPromise.catch(() => {});
+          }
+          host.clearQueuedUserPrompts();
+          queuedNextPrompt = undefined;
           await applyCatalogMetadata(core, resumed, runtime);
           session = resumed;
           attachSubagentWake(session);
@@ -595,8 +668,15 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         continue;
       }
       if (trimmed === "/clear") {
-        const fresh = await core.newSession(session.cwd);
-        core.cancelBackgroundWork(session);
+        const previous = session;
+        core.cancelBackgroundWork(previous);
+        if (activeTurnPromise !== undefined) {
+          activeController?.abort();
+          await activeTurnPromise.catch(() => {});
+        }
+        host.clearQueuedUserPrompts();
+        queuedNextPrompt = undefined;
+        const fresh = await core.newSession(previous.cwd);
         await applyCatalogMetadata(core, fresh, runtime);
         session = fresh;
         attachSubagentWake(session);
@@ -637,6 +717,13 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
                   if (steerLine === undefined || steerStopController.signal.aborted) break;
                   const steerText = steerLine.trim();
                   if (steerText.length === 0) continue;
+                  const cliCmd = matchCliOnlyCommand(steerText);
+                  if (cliCmd !== undefined) {
+                    process.stderr.write(
+                      `\n  [steer] Command "${cliCmd}" cannot be used while a turn is running. Wait for the turn to finish or cancel it first.\n`,
+                    );
+                    continue;
+                  }
                   const steered = core.steerSession(session, { text: steerText });
                   if (steered.accepted) {
                     process.stderr.write(

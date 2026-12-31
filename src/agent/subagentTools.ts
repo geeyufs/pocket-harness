@@ -447,7 +447,11 @@ export class SubagentToolsManager {
           throwIfAborted(signal);
           if (Boolean(session.deleted)) throw abortError();
         }
-        if (entry.runPromise !== undefined || this.rt.runningSubagentIds.has(entry.id)) {
+        if (
+          (entry as ManagedSubagent).status === "running" ||
+          entry.runPromise !== undefined ||
+          this.rt.runningSubagentIds.has(entry.id)
+        ) {
           return {
             output: `Error: Subagent ${subagentId} is currently busy and could not accept the message. Check subagent_status and try again.`,
             status: "failed",

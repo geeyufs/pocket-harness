@@ -21,6 +21,9 @@ export class CliHost implements AgentHost {
   private pendingSerializedPrompts = 0;
   private idlePromptController: AbortController | undefined;
   private idlePromptDone: Promise<void> | undefined;
+  private idlePromptSuspended = 0;
+  private idlePromptResumeResolvers: Array<() => void> = [];
+  private queuedUserPrompts: string[] = [];
   private savedIdleDraft = "";
   private savedIdleCursor = 0;
 
@@ -103,10 +106,56 @@ export class CliHost implements AgentHost {
     }
   }
 
+  /**
+   * Suspend the idle user prompt (e.g. while a background subagent wake-up turn runs),
+   * preserving any in-progress draft and returning a callback to resume it.
+   */
+  async suspendIdlePrompt(): Promise<(queuedPrompt?: string) => void> {
+    this.idlePromptSuspended += 1;
+    let resumed = false;
+    const resume = (queuedPrompt?: string) => {
+      if (resumed) return;
+      resumed = true;
+      if (queuedPrompt !== undefined && queuedPrompt.length > 0) {
+        this.queuedUserPrompts.push(queuedPrompt);
+      }
+      this.idlePromptSuspended = Math.max(0, this.idlePromptSuspended - 1);
+      if (this.idlePromptSuspended === 0 && this.idlePromptResumeResolvers.length > 0) {
+        const resolvers = this.idlePromptResumeResolvers.splice(0);
+        for (const resolve of resolvers) resolve();
+      }
+    };
+    if (this.idlePromptController !== undefined) {
+      const waitForIdle = this.idlePromptDone;
+      const currentLine = this.rl?.line ?? "";
+      if (currentLine.length > 0) {
+        this.savedIdleDraft = currentLine;
+        this.savedIdleCursor = this.rl?.cursor ?? currentLine.length;
+      }
+      this.idlePromptController.abort();
+      process.stderr.write("\n");
+      await waitForIdle;
+    }
+    return resume;
+  }
+
+  clearQueuedUserPrompts(): void {
+    this.queuedUserPrompts.length = 0;
+  }
+
   async readUserPrompt(promptText: string): Promise<string> {
     while (true) {
-      while (this.pendingSerializedPrompts > 0) {
-        await this.promptQueue;
+      while (this.pendingSerializedPrompts > 0 || this.idlePromptSuspended > 0) {
+        if (this.pendingSerializedPrompts > 0) {
+          await this.promptQueue;
+        } else if (this.idlePromptSuspended > 0) {
+          await new Promise<void>((resolve) => {
+            this.idlePromptResumeResolvers.push(resolve);
+          });
+        }
+      }
+      if (this.queuedUserPrompts.length > 0) {
+        return this.queuedUserPrompts.shift()!;
       }
       const rl = this.rl;
       if (rl === undefined) {
@@ -145,7 +194,18 @@ export class CliHost implements AgentHost {
   async readSteerPrompt(stopSignal: AbortSignal): Promise<string | undefined> {
     while (!stopSignal.aborted) {
       while (this.pendingSerializedPrompts > 0) {
-        await this.promptQueue;
+        let onStopQueue: (() => void) | undefined;
+        const stopWait = new Promise<void>((resolve) => {
+          onStopQueue = resolve;
+          stopSignal.addEventListener("abort", onStopQueue, { once: true });
+        });
+        try {
+          await Promise.race([this.promptQueue, stopWait]);
+        } finally {
+          if (onStopQueue !== undefined) {
+            stopSignal.removeEventListener("abort", onStopQueue);
+          }
+        }
         if (stopSignal.aborted) return undefined;
       }
       const rl = this.rl;

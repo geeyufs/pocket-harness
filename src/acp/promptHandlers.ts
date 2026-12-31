@@ -176,6 +176,12 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           });
         }
         const steerContent = promptToContent(prompt, activeCfg.apiStyle);
+        if (ctx.clientIsLegacyT3) {
+          const request = prompt.find(
+            (block) => block.type === "text" && block.text.trimStart().startsWith("<t3_code_instructions>"),
+          );
+          if (request?.type === "text") steerContent.wrappedRequestText = request.text;
+        }
         const steered = core.steerSession(existingActive.session, steerContent);
         if (!steered.accepted) {
           if (steered.reason === "empty") {
@@ -183,6 +189,9 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           }
           if (steered.reason === "unsupported_attachment") {
             throw acp.RequestError.invalidParams({ prompt }, steered.error ?? "Unsupported attachment.");
+          }
+          if (steered.reason === "unsupported_command") {
+            throw acp.RequestError.invalidParams({ prompt }, steered.error ?? "Command cannot be used while a turn is running.");
           }
           throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
             sessionId,
@@ -400,7 +409,11 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             if (targetSession.deleted === true || targetSession.backgroundWorkCancelled === true) return "cancelled";
             const currentActive = activePrompts.get(sessionId);
             if (currentActive !== undefined) {
-              const steered = core.steerSession(targetSession, wakePrompt, { force: true, noRewind: true });
+              const steered = core.steerSession(targetSession, wakePrompt, {
+                force: true,
+                noRewind: true,
+                rejectAtMaxSteps: true,
+              });
               if (steered.accepted) return "delivered";
               await currentActive.turnDone?.catch(() => {});
               return "retry";
@@ -410,6 +423,19 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
             }
             const wakeController = new AbortController();
             targetSession.autoWakeController = wakeController;
+            let wakePromptActive = true;
+            let wakeSegmentUsage: TokenUsage | undefined;
+            let wakeSteeredByUser = false;
+            const recordWakeUsage = (usage: TokenUsage): void => {
+              if (!wakePromptActive) return;
+              if (usage.inputTokens === undefined || usage.outputTokens === undefined) return;
+              wakeSegmentUsage = addTokenUsage(wakeSegmentUsage, usage);
+            };
+            const takeWakeSegmentUsage = (): ReturnType<typeof toPromptResponseUsage> => {
+              const snapshot = toPromptResponseUsage(wakeSegmentUsage);
+              wakeSegmentUsage = undefined;
+              return snapshot;
+            };
             const wakeHost = makeAcpHost(context.client, sessionId, targetSession.config ?? config, {
               supportsCompaction: ctx.clientSupportsCompaction,
               supportsElicitationForm: ctx.clientSupportsElicitationForm,
@@ -421,22 +447,63 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
               supportsMcpAttribution: mcpActiveSessions.has(sessionId),
               supportsTokenUsage: ctx.clientSupportsTokenUsage,
               cursorDelivery: cursorDeliveryFor(sessionId),
+              onTurnUsage: recordWakeUsage,
             }, targetSession);
+            wakeHost.sessionTitleChanged = (title) => notifyDuringPrompt(context.client, targetSession, {
+              sessionUpdate: "session_info_update",
+              title,
+            });
             const wakeEntry: ActivePrompt = {
               controller: wakeController,
               session: targetSession,
               host: wakeHost,
-              recordTurnUsage: () => {},
+              recordTurnUsage: recordWakeUsage,
+              takeSegmentUsage: takeWakeSegmentUsage,
+              supersededBySteer: () => {
+                wakeSteeredByUser = true;
+                takeWakeSegmentUsage();
+              },
             };
-            const wakeDone = (async (): Promise<{ stopReason: import("../types.js").StopReason }> => {
+            const wakeDone = (async (): Promise<{
+              stopReason: import("../types.js").StopReason;
+              usage?: ReturnType<typeof toPromptResponseUsage>;
+            }> => {
               try {
+                await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
                 const stopReason = await core.prompt(targetSession, wakePrompt, wakeHost, wakeController.signal);
                 await wakeHost.flushLiveDeltas();
-                return { stopReason };
-              } catch {
+                wakePromptActive = false;
+                if (stopReason === "end_turn" && !wakeController.signal.aborted) {
+                  await core.publishEndCursor(targetSession, wakeHost);
+                  publishSuggestions(targetSession, context.client);
+                }
+                const titleDeadline = stopReason === "cancelled"
+                  ? AbortSignal.abort()
+                  : AbortSignal.any([wakeController.signal, AbortSignal.timeout(TITLE_UPDATE_GRACE_MS)]);
+                await core.waitForSessionTitle(targetSession, titleDeadline);
+                const usage = takeWakeSegmentUsage();
+                return { stopReason, ...(usage === undefined ? {} : { usage }) };
+              } catch (error) {
+                wakePromptActive = false;
+                await core.waitForSessionTitle(targetSession, AbortSignal.abort());
                 await wakeHost.flushLiveDeltas().catch(() => {});
+                if (wakeController.signal.aborted && !(error instanceof acp.RequestError)) {
+                  const usage = takeWakeSegmentUsage();
+                  return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
+                }
+                if (wakeSteeredByUser) {
+                  throw toInternalError(error);
+                }
+                await notifyDuringPrompt(context.client, targetSession, {
+                  sessionUpdate: "notice",
+                  severity: "error",
+                  title: "Subagent wake-up failed",
+                  description: errorMessage(error),
+                }).catch(() => {});
                 return { stopReason: "cancelled" as const };
               } finally {
+                wakePromptActive = false;
+                wakeHost.reportCommunicationTiming();
                 if (targetSession.autoWakeController === wakeController) {
                   targetSession.autoWakeController = undefined;
                 }
@@ -446,10 +513,15 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
                 }
               }
             })();
+            void wakeDone.catch(() => {});
             wakeEntry.turnDone = wakeDone;
             activePrompts.set(sessionId, wakeEntry);
-            const result = await wakeDone;
-            return result.stopReason === "cancelled" ? "cancelled" : "delivered";
+            try {
+              const result = await wakeDone;
+              return result.stopReason === "cancelled" ? "cancelled" : "delivered";
+            } catch {
+              return "cancelled";
+            }
           };
           if (ctx.clientIsLegacyT3) {
             const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");

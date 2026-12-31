@@ -19,6 +19,135 @@ import type { AgentRuntime } from "./runtime.js";
 import { titleInput, type SessionTitleInput } from "./sessionTitles.js";
 import { type AgentSession, CancelledWithOutputError, errorMessage, HarnessError, type HookOutcome, MAX_CHECKPOINTS } from "./types.js";
 
+export type ProcessedPromptImage =
+  | { kind: "image"; data: string; mimeType: string; note?: string }
+  | { kind: "handoff"; text: string };
+
+export interface ProcessedPromptAttachments {
+  processedPromptImages: ProcessedPromptImage[];
+  compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
+  createdTempFiles: string[];
+  capacityParts: WireContentPart[];
+}
+
+const UNSUPPORTED_STEER_COMMANDS = /^\/(undo|redo|branch|compact|config|efficient-mode|operator-mode|yap-mode)(?:\s|$)/u;
+
+export function matchUnsupportedSteerCommand(prompt: PromptContent): string | undefined {
+  if (prompt.origin === "tool") return undefined;
+  if (matchRecycleBinCommand(prompt) !== null) return "/recycle-bin";
+  if (matchRestoreGitCommand(prompt) !== null) return "/restore-git";
+  const hasAttachments =
+    (prompt.images?.length ?? 0) > 0 || (prompt.parts ?? []).some((part) => part.type !== "text");
+  if (hasAttachments) return undefined;
+  const raw = userRequest(prompt.wrappedRequestText ?? prompt.text).trim();
+  const match = UNSUPPORTED_STEER_COMMANDS.exec(raw);
+  if (match !== null) return `/${match[1]}`;
+  return undefined;
+}
+
+export async function processPromptAttachments(
+  rt: AgentRuntime,
+  session: AgentSession,
+  prompt: PromptContent,
+  signal: AbortSignal,
+): Promise<ProcessedPromptAttachments> {
+  const promptImages = prompt.images ?? [];
+  const createdTempFiles: string[] = [];
+  let processedPromptImages: ProcessedPromptImage[] = [];
+  let compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
+  const tempDir = rt.store.tempImageDirectory(session.id);
+
+  const processPromptImage = async (image: WireImage): Promise<ProcessedPromptImage> => {
+    const sourcePath = image.data.length === 0 ? image.sourcePath : undefined;
+    let bytes = base64DecodedBytes(image.data);
+    let buffer: Buffer | undefined;
+    if (sourcePath !== undefined) {
+      const read = await readBoundedFileBuffer(sourcePath, MAX_READ_RAW_IMAGE_BYTES, signal);
+      if (read.kind === "ok") {
+        buffer = read.buffer;
+        bytes = buffer.length;
+      } else {
+        bytes = Math.max(read.bytesRead, image.rawBytes ?? 0);
+      }
+    } else if (bytes <= MAX_READ_RAW_IMAGE_BYTES) {
+      buffer = Buffer.from(image.data, "base64");
+    }
+    const mimeType =
+      (buffer === undefined
+        ? undefined
+        : detectImageMimeType(buffer.subarray(0, requiredImageHeaderBytes(buffer)))) ?? image.mimeType;
+    if (buffer === undefined) {
+      return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
+    }
+    if (isCompressibleImageMime(mimeType)) {
+      const compressed = await compressImageBufferAsync(buffer, mimeType, { forceConvert: true, signal });
+      if (compressed.converted && compressed.rawBytes <= MAX_READ_IMAGE_BYTES) {
+        return {
+          kind: "image",
+          data: compressed.data,
+          mimeType: compressed.mimeType,
+          note: compressed.note,
+        };
+      }
+      if (compressed.converted || compressed.exceedsResolutionLimit) {
+        return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
+      }
+    }
+
+    let filePath: string;
+    if (sourcePath !== undefined) {
+      const linked = await linkOrAllowExternalImageFile(tempDir, sourcePath, mimeType, session.workspace, signal);
+      if (linked.createdTempFile !== undefined) createdTempFiles.push(linked.createdTempFile);
+      filePath = linked.filePath;
+    } else {
+      filePath = await saveTempSessionImage(tempDir, buffer, mimeType, session.workspace, signal);
+      createdTempFiles.push(filePath);
+    }
+    return { kind: "handoff", text: formatImageHandoffNote(filePath, mimeType, bytes) };
+  };
+
+  try {
+    if (prompt.parts !== undefined && prompt.parts.length > 0) {
+      const settled = await Promise.allSettled(
+        prompt.parts.map(async (part) => {
+          if (part.type !== "image") return { part };
+          const processed = await processPromptImage(part);
+          if (processed.kind === "handoff") {
+            return { part: { type: "text" as const, text: processed.text }, isHandoff: true as const };
+          }
+          return {
+            part: { type: "image" as const, data: processed.data, mimeType: processed.mimeType },
+            note: processed.note,
+          };
+        }),
+      );
+      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
+      if (firstRejected !== undefined) throw firstRejected.reason;
+      compressedPromptParts = settled.map(
+        (item) => (item as PromiseFulfilledResult<{ part: WireContentPart; note?: string; isHandoff?: true }>).value,
+      );
+    } else if (promptImages.length > 0) {
+      const settled = await Promise.allSettled(promptImages.map(processPromptImage));
+      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
+      if (firstRejected !== undefined) throw firstRejected.reason;
+      processedPromptImages = settled.map((item) => (item as PromiseFulfilledResult<ProcessedPromptImage>).value);
+    }
+  } catch (error) {
+    if (createdTempFiles.length > 0) {
+      await cleanupTempSessionImages(createdTempFiles);
+    }
+    throw error;
+  }
+
+  const capacityParts: WireContentPart[] = [
+    ...(compressedPromptParts?.map((entry) => entry.part) ?? []),
+    ...processedPromptImages
+      .filter((entry): entry is Extract<ProcessedPromptImage, { kind: "image" }> => entry.kind === "image")
+      .map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+  ];
+  return { processedPromptImages, compressedPromptParts, createdTempFiles, capacityParts };
+}
+
 export type PreparedPromptTurn =
   | { kind: "stop"; stopReason: StopReason }
   | {
@@ -107,9 +236,6 @@ export async function preparePromptTurn(
   if (noAudio && prompt.parts?.some((part) => part.type === "audio")) {
     throw new HarnessError(`Model "${activeModel}" does not support audio input. Remove the audio or choose a model that supports audio.`);
   }
-  type ProcessedPromptImage =
-    | { kind: "image"; data: string; mimeType: string; note?: string }
-    | { kind: "handoff"; text: string };
   const createdTempFiles: string[] = [];
   let committedTempFiles = false;
   let stopTimedGitBackup: (() => Promise<void>) | undefined;
@@ -120,80 +246,13 @@ export async function preparePromptTurn(
   try {
   let processedPromptImages: ProcessedPromptImage[] = [];
   let compressedPromptParts: Array<{ part: WireContentPart; note?: string; isHandoff?: true }> | undefined;
+  let capacityParts: WireContentPart[] = [];
   try {
-    const tempDir = rt.store.tempImageDirectory(session.id);
-    const processPromptImage = async (image: WireImage): Promise<ProcessedPromptImage> => {
-      const sourcePath = image.data.length === 0 ? image.sourcePath : undefined;
-      let bytes = base64DecodedBytes(image.data);
-      let buffer: Buffer | undefined;
-      if (sourcePath !== undefined) {
-        const read = await readBoundedFileBuffer(sourcePath, MAX_READ_RAW_IMAGE_BYTES, signal);
-        if (read.kind === "ok") {
-          buffer = read.buffer;
-          bytes = buffer.length;
-        } else {
-          bytes = Math.max(read.bytesRead, image.rawBytes ?? 0);
-        }
-      } else if (bytes <= MAX_READ_RAW_IMAGE_BYTES) {
-        buffer = Buffer.from(image.data, "base64");
-      }
-      const mimeType = (buffer === undefined ? undefined : detectImageMimeType(buffer.subarray(0, requiredImageHeaderBytes(buffer)))) ??
-        image.mimeType;
-      if (buffer === undefined) {
-        return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
-      }
-      if (isCompressibleImageMime(mimeType)) {
-        const compressed = await compressImageBufferAsync(buffer, mimeType, { forceConvert: true, signal });
-        if (compressed.converted && compressed.rawBytes <= MAX_READ_IMAGE_BYTES) {
-          return {
-            kind: "image",
-            data: compressed.data,
-            mimeType: compressed.mimeType,
-            note: compressed.note,
-          };
-        }
-        if (compressed.converted || compressed.exceedsResolutionLimit) {
-          return { kind: "handoff", text: DROPPED_IMAGE_HISTORY_NOTICE };
-        }
-      }
-
-      let filePath: string;
-      if (sourcePath !== undefined) {
-        const linked = await linkOrAllowExternalImageFile(tempDir, sourcePath, mimeType, session.workspace, signal);
-        if (linked.createdTempFile !== undefined) createdTempFiles.push(linked.createdTempFile);
-        filePath = linked.filePath;
-      } else {
-        filePath = await saveTempSessionImage(tempDir, buffer, mimeType, session.workspace, signal);
-        createdTempFiles.push(filePath);
-      }
-      return { kind: "handoff", text: formatImageHandoffNote(filePath, mimeType, bytes) };
-    };
-
-    if (prompt.parts !== undefined) {
-      const settled = await Promise.allSettled(
-        prompt.parts.map(async (part) => {
-          if (part.type !== "image") return { part };
-          const processed = await processPromptImage(part);
-          if (processed.kind === "handoff") {
-            return { part: { type: "text" as const, text: processed.text }, isHandoff: true as const };
-          }
-          return {
-            part: { type: "image" as const, data: processed.data, mimeType: processed.mimeType },
-            note: processed.note,
-          };
-        }),
-      );
-      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
-      if (firstRejected !== undefined) throw firstRejected.reason;
-      compressedPromptParts = settled.map(
-        (item) => (item as PromiseFulfilledResult<{ part: WireContentPart; note?: string; isHandoff?: true }>).value,
-      );
-    } else if (promptImages.length > 0) {
-      const settled = await Promise.allSettled(promptImages.map(processPromptImage));
-      const firstRejected = settled.find((item): item is PromiseRejectedResult => item.status === "rejected");
-      if (firstRejected !== undefined) throw firstRejected.reason;
-      processedPromptImages = settled.map((item) => (item as PromiseFulfilledResult<ProcessedPromptImage>).value);
-    }
+    const processed = await processPromptAttachments(rt, session, prompt, signal);
+    processedPromptImages = processed.processedPromptImages;
+    compressedPromptParts = processed.compressedPromptParts;
+    createdTempFiles.push(...processed.createdTempFiles);
+    capacityParts = processed.capacityParts;
   } catch (error) {
     if (promptCancelled() || isAbortError(error)) {
       return { kind: "stop", stopReason: "cancelled" };
@@ -204,12 +263,7 @@ export async function preparePromptTurn(
     return { kind: "stop", stopReason: "cancelled" };
   }
   rt.context.repairSessionHistory(session);
-  await rt.store.assertAttachmentCapacityAsync(session.id, session, [
-    ...(compressedPromptParts?.map((entry) => entry.part) ?? []),
-    ...processedPromptImages
-      .filter((entry): entry is Extract<ProcessedPromptImage, { kind: "image" }> => entry.kind === "image")
-      .map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
-  ]);
+  await rt.store.assertAttachmentCapacityAsync(session.id, session, capacityParts);
   if (!hasAttachments) {
     const commandText = userText.trim();
     if (commandText === "/undo") {

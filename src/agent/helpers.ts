@@ -155,20 +155,29 @@ export function toolBatchInfo(
   call: LlmToolCall,
   bindings?: readonly McpToolBinding[],
   serializePatchDeletions = false,
-): { kind: ToolBatchKind; editPaths?: string[] } {
+): { kind: ToolBatchKind; editPaths?: string[]; subagentId?: string; subagentMutates?: boolean } {
   if (hasMatchingToolHooks(session, call.name)) {
     return { kind: "sequential" };
   }
   if ((session.disabledTools ?? []).includes(call.name)) {
     return { kind: "sequential" };
   }
+  if (call.name === "subagent") {
+    return { kind: "subagent" };
+  }
   if (
-    call.name === "subagent" ||
     call.name === "subagent_send" ||
     call.name === "subagent_wait" ||
     call.name === "subagent_cancel"
   ) {
-    return { kind: "subagent" };
+    try {
+      const args = parseToolArguments(call.arguments);
+      const subagentId = typeof args.subagent_id === "string" ? args.subagent_id.trim() : "";
+      if (subagentId.length === 0) return { kind: "sequential" };
+      return { kind: "subagent", subagentId, subagentMutates: call.name === "subagent_send" };
+    } catch {
+      return { kind: "sequential" };
+    }
   }
   if (PARALLEL_EDIT_BUILTIN_TOOLS.has(call.name)) {
     try {

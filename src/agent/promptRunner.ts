@@ -1,5 +1,6 @@
 import * as path from "node:path";
-import { throwIfAborted } from "../abort.js";
+import { isAbortError, throwIfAborted } from "../abort.js";
+import { discoverCommands, expandCustomCommand } from "../extensibility.js";
 import { modelTotalContextWindow } from "../catalog.js";
 import { DEFAULT_INLINE_IMAGE_TARGET_BYTES, DEFAULT_INLINE_IMAGE_TRIGGER_BYTES, shouldUseResponsesChaining, type HarnessConfig } from "../config.js";
 import { effectiveContextWindow, estimateTokens, formatPostCompactionLiveState, inlineImageBytes, MIN_LEARNED_REQUEST_BYTES, REQUEST_BYTES_HYSTERESIS_RATIO, withConversationSummary } from "../context.js";
@@ -21,7 +22,8 @@ import type { AgentEvent, AgentHost, PromptContent, StopReason, ToolDefinition, 
 import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish, transcriptEntry } from "./helpers.js";
 import { toolDefinitionsFingerprint } from "./contextUsage.js";
 import type { ActiveTurnSteerState, AgentSession, SteerSessionResult } from "./types.js";
-import { preparePromptTurn } from "./promptSetup.js";
+import { cleanupTempSessionImages } from "./oversizedImages.js";
+import { matchUnsupportedSteerCommand, preparePromptTurn, processPromptAttachments } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
 import { titleInput } from "./sessionTitles.js";
 
@@ -75,6 +77,15 @@ export class PromptRunner {
     if (!hasContent) {
       return { accepted: false, rewinding: false, reason: "empty" };
     }
+    const unsupportedCommand = matchUnsupportedSteerCommand(prompt);
+    if (unsupportedCommand !== undefined) {
+      return {
+        accepted: false,
+        rewinding: false,
+        reason: "unsupported_command",
+        error: `Command "${unsupportedCommand}" cannot be used while a turn is running. Wait for the turn to finish or cancel it first.`,
+      };
+    }
     const activeRequestConfig = this.rt.context.sessionConfig(session);
     const activeModel = sentRequestModel(activeRequestConfig);
     if (
@@ -115,7 +126,27 @@ export class PromptRunner {
     const hasPromptHooks =
       prompt.origin !== "tool" &&
       session.hooks?.some((hook) => hook.event === "userPromptSubmit") === true;
+    const hasSteerAttachments =
+      prompt.origin !== "tool" &&
+      ((prompt.images?.length ?? 0) > 0 ||
+        (prompt.parts?.some((part) => part.type !== "text") ?? false));
     const rewindEnabled = options?.noRewind !== true && cfg.steerRewindStep === true;
+    let expandedText: string | undefined;
+    if (prompt.origin !== "tool" && prompt.resolveText === undefined) {
+      expandedText = prompt.text;
+      const textPartCount = prompt.parts?.filter((part) => part.type === "text").length ?? 0;
+      const customCommandMatch =
+        textPartCount > 1 ? null : /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(prompt.text.trim());
+      if (customCommandMatch !== null) {
+        const commandName = customCommandMatch[1]!.toLowerCase();
+        const command = discoverCommands(session.workspace.roots).find(
+          (candidate) => candidate.name === commandName,
+        );
+        if (command !== undefined) {
+          expandedText = expandCustomCommand(command, customCommandMatch[2] ?? "");
+        }
+      }
+    }
     const notifyWakeWaiters = () => {
       if (session.subagentWakeWaiters !== undefined && session.subagentWakeWaiters.size > 0) {
         const waiters = [...session.subagentWakeWaiters];
@@ -123,21 +154,51 @@ export class PromptRunner {
         for (const waiter of waiters) waiter();
       }
     };
-    if (hasPromptHooks) {
-      const hookPromise = this.rt.extensions
-        .runHooks(session, "userPromptSubmit", { prompt: prompt.text }, steerState.turnSignal)
-        .catch(() => ({ denied: false, output: "" }));
+    if (hasPromptHooks || hasSteerAttachments) {
+      const hookPromise = hasPromptHooks
+        ? this.rt.extensions
+            .runHooks(session, "userPromptSubmit", { prompt: expandedText ?? prompt.text }, steerState.turnSignal)
+            .catch(() => ({ denied: false, output: "" }))
+        : undefined;
+      const attachmentPrepPromise = hasSteerAttachments
+        ? (async (): Promise<
+            | { ok: true; processed: import("./promptSetup.js").ProcessedPromptAttachments }
+            | { ok: false; error: unknown }
+          > => {
+            let createdTempFiles: string[] = [];
+            try {
+              const processed = await processPromptAttachments(this.rt, session, prompt, steerState.turnSignal);
+              createdTempFiles = processed.createdTempFiles;
+              throwIfAborted(steerState.turnSignal);
+              await this.rt.store.assertAttachmentCapacityAsync(session.id, session, processed.capacityParts);
+              throwIfAborted(steerState.turnSignal);
+              return { ok: true, processed };
+            } catch (error) {
+              if (createdTempFiles.length > 0) {
+                await cleanupTempSessionImages(createdTempFiles);
+              }
+              return { ok: false, error };
+            }
+          })()
+        : undefined;
       steerState.pending.push({
         prompt,
-        hookPromise,
+        ...(expandedText === undefined ? {} : { expandedText }),
+        ...(rewindEnabled ? { rewindEligible: true } : {}),
+        ...(hookPromise === undefined ? {} : { hookPromise }),
+        ...(attachmentPrepPromise === undefined ? {} : { attachmentPrepPromise }),
         ...(options?.onConsumed === undefined ? {} : { onConsumed: options.onConsumed }),
         ...(options?.shouldDeliver === undefined ? {} : { shouldDeliver: options.shouldDeliver }),
       });
       notifyWakeWaiters();
       if (rewindEnabled) {
-        void hookPromise.then((outcome) => {
+        void Promise.all([
+          hookPromise ?? Promise.resolve({ denied: false, output: "" }),
+          attachmentPrepPromise ?? Promise.resolve({ ok: true as const }),
+        ]).then(([hookOutcome, prepOutcome]) => {
           if (
-            !outcome.denied &&
+            !hookOutcome.denied &&
+            prepOutcome.ok &&
             !steerState.turnSignal.aborted &&
             session.activeTurnSteer === steerState &&
             steerState.modelStepController !== undefined
@@ -151,6 +212,8 @@ export class PromptRunner {
     }
     steerState.pending.push({
       prompt,
+      ...(expandedText === undefined ? {} : { expandedText }),
+      ...(rewindEnabled ? { rewindEligible: true } : {}),
       ...(options?.onConsumed === undefined ? {} : { onConsumed: options.onConsumed }),
       ...(options?.shouldDeliver === undefined ? {} : { shouldDeliver: options.shouldDeliver }),
     });
@@ -174,16 +237,34 @@ export class PromptRunner {
     while (steerState.pending.length > 0) {
       const entry = steerState.pending.shift()!;
       if (entry.shouldDeliver !== undefined && !entry.shouldDeliver()) {
+        this.cleanupPendingSteerTempFiles([entry]);
         continue;
       }
       const item = entry.prompt;
+      let committedEntryTempFiles = false;
+      try {
       throwIfAborted(signal);
-      let text = item.text;
+      const originalText = item.text;
+      let text = entry.expandedText ?? originalText;
       if (item.resolveText !== undefined) {
         const resolved = item.resolveText();
         if (resolved === undefined) continue;
         text = resolved;
+      } else if (entry.expandedText === undefined && item.origin !== "tool") {
+        const textPartCount = item.parts?.filter((part) => part.type === "text").length ?? 0;
+        const customCommandMatch =
+          textPartCount > 1 ? null : /^\/([A-Za-z0-9_-]+)(?:\s+([\s\S]*))?$/u.exec(text.trim());
+        if (customCommandMatch !== null) {
+          const commandName = customCommandMatch[1]!.toLowerCase();
+          const command = discoverCommands(session.workspace.roots).find(
+            (candidate) => candidate.name === commandName,
+          );
+          if (command !== undefined) {
+            text = expandCustomCommand(command, customCommandMatch[2] ?? "");
+          }
+        }
       }
+      const textBeforeHooks = text;
       const hookOutcome =
         item.origin === "tool"
           ? { denied: false, output: "" }
@@ -204,30 +285,122 @@ export class PromptRunner {
       if (hookOutcome.output.length > 0) {
         text = `${text}\n\nAdditional context from hooks:\n${hookOutcome.output}`;
       }
-      const parts: WireContentPart[] | undefined =
-        item.parts !== undefined && item.parts.length > 0
-          ? [
-              ...structuredClone(item.parts),
-              ...(hookOutcome.output.length > 0
-                ? [{ type: "text" as const, text: `Additional context from hooks:\n${hookOutcome.output}` }]
-                : []),
-            ]
-          : item.images !== undefined && item.images.length > 0
-            ? [
-                ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
-                ...item.images.map((image) => ({
-                  type: "image" as const,
-                  data: image.data,
-                  mimeType: image.mimeType,
-                })),
-              ]
-            : undefined;
+      const hasSteerAttachments =
+        (item.images?.length ?? 0) > 0 ||
+        (item.parts?.some((part) => part.type !== "text") ?? false);
+      let effectiveParts: WireContentPart[] | undefined;
+      let effectiveModelParts: WireContentPart[] | undefined;
+      if (hasSteerAttachments) {
+        let createdTempFiles: string[] = [];
+        try {
+          let processed: import("./promptSetup.js").ProcessedPromptAttachments;
+          if (entry.attachmentPrepPromise !== undefined) {
+            const prep = await entry.attachmentPrepPromise;
+            if (!prep.ok) throw prep.error;
+            processed = prep.processed;
+            createdTempFiles = processed.createdTempFiles;
+            throwIfAborted(signal);
+            await this.rt.store.assertAttachmentCapacityAsync(session.id, session, processed.capacityParts);
+          } else {
+            processed = await processPromptAttachments(this.rt, session, item, signal);
+            createdTempFiles = processed.createdTempFiles;
+            throwIfAborted(signal);
+            await this.rt.store.assertAttachmentCapacityAsync(session.id, session, processed.capacityParts);
+          }
+          throwIfAborted(signal);
+          const { processedPromptImages, compressedPromptParts } = processed;
+          let promptParts = compressedPromptParts?.map((partEntry) => partEntry.part);
+          let modelPromptParts: WireContentPart[] | undefined;
+          if (compressedPromptParts !== undefined) {
+            modelPromptParts = [];
+            for (const partEntry of compressedPromptParts) {
+              const part =
+                partEntry.part.type === "text" && partEntry.isHandoff !== true && textBeforeHooks !== originalText
+                  ? { type: "text" as const, text: textBeforeHooks }
+                  : structuredClone(partEntry.part);
+              modelPromptParts.push(part);
+              if (partEntry.note !== undefined) {
+                modelPromptParts.push({ type: "text", text: partEntry.note });
+              }
+            }
+            if (textBeforeHooks !== originalText) {
+              promptParts = compressedPromptParts.map((partEntry) =>
+                partEntry.part.type === "text" && partEntry.isHandoff !== true
+                  ? { type: "text" as const, text: textBeforeHooks }
+                  : structuredClone(partEntry.part),
+              );
+            } else {
+              promptParts = [...promptParts!];
+            }
+            if (hookOutcome.output.length > 0) {
+              const hookPart = { type: "text" as const, text: `Additional context from hooks:\n${hookOutcome.output}` };
+              promptParts.push(hookPart);
+              modelPromptParts.push(hookPart);
+            }
+          }
+          effectiveParts =
+            promptParts !== undefined
+              ? structuredClone(promptParts)
+              : processedPromptImages.length > 0
+                ? [
+                    ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
+                    ...processedPromptImages.map((imgEntry): WireContentPart =>
+                      imgEntry.kind === "image"
+                        ? { type: "image" as const, data: imgEntry.data, mimeType: imgEntry.mimeType }
+                        : { type: "text" as const, text: imgEntry.text },
+                    ),
+                  ]
+                : undefined;
+          effectiveModelParts =
+            modelPromptParts !== undefined
+              ? modelPromptParts
+              : processedPromptImages.length > 0
+                ? [
+                    ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
+                    ...processedPromptImages.flatMap((imgEntry): WireContentPart[] =>
+                      imgEntry.kind === "image"
+                        ? [
+                            { type: "image" as const, data: imgEntry.data, mimeType: imgEntry.mimeType },
+                            ...(imgEntry.note === undefined ? [] : [{ type: "text" as const, text: imgEntry.note }]),
+                          ]
+                        : [{ type: "text" as const, text: imgEntry.text }],
+                    ),
+                  ]
+                : undefined;
+        } catch (error) {
+          if (createdTempFiles.length > 0) {
+            await cleanupTempSessionImages(createdTempFiles);
+          }
+          if (signal.aborted || isAbortError(error)) {
+            throw error;
+          }
+          await host.emit({
+            type: "message_delta",
+            messageId: newId("msg"),
+            text: `\n\n[Steer rejected: ${errorMessage(error)}]\n\n`,
+          });
+          continue;
+        }
+      } else if (item.parts !== undefined && item.parts.length > 0) {
+        effectiveParts = [
+          ...structuredClone(item.parts).map((part) =>
+            part.type === "text" && textBeforeHooks !== originalText
+              ? { type: "text" as const, text: textBeforeHooks }
+              : part,
+          ),
+          ...(hookOutcome.output.length > 0
+            ? [{ type: "text" as const, text: `Additional context from hooks:\n${hookOutcome.output}` }]
+            : []),
+        ];
+        effectiveModelParts = structuredClone(effectiveParts);
+      }
       const pushedMessage: WireMessage = {
         role: "user",
         ...(item.origin === "tool" ? { origin: "tool" as const } : {}),
-        content: parts !== undefined ? parts : text,
+        content: effectiveModelParts !== undefined ? effectiveModelParts : text,
       };
       session.messages.push(pushedMessage);
+      committedEntryTempFiles = true;
       if (expiryChecks !== undefined && (item.resolveText !== undefined || entry.shouldDeliver !== undefined)) {
         const currentText = text;
         expiryChecks.push({
@@ -239,15 +412,33 @@ export class PromptRunner {
         });
       }
       if (item.origin !== "tool") {
-        session.transcript.push(transcriptEntry("user", text, parts));
+        session.transcript.push(transcriptEntry("user", text, effectiveParts));
       }
       entry.onConsumed?.();
       applied += 1;
+      } finally {
+        if (!committedEntryTempFiles) {
+          this.cleanupPendingSteerTempFiles([entry]);
+        }
+      }
     }
     if (applied > 0) {
       host.debug?.(`Applied ${applied} steer message(s) to session=${session.id}.`);
     }
     return applied > 0;
+  }
+
+  private cleanupPendingSteerTempFiles(entries: readonly import("./types.js").PendingSteerEntry[]): void {
+    for (const entry of entries) {
+      if (entry.attachmentPrepPromise !== undefined) {
+        void entry.attachmentPrepPromise.then((prep) => {
+          if (prep.ok && prep.processed.createdTempFiles.length > 0) {
+            return cleanupTempSessionImages(prep.processed.createdTempFiles);
+          }
+          return undefined;
+        }).catch(() => {});
+      }
+    }
   }
 
   private async notifyUnprocessedSteers(
@@ -256,6 +447,7 @@ export class PromptRunner {
   ): Promise<void> {
     const remaining = steerState.pending.splice(0);
     if (remaining.length === 0) return;
+    this.cleanupPendingSteerTempFiles(remaining);
     const notice = `\n\n[Turn ended before ${remaining.length} queued steer message(s) could be processed.]\n\n`;
     try {
       await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
@@ -441,11 +633,18 @@ export class PromptRunner {
       prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
     } catch (error) {
       if (session.activeTurnSteer === steerState) session.activeTurnSteer = undefined;
+      if (steerState.pending.length > 0) {
+        this.cleanupPendingSteerTempFiles(steerState.pending.splice(0));
+      }
       throw error;
     }
     if (prepared.kind === "stop") {
       if (session.activeTurnSteer === steerState) session.activeTurnSteer = undefined;
-      if (!signal.aborted) await this.notifyUnprocessedSteers(steerState, host);
+      if (!signal.aborted) {
+        await this.notifyUnprocessedSteers(steerState, host);
+      } else if (steerState.pending.length > 0) {
+        this.cleanupPendingSteerTempFiles(steerState.pending.splice(0));
+      }
       return prepared.stopReason;
     }
     const { sessionCfg, turnFiles, stopTimedGitBackup, wakeMessage, wakeRemovedInSetup } = prepared;
@@ -922,12 +1121,23 @@ export class PromptRunner {
               requestConfig.steerRewindStep === true &&
               !signal.aborted &&
               !steerState.rewindRequested &&
-              steerState.pending.some((entry) => entry.hookPromise !== undefined)
+              steerState.pending.some(
+                (entry) =>
+                  entry.rewindEligible === true &&
+                  (entry.hookPromise !== undefined || entry.attachmentPrepPromise !== undefined),
+              )
             ) {
+              const eligible = steerState.pending.filter((entry) => entry.rewindEligible === true);
               const outcomes = await Promise.all(
-                steerState.pending.map((entry) => entry.hookPromise ?? Promise.resolve({ denied: false, output: "" })),
+                eligible.map(async (entry) => {
+                  const [hookOutcome, prepOutcome] = await Promise.all([
+                    entry.hookPromise ?? Promise.resolve({ denied: false, output: "" }),
+                    entry.attachmentPrepPromise ?? Promise.resolve({ ok: true as const }),
+                  ]);
+                  return !hookOutcome.denied && prepOutcome.ok;
+                }),
               );
-              if (outcomes.some((outcome) => !outcome.denied)) {
+              if (outcomes.some(Boolean)) {
                 steerState.rewindRequested = true;
               }
             }
@@ -1830,6 +2040,9 @@ export class PromptRunner {
       } finally {
         if (session.activeTurnSteer === steerState) {
           session.activeTurnSteer = undefined;
+        }
+        if (steerState.pending.length > 0) {
+          this.cleanupPendingSteerTempFiles(steerState.pending.splice(0));
         }
         signal.removeEventListener("abort", stopTurnWork);
         this.rt.turnSubagentsBySignal.delete(signal);

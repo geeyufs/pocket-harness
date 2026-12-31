@@ -249,6 +249,12 @@ export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refu
 export interface PromptContent {
   wrappedRequestText?: string;
   text: string;
+  /** Marks internal harness-delivered prompts (e.g. subagent notices) so they are not treated as human messages. */
+  origin?: "tool";
+  /** Optional predicate checked right before committing an internal prompt to conversation history. */
+  shouldDeliver?: () => boolean;
+  /** Optional lazy resolver for internal prompts to filter out expired items right before commit. */
+  resolveText?: () => string | undefined;
   /** Opt in to automatic title generation. ACP keeps a placeholder for custom commands. */
   generateTitle?: boolean | "acp";
   /** Original user text when the prompt includes synthesized attachment descriptions. */

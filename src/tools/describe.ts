@@ -663,15 +663,13 @@ export function describeToolCall(
       const prompt = requiredString(args, "prompt").trim();
       if (description.length === 0) throw new ToolInputError('Argument "description" cannot be empty.');
       if (prompt.length === 0) throw new ToolInputError('Argument "prompt" cannot be empty.');
-      const background = booleanArg(args, "background");
       return {
         name,
-        title: `${background === true ? "Background subagent" : "Subagent"}: ${quotedPreview(description, 80)}`,
+        title: `Subagent: ${quotedPreview(description, 80)}`,
         kind: "other",
         rawInput: {
           description,
           prompt,
-          ...(background === undefined ? {} : { background }),
         },
         requiresPermission: false,
       };
@@ -692,9 +690,12 @@ export function describeToolCall(
       if (subagentId.trim().length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
       const timeoutMs = integerArg(args, "timeout_ms", {
         optional: true,
-        min: 1000,
+        min: 0,
         max: effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, options?.shellTimeoutMs),
       });
+      if (timeoutMs !== undefined && timeoutMs > 0 && timeoutMs < 1000) {
+        throw new ToolInputError('Argument "timeout_ms" must be 0 (unlimited) or at least 1000.');
+      }
       return {
         name,
         title: `Wait for subagent ${subagentId}`,
@@ -711,15 +712,13 @@ export function describeToolCall(
       const prompt = requiredString(args, "prompt").trim();
       if (subagentId.length === 0) throw new ToolInputError('Argument "subagent_id" cannot be empty.');
       if (prompt.length === 0) throw new ToolInputError('Argument "prompt" cannot be empty.');
-      const background = booleanArg(args, "background");
       return {
         name,
-        title: `${background === true ? "Send background follow-up to" : "Send follow-up to"} subagent ${subagentId}`,
+        title: `Send message to subagent ${subagentId}`,
         kind: "other",
         rawInput: {
           subagent_id: subagentId,
           prompt,
-          ...(background === undefined ? {} : { background }),
         },
         requiresPermission: false,
       };
@@ -747,6 +746,27 @@ export function describeToolCall(
         rawInput: {},
         requiresPermission: false,
       };
+    case "message_parent": {
+      const message = requiredString(args, "message").trim();
+      if (message.length === 0) throw new ToolInputError('Argument "message" cannot be empty.');
+      const waitForReply = booleanArg(args, "wait_for_reply");
+      const timeoutMs = integerArg(args, "timeout_ms", {
+        optional: true,
+        min: 1000,
+        max: effectiveToolTimeoutMax(MAX_SUBAGENT_WAIT_TIMEOUT_MS, options?.shellTimeoutMs),
+      });
+      return {
+        name,
+        title: waitForReply === true ? "Ask main agent and wait for reply" : "Message main agent",
+        kind: "other",
+        rawInput: {
+          message,
+          ...(waitForReply === undefined ? {} : { wait_for_reply: waitForReply }),
+          ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }),
+        },
+        requiresPermission: false,
+      };
+    }
     case "update_todos": {
       const rawTodos = args.todos;
       if (!Array.isArray(rawTodos) || rawTodos.length > 100) {

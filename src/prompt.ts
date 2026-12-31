@@ -20,6 +20,7 @@ export { discoverNestedInstructions, instructionPathKey, logicalPathKey };
 
 export interface BuildSystemPromptOptions {
   disabledTools?: readonly string[];
+  isSubagent?: boolean;
   fullAccess?: boolean;
   efficientMode?: boolean;
   operatorMode?: boolean;
@@ -293,7 +294,12 @@ export function buildSystemPrompt(
       : []),
     ...(!disabledTools.has("subagent")
       ? [
-          "- Use subagent to run an isolated child session (foreground by default; pass background: true to run in parallel). Multiple subagents and independent waits or cancels can run in parallel, but issue management calls for the same subagent in separate steps. subagent_send is only valid after a subagent has finished or been cancelled (it waits by default unless background: true).",
+          "- Use subagent to run an isolated child session (multiple subagents can run in parallel). When waiting for a subagent, use subagent_wait (pass timeout_ms: 0 to wait with no timeout until it finishes or asks a question) or end your turn to wake up automatically — do not poll in a loop or do double work that a subagent is already handling. Issue management calls for the same subagent in separate steps. Use subagent_list and subagent_status to see each subagent's status, activity, waiting-for-reply questions, unread messages, and last message. Use subagent_send to reply to a waiting subagent, steer a running subagent live without stopping its work, or continue a finished/stopped subagent with a follow-up turn.",
+        ]
+      : []),
+    ...(options?.isSubagent === true && !disabledTools.has("message_parent")
+      ? [
+          "- Use message_parent to send updates or findings to the main agent without pausing (wait_for_reply: false), or when you need a decision, clarification, or missing detail from the main agent (wait_for_reply: true).",
         ]
       : []),
   ];

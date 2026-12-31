@@ -2,8 +2,8 @@ import { abortError } from "../abort.js";
 import type { LlmToolCall } from "../llm.js";
 import { registerProjectWork } from "../recycleBin/activity.js";
 import type { AgentHost } from "../types.js";
-import { errorMessage, textUpdate } from "./helpers.js";
-import { type AgentSession, CancelledWithOutputError, type ManagedSubagent, type SubagentRunStatus, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
+import { errorMessage } from "./helpers.js";
+import { type AgentSession, type ManagedSubagent, TOOL_IMAGE_QUOTA_OMISSION, type ToolAttachment } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 import { setRecycleBinParent } from "./recycleBinFlow.js";
 
@@ -14,20 +14,17 @@ export class SubagentExecManager {
     session: AgentSession,
     entry: ManagedSubagent,
     promptText: string,
-    call: LlmToolCall,
+    _call: LlmToolCall,
     host: AgentHost,
     signal: AbortSignal,
     reservedImages: ToolAttachment[],
-    options: { background: boolean; isFollowUp: boolean },
+    options: { isFollowUp: boolean },
   ): Promise<{ output: string; status: "completed" | "failed"; rawOutput?: unknown }> {
     const child = entry.session;
+    child.subagentParentSession = session;
+    child.subagentEntry = entry;
     setRecycleBinParent(child, session);
     const runController = new AbortController();
-    const onParentAbort = () => runController.abort();
-    if (!options.background) {
-      if (signal.aborted) runController.abort();
-      else signal.addEventListener("abort", onParentAbort, { once: true });
-    }
 
     entry.runId += 1;
     const runId = entry.runId;
@@ -49,7 +46,7 @@ export class SubagentExecManager {
         }
       : undefined;
     entry.status = "running";
-    entry.background = options.background;
+    entry.background = true;
     entry.cancelRequested = false;
     entry.unread = false;
     entry.reloadedFromRunning = false;
@@ -61,12 +58,16 @@ export class SubagentExecManager {
     entry.stopReason = undefined;
     entry.error = undefined;
     entry.result = undefined;
+    entry.turnStarted = false;
+    entry.pendingInboundSteers = undefined;
+    this.rt.subagentState.rejectPendingReply(entry, abortError("Subagent started a new turn."));
     entry.turnCount += 1;
+    this.rt.subagentState.recordSubagentMessage(entry, "parent", promptText, { markUnread: false });
     entry.controller = runController;
     entry.runPromise = runDone;
     this.rt.runningSubagentIds.set(child.id, runDone);
     this.rt.turnSubagentsBySignal.get(signal)?.add(child.id);
-    child.isBackgroundSubagent = options.background === true;
+    child.isBackgroundSubagent = true;
     child.waitForTurnWork = session.waitForTurnWork === true;
     if (session.workspace.t3AttachmentsDir !== undefined) child.workspace.t3AttachmentsDir = session.workspace.t3AttachmentsDir;
     (session.activeSubagents ??= new Set()).add(child);
@@ -78,7 +79,6 @@ export class SubagentExecManager {
       Boolean(child.deleted) ||
       runController.signal.aborted
     ) {
-      if (!options.background) signal.removeEventListener("abort", onParentAbort);
       if (entry.runId === runId) {
         entry.controller = undefined;
         if (prevEntryState !== undefined) {
@@ -121,7 +121,6 @@ export class SubagentExecManager {
         prompt: promptText,
       });
     } catch (error) {
-      if (!options.background) signal.removeEventListener("abort", onParentAbort);
       if (entry.runId === runId) {
         entry.controller = undefined;
         if (entry.runPromise === runDone) entry.runPromise = undefined;
@@ -148,12 +147,12 @@ export class SubagentExecManager {
               if (session.deleted === true || session.backgroundWorkCancelled === true || child.deleted === true) return;
               try {
                 await exposedChild!.host.emit(
-                  options.background && event.type === "token_usage"
+                  event.type === "token_usage"
                     ? { ...event, background: true }
                     : event,
                 );
               } catch {
-                if (!options.background) throw new Error("Failed to emit subagent event.");
+                // Ignore late ACP emit failures for detached subagents.
               }
             },
           }
@@ -170,7 +169,7 @@ export class SubagentExecManager {
             ...(host.debug === undefined ? {} : { debug: (message) => host.debug!(message) }),
           };
 
-    const imageBudget = options.background ? [] : reservedImages;
+    const imageBudget = reservedImages;
     const childHost: AgentHost = {
       ...forwardingHost,
       emit: async (event) => {
@@ -237,25 +236,40 @@ export class SubagentExecManager {
         if (entry.cancelRequested || runController.signal.aborted || stop === "cancelled") {
           entry.status = "cancelled";
           entry.stopReason = "cancelled";
-          if (latestText !== undefined) entry.result = latestText;
+          if (latestText !== undefined) {
+            entry.result = latestText;
+            entry.lastMessage = { from: "subagent", text: latestText, at: new Date().toISOString() };
+          }
         } else {
           entry.status = "completed";
           entry.stopReason = stop;
           entry.result = latestText ?? "(subagent returned no final text)";
+          if (latestText !== undefined) {
+            entry.lastMessage = { from: "subagent", text: latestText, at: new Date().toISOString() };
+          }
         }
         entry.activeTool = undefined;
-        entry.unread = options.background && !entry.cancelRequested;
+        entry.unread = !entry.cancelRequested;
         entry.finishedAt = new Date().toISOString();
+        const shouldNotifyCompletion =
+          !entry.cancelRequested &&
+          entry.status === "completed" &&
+          (entry.subagentWaitCount ?? 0) === 0 &&
+          session.deleted !== true &&
+          session.backgroundWorkCancelled !== true;
+        if (shouldNotifyCompletion) {
+          const completionNotice = `[Subagent ${entry.id} (${entry.title}) completed]\n${entry.result ?? "(subagent returned no final text)"}`;
+          this.rt.subagentTools.deliverSubagentCompletionToParent(session, entry, completionNotice);
+        }
         await this.rt.subagentState.persistSubagentState(session, entry);
         if (
-          options.background &&
           session.deleted !== true &&
           session.backgroundWorkCancelled !== true
         ) {
           try {
             await this.rt.core.persistSessionAsync(session);
           } catch {
-            // Best-effort parent persistence for background ACP transcript updates.
+            // Best-effort parent persistence for ACP transcript updates.
           }
         }
       } catch (error) {
@@ -275,7 +289,10 @@ export class SubagentExecManager {
         }
         if (entry.runId !== runId) return;
         const latestText = this.rt.subagentState.lastSubagentAssistantText(child, runTranscriptStart);
-        if (latestText !== undefined) entry.result = latestText;
+        if (latestText !== undefined) {
+          entry.result = latestText;
+          entry.lastMessage = { from: "subagent", text: latestText, at: new Date().toISOString() };
+        }
         if (entry.cancelRequested || runController.signal.aborted) {
           entry.status = "cancelled";
           entry.stopReason = "cancelled";
@@ -285,29 +302,45 @@ export class SubagentExecManager {
           entry.error = errorMessage(error);
         }
         entry.activeTool = undefined;
-        entry.unread = options.background && !entry.cancelRequested;
+        entry.unread = !entry.cancelRequested;
         entry.finishedAt = new Date().toISOString();
+        const shouldNotifyFailure =
+          !entry.cancelRequested &&
+          entry.status === "failed" &&
+          (entry.subagentWaitCount ?? 0) === 0 &&
+          session.deleted !== true &&
+          session.backgroundWorkCancelled !== true;
+        if (shouldNotifyFailure) {
+          const failureParts = [
+            `[Subagent ${entry.id} (${entry.title}) failed]`,
+            `Error: ${entry.error ?? "Subagent failed."}`,
+          ];
+          if (latestText !== undefined) {
+            failureParts.push("", "Last output:", latestText);
+          }
+          this.rt.subagentTools.deliverSubagentCompletionToParent(session, entry, failureParts.join("\n"));
+        }
         await this.rt.subagentState.persistSubagentState(session, entry);
         if (
-          options.background &&
           session.deleted !== true &&
           session.backgroundWorkCancelled !== true
         ) {
           try {
             await this.rt.core.persistSessionAsync(session);
           } catch {
-            // Best-effort parent persistence for background ACP transcript updates.
+            // Best-effort parent persistence for ACP transcript updates.
           }
         }
       } finally {
         release?.();
-        if (!options.background) signal.removeEventListener("abort", onParentAbort);
         if (this.rt.runningSubagentIds.get(child.id) === runDone) {
           this.rt.runningSubagentIds.delete(child.id);
         }
         if (entry.runId === runId) {
           if (entry.controller === runController) entry.controller = undefined;
           if (entry.runPromise === runDone) entry.runPromise = undefined;
+          entry.pendingInboundSteers = undefined;
+          this.rt.subagentState.rejectPendingReply(entry, abortError("Subagent stopped before receiving a reply."));
           session.activeSubagents?.delete(child);
           this.rt.compaction.cancelBackgroundWork(child);
           this.rt.subagentState.resolveSubagentWaiters(entry);
@@ -318,60 +351,18 @@ export class SubagentExecManager {
 
     void run.catch(() => {});
 
-    if (options.background) {
-      const action = options.isFollowUp
-        ? `Sent background follow-up to subagent ${child.id} (${entry.title}).`
-        : `Started background subagent ${child.id} (${entry.title}).`;
-      return {
-        output: `${action}\nsubagent_id: ${child.id}\nUse subagent_wait to collect the result, subagent_status to check progress, subagent_cancel to stop it, and subagent_send after it finishes.`,
-        status: "completed",
-        rawOutput: {
-          session_id: child.id,
-          subagent_id: child.id,
-          title: entry.title,
-          status: entry.status,
-          background: true,
-          turns: entry.turnCount,
-        },
-      };
-    }
-
-    await run;
-    if (signal.aborted) {
-      await host.emit({
-        type: "tool_call_update",
-        toolCallId: call.id,
-        status: "failed",
-        content: textUpdate("Cancelled."),
-      });
-      throw abortError();
-    }
-    const finalStatus = entry.status as SubagentRunStatus;
-    if (finalStatus === "cancelled") {
-      if (!entry.cancelRequested) {
-        await host.emit({
-          type: "tool_call_update",
-          toolCallId: call.id,
-          status: "failed",
-          content: textUpdate("Cancelled."),
-        });
-        throw new CancelledWithOutputError("Error: Subagent was cancelled.");
-      }
-      return { output: "Error: Subagent was cancelled.", status: "failed" };
-    }
-    if (finalStatus === "failed") {
-      return { output: `Error: Subagent failed: ${entry.error ?? "Unknown error"}`, status: "failed" };
-    }
-    const resultText = entry.result ?? "(subagent returned no final text)";
+    const action = options.isFollowUp
+      ? `Sent follow-up to subagent ${child.id} (${entry.title}).`
+      : `Started subagent ${child.id} (${entry.title}).`;
     return {
-      output: `Subagent ${child.id} finished:\n\n${resultText}`,
+      output: `${action}\nsubagent_id: ${child.id}\nUse subagent_wait to collect the result, subagent_status to check progress, subagent_send to message it while running or after it finishes, and subagent_cancel to stop it.`,
       status: "completed",
       rawOutput: {
         session_id: child.id,
         subagent_id: child.id,
-        status: "completed",
-        stop_reason: entry.stopReason,
-        result: resultText,
+        title: entry.title,
+        status: entry.status,
+        turns: entry.turnCount,
       },
     };
   }

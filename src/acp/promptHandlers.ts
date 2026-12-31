@@ -396,6 +396,61 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
           });
           activePrompt.host = host;
           session.waitForTurnWork = true;
+          session.onSubagentWake = async (targetSession, wakePrompt) => {
+            if (targetSession.deleted === true || targetSession.backgroundWorkCancelled === true) return "cancelled";
+            const currentActive = activePrompts.get(sessionId);
+            if (currentActive !== undefined) {
+              const steered = core.steerSession(targetSession, wakePrompt, { force: true, noRewind: true });
+              if (steered.accepted) return "delivered";
+              await currentActive.turnDone?.catch(() => {});
+              return "retry";
+            }
+            if (startingPrompts.has(sessionId)) {
+              return "retry";
+            }
+            const wakeController = new AbortController();
+            targetSession.autoWakeController = wakeController;
+            const wakeHost = makeAcpHost(context.client, sessionId, targetSession.config ?? config, {
+              supportsCompaction: ctx.clientSupportsCompaction,
+              supportsElicitationForm: ctx.clientSupportsElicitationForm,
+              supportsElicitationUrl: ctx.clientSupportsElicitationUrl,
+              supportsSubagents: ctx.clientSupportsSubagents,
+              supportsCursors: ctx.clientSupportsCursors,
+              supportsRewind: ctx.clientSupportsStandardRewind || ctx.clientSupportsPrivateRewind,
+              supportsEndCursorRewind: ctx.clientSupportsStandardRewind,
+              supportsMcpAttribution: mcpActiveSessions.has(sessionId),
+              supportsTokenUsage: ctx.clientSupportsTokenUsage,
+              cursorDelivery: cursorDeliveryFor(sessionId),
+            }, targetSession);
+            const wakeEntry: ActivePrompt = {
+              controller: wakeController,
+              session: targetSession,
+              host: wakeHost,
+              recordTurnUsage: () => {},
+            };
+            const wakeDone = (async (): Promise<{ stopReason: import("../types.js").StopReason }> => {
+              try {
+                const stopReason = await core.prompt(targetSession, wakePrompt, wakeHost, wakeController.signal);
+                await wakeHost.flushLiveDeltas();
+                return { stopReason };
+              } catch {
+                await wakeHost.flushLiveDeltas().catch(() => {});
+                return { stopReason: "cancelled" as const };
+              } finally {
+                if (targetSession.autoWakeController === wakeController) {
+                  targetSession.autoWakeController = undefined;
+                }
+                if (activePrompts.get(sessionId)?.controller === wakeController) {
+                  activePrompts.delete(sessionId);
+                  await applyPendingSessionChanges(targetSession);
+                }
+              }
+            })();
+            wakeEntry.turnDone = wakeDone;
+            activePrompts.set(sessionId, wakeEntry);
+            const result = await wakeDone;
+            return result.stopReason === "cancelled" ? "cancelled" : "delivered";
+          };
           if (ctx.clientIsLegacyT3) {
             const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");
             session.workspace.t3AttachmentsDir = NodePath.resolve(home, "userdata", "attachments");

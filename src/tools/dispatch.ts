@@ -346,6 +346,7 @@ export async function executeTool(
       case "subagent_send":
       case "subagent_cancel":
       case "subagent_list":
+      case "message_parent":
         throw new ToolInputError(`${name} is handled by the agent loop.`);
       case "update_todos":
         throw new ToolInputError("update_todos is handled by the agent loop.");
@@ -423,6 +424,7 @@ export function toolKindForName(name: string): ToolKind {
     case "subagent_wait":
     case "subagent_send":
     case "subagent_cancel":
+    case "message_parent":
     case "update_todos":
       return "other";
     case "ask_user":

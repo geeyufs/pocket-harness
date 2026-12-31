@@ -255,6 +255,7 @@ test("revoking full access restricts a running subagent", async () => {
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(cwd, [], undefined, { fullAccess: true });
+    session.waitForTurnWork = true;
     const permissions = [];
     const host = { emit: async () => {}, requestPermission: async (request) => { permissions.push(request.name); return "deny"; } };
     const prompt = core.prompt(session, { text: "delegate" }, host, new AbortController().signal);
@@ -287,6 +288,7 @@ test("revoking full access before execution requires permission for shell, plugi
   const model = await startScriptedModel((body) => {
     const user = lastUserText(body);
     if (lastToolResult(body) !== undefined) return { content: "done" };
+    if (user.startsWith("[Subagent ")) return { content: "done" };
     if (user === "delegate") return { toolCalls: [{ id: "delegate", name: "subagent", arguments: JSON.stringify({ description: "child", prompt: "child" }) }] };
     if (user === "plugin") return { toolCalls: [{ id: "plugin-call", name: "demo_write", arguments: "{}" }] };
     const id = user === "child" ? "child-shell" : "shell-call";
@@ -295,6 +297,7 @@ test("revoking full access before execution requires permission for shell, plugi
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(cwd, [], undefined, { fullAccess: true });
+    session.waitForTurnWork = true;
     const permissions = [];
     const revoked = [];
     const host = {
@@ -407,6 +410,7 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
     const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(cwd);
+    session.waitForTurnWork = true;
     assert.equal(session.fullAccess, false);
     assert.equal(session.workspace.allowOutsideRoots, false);
 
@@ -439,6 +443,7 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
     assert.deepEqual(permissionRequests, ["workspace_extensions"]);
 
     const reloaded = await core.loadSessionAsync(session.id);
+    reloaded.waitForTurnWork = true;
     assert.equal(reloaded.fullAccess, true);
     assert.equal(reloaded.workspace.allowOutsideRoots, true);
 
@@ -451,6 +456,7 @@ test("HarnessCore fullAccess auto-approves tools, keeps extension approval, pers
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
     const turnedOff = await restrictedCore.newSession(cwd, [], undefined, { fullAccess: false });
+    turnedOff.waitForTurnWork = true;
     assert.equal(turnedOff.fullAccess, false);
     assert.equal(turnedOff.workspace.allowOutsideRoots, false);
     const childDeniedPerms = [];
@@ -568,6 +574,7 @@ test("toggling full access mid-conversation preserves opening system prompt and 
     const config = makeConfig(model.baseUrl, dataDir, { fullAccess: false });
     const core = new HarnessCore(config, new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(cwd);
+    session.waitForTurnWork = true;
     const host = {
       emit: async () => {},
       requestPermission: async () => "allow",

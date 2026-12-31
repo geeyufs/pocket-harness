@@ -188,11 +188,15 @@ export async function runOneShot(
     dataDir: loaded.config.dataDir,
   });
   const controller = new AbortController();
-  const onSigint = () => controller.abort();
+  const onSigint = () => {
+    controller.abort();
+    session.autoWakeController?.abort();
+  };
   process.once("SIGINT", onSigint);
   const rl = process.stdin.isTTY
     ? runtime.readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true })
     : undefined;
+  rl?.on("SIGINT", onSigint);
   host.setReadline(rl);
   const content: PromptContent = {
     text: prompt,
@@ -209,7 +213,82 @@ export async function runOneShot(
       return;
     }
     host.startTurn();
+    session.waitForTurnWork = true;
+    session.onSubagentWake = async (wakeSession, wakePrompt) => {
+      if (controller.signal.aborted || wakeSession.deleted === true || wakeSession.backgroundWorkCancelled === true) {
+        return "cancelled";
+      }
+      const wakeStop = await core.prompt(wakeSession, wakePrompt, host, controller.signal);
+      return wakeStop === "cancelled" || controller.signal.aborted ? "cancelled" : "delivered";
+    };
     const stopReason = await core.prompt(session, content, host, controller.signal);
+    while (!controller.signal.aborted) {
+      if (session.autoWakePromise !== undefined) {
+        await session.autoWakePromise;
+        continue;
+      }
+      const unreadFinished = [...(session.subagents?.values() ?? [])].filter(
+        (entry) =>
+          entry.runPromise === undefined &&
+          entry.status !== "running" &&
+          entry.status !== "cancelled" &&
+          entry.unread === true,
+      );
+      if (unreadFinished.length > 0) {
+        const snapshots = unreadFinished.map((entry) => ({
+          entry,
+          runId: entry.runId,
+          unreadIds: new Set((entry.unreadChildMessages ?? []).map((item) => item.id)),
+          notice:
+            entry.status === "failed"
+              ? `[Subagent ${entry.id} (${entry.title}) failed]\nError: ${entry.error ?? "Subagent failed."}`
+              : `[Subagent ${entry.id} (${entry.title}) completed]\n${entry.result ?? "(subagent returned no final text)"}`,
+        }));
+        const deliveryStop = await core.prompt(
+          session,
+          { text: snapshots.map((item) => item.notice).join("\n\n"), origin: "tool" },
+          host,
+          controller.signal,
+        );
+        if (deliveryStop !== "cancelled" && !controller.signal.aborted) {
+          for (const { entry, runId, unreadIds } of snapshots) {
+            if (entry.runId === runId) {
+              entry.unread = false;
+            }
+            if (entry.unreadChildMessages !== undefined && unreadIds.size > 0) {
+              entry.unreadChildMessages = entry.unreadChildMessages.filter((item) => !unreadIds.has(item.id));
+              if (entry.unreadChildMessages.length === 0) entry.unreadChildMessages = undefined;
+            }
+            await core.persistSubagentState(session, entry);
+          }
+        }
+        continue;
+      }
+      const pendingSubagents = [...(session.subagents?.values() ?? [])].filter(
+        (entry) => entry.runPromise !== undefined,
+      );
+      if (pendingSubagents.length > 0) {
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<void>((resolve) => {
+          onAbort = () => resolve();
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        try {
+          await Promise.race([
+            ...pendingSubagents.map((entry) => entry.runPromise),
+            abortPromise,
+          ]);
+        } finally {
+          if (onAbort !== undefined) {
+            controller.signal.removeEventListener("abort", onAbort);
+          }
+        }
+        // Allow any completion-triggered autoWakePromise scheduled on microtasks to attach.
+        await Promise.resolve();
+        continue;
+      }
+      break;
+    }
     host.endTurn(session.tokenUsage);
     if (stopReason !== "end_turn") {
       process.stderr.write(`[stopped: ${stopReason}]\n`);
@@ -258,6 +337,52 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
   });
   let rl!: readline.Interface;
   let activeController: AbortController | undefined;
+  let activeTurnPromise: Promise<void> | undefined;
+
+  const attachSubagentWake = (target: typeof session) => {
+    target.onSubagentWake = async (wakeSession, wakePrompt) => {
+      if (wakeSession !== session || wakeSession.deleted === true || wakeSession.backgroundWorkCancelled === true) {
+        return "cancelled";
+      }
+      if (activeController !== undefined || activeTurnPromise !== undefined) {
+        const steered = core.steerSession(wakeSession, wakePrompt, { force: true, noRewind: true });
+        if (steered.accepted) return "delivered";
+        await activeTurnPromise?.catch(() => {});
+        return "retry";
+      }
+      const wakeController = new AbortController();
+      activeController = wakeController;
+      wakeSession.autoWakeController = wakeController;
+      let wakeOutcome: "delivered" | "cancelled" = "cancelled";
+      let runWake!: Promise<void>;
+      runWake = (async () => {
+        host.startTurn();
+        try {
+          const sessionCfg = wakeSession.config ?? core.config;
+          host.setLogging(sessionCfg.sessionsLog, sessionCfg.dataDir);
+          const stopReason = await core.prompt(wakeSession, wakePrompt, host, wakeController.signal);
+          wakeOutcome = stopReason === "cancelled" ? "cancelled" : "delivered";
+          host.endTurn(wakeSession.tokenUsage);
+          if (stopReason !== "end_turn") {
+            process.stderr.write(`[stopped: ${stopReason}]\n`);
+          }
+        } catch (error) {
+          host.endTurn(wakeSession.tokenUsage);
+          process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+        } finally {
+          if (wakeSession.autoWakeController === wakeController) {
+            wakeSession.autoWakeController = undefined;
+          }
+          if (activeController === wakeController) activeController = undefined;
+          if (activeTurnPromise === runWake) activeTurnPromise = undefined;
+        }
+      })();
+      activeTurnPromise = runWake;
+      await runWake;
+      return wakeOutcome;
+    };
+  };
+  attachSubagentWake(session);
 
   const onSigint = () => {
     if (activeController !== undefined) {
@@ -334,10 +459,12 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         continue;
       }
       if (trimmed === "/undo") {
+        if (activeTurnPromise !== undefined) await activeTurnPromise.catch(() => {});
         process.stderr.write(`${await core.undoSession(session)}\n`);
         continue;
       }
       if (trimmed === "/redo") {
+        if (activeTurnPromise !== undefined) await activeTurnPromise.catch(() => {});
         process.stderr.write(`${await core.redoSession(session)}\n`);
         continue;
       }
@@ -372,11 +499,13 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         continue;
       }
       if (trimmed === "/branch" || trimmed.startsWith("/branch ")) {
+        if (activeTurnPromise !== undefined) await activeTurnPromise.catch(() => {});
         const title = trimmed.slice("/branch".length).trim();
         const branch = await core.branchSessionAsync(session, title);
         core.cancelBackgroundWork(session);
         await applyCatalogMetadata(core, branch, runtime);
         session = branch;
+        attachSubagentWake(session);
         pendingImages = [];
         process.stderr.write(
           `Created branch session ${branch.id}${branch.title === undefined ? "" : ` (${branch.title})`}. Switched to the branch.\n`,
@@ -458,6 +587,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
           core.cancelBackgroundWork(session);
           await applyCatalogMetadata(core, resumed, runtime);
           session = resumed;
+          attachSubagentWake(session);
           process.stderr.write(`Resumed session ${session.id} | model: ${session.model} | cwd: ${session.cwd}\n`);
         } catch (error) {
           process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -469,13 +599,22 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         core.cancelBackgroundWork(session);
         await applyCatalogMetadata(core, fresh, runtime);
         session = fresh;
+        attachSubagentWake(session);
         pendingImages = [];
         process.stderr.write(`Started a fresh session: ${session.id}\n`);
         continue;
       }
 
+      if (activeTurnPromise !== undefined) {
+        await activeTurnPromise.catch(() => {});
+      }
       const controller = new AbortController();
       activeController = controller;
+      let resolveUserTurn!: () => void;
+      const userTurnPromise = new Promise<void>((resolve) => {
+        resolveUserTurn = resolve;
+      });
+      activeTurnPromise = userTurnPromise;
       host.startTurn();
       const localCommand = /^\/(?:restore-git|recycle-bin)(?:\s|$)/u.test(trimmed);
       const content: PromptContent = {
@@ -530,11 +669,17 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
         host.endTurn(localCommand ? undefined : session.tokenUsage);
         process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
       } finally {
-        activeController = undefined;
+        if (activeController === controller) activeController = undefined;
+        if (activeTurnPromise === userTurnPromise) activeTurnPromise = undefined;
+        resolveUserTurn();
       }
     }
   } finally {
     if (core.catalog instanceof runtime.ModelCatalog) core.catalog.dispose();
+    const runningSubagents = session.activeSubagents?.size ?? 0;
+    if (runningSubagents > 0) {
+      process.stderr.write(`Cancelling ${runningSubagents} running subagent${runningSubagents === 1 ? "" : "s"} on exit...\n`);
+    }
     core.cancelBackgroundWork(session);
     await core.closeConfigUi();
     rl.close();

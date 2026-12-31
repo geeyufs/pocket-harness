@@ -637,6 +637,7 @@ test("parallel subagent image updates obey the parent quota with either client c
       const config = { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "test", model: "test", apiStyle: "chat", autoCompact: false, precomputeCompaction: false, requestRetries: 0, maxSteps: 4, requestTimeoutMs: 5000, shellTimeoutMs: 5000, dataDir: root, debug: false };
       const core = new HarnessCore(config, store);
       const session = await core.newSession(root);
+      session.waitForTurnWork = true;
       session.mcpTools = [{ modelName: "picture", mcpName: "picture", serverName: "mock", title: "picture", kind: "read", readOnly: true,
         definition: { type: "function", function: { name: "picture", description: "Return an image", parameters: { type: "object" } } },
         call: async ({ which }) => {

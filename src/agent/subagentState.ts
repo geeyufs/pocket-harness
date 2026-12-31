@@ -4,8 +4,11 @@ import { applyEfficientModeToPrompt, applyOperatorModeToPrompt, applyYapModeToPr
 import type { PersistedSubagentState, SessionSummary } from "../sessionStore.js";
 import { truncateMiddle } from "../tools.js";
 import type { StopReason } from "../types.js";
-import { type AgentSession, type ManagedSubagent, MAX_UNREAD_NOTICE_SUBAGENTS, SUBAGENT_TOOL_NAMES, type SubagentRunStatus } from "./types.js";
+import { newId } from "./helpers.js";
+import { type AgentSession, type ManagedSubagent, MAX_UNREAD_NOTICE_SUBAGENTS, SUBAGENT_TOOL_NAMES, type SubagentMessageRecord, type SubagentRunStatus } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
+
+const MAX_RECENT_SUBAGENT_MESSAGES = 20;
 
 export class SubagentStateManager {
   constructor(private readonly rt: AgentRuntime) {}
@@ -14,6 +17,43 @@ export class SubagentStateManager {
     const waiters = [...entry.waiters];
     entry.waiters.clear();
     for (const waiter of waiters) waiter();
+  }
+
+  recordSubagentMessage(
+    entry: ManagedSubagent,
+    from: "subagent" | "parent",
+    text: string,
+    options?: { waitForReply?: boolean; markUnread?: boolean },
+  ): SubagentMessageRecord {
+    const normalized = text.trim();
+    const record: SubagentMessageRecord = {
+      id: newId("smsg"),
+      from,
+      text: normalized,
+      at: new Date().toISOString(),
+      ...(options?.waitForReply === true ? { waitForReply: true } : {}),
+    };
+    const recent = (entry.recentMessages ??= []);
+    recent.push(record);
+    if (recent.length > MAX_RECENT_SUBAGENT_MESSAGES) {
+      recent.splice(0, recent.length - MAX_RECENT_SUBAGENT_MESSAGES);
+    }
+    entry.lastMessage = { from, text: normalized, at: record.at };
+    if (from === "subagent" && options?.markUnread !== false) {
+      const unread = (entry.unreadChildMessages ??= []);
+      unread.push(record);
+      if (unread.length > MAX_RECENT_SUBAGENT_MESSAGES) {
+        unread.splice(0, unread.length - MAX_RECENT_SUBAGENT_MESSAGES);
+      }
+    }
+    return record;
+  }
+
+  rejectPendingReply(entry: ManagedSubagent, error: Error): void {
+    const pending = entry.pendingReply;
+    if (pending === undefined) return;
+    entry.pendingReply = undefined;
+    pending.reject(error);
   }
 
   lastSubagentAssistantText(child: AgentSession, fromIndex = 0): string | undefined {
@@ -78,7 +118,7 @@ export class SubagentStateManager {
 
   syncChildFromParent(session: AgentSession, child: AgentSession): void {
     const childDisabledTools = [
-      ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES, "restore_git"]),
+      ...new Set([...(session.disabledTools ?? []), ...SUBAGENT_TOOL_NAMES, "restore_git", "ask_user"]),
     ];
     child.disabledTools = childDisabledTools;
     this.rt.sessions.setSessionFullAccess(child, session.fullAccess === true);
@@ -171,6 +211,28 @@ export class SubagentStateManager {
     return normalized.length === 0 ? undefined : truncateMiddle(normalized, 180);
   }
 
+  subagentLastMessagePreview(
+    entry: ManagedSubagent,
+  ): { text: string; from: "subagent" | "parent"; at?: string } | undefined {
+    if (entry.lastMessage !== undefined) {
+      const normalized = entry.lastMessage.text.replace(/\s+/gu, " ").trim();
+      if (normalized.length > 0) {
+        return {
+          text: truncateMiddle(normalized, 180),
+          from: entry.lastMessage.from,
+          at: entry.lastMessage.at,
+        };
+      }
+    }
+    const fallback = this.subagentResultPreview(entry);
+    if (fallback === undefined) return undefined;
+    return {
+      text: fallback,
+      from: "subagent",
+      ...(entry.finishedAt === undefined ? {} : { at: entry.finishedAt }),
+    };
+  }
+
   async persistSubagentState(
     parentSession: AgentSession,
     entry: ManagedSubagent,
@@ -179,6 +241,7 @@ export class SubagentStateManager {
   ): Promise<void> {
     if (parentSession.deleted === true || entry.session.deleted === true) return;
     const preview = this.subagentResultPreview(entry);
+    const lastMsg = this.subagentLastMessagePreview(entry);
     const isUndone = undone ?? parentSession.undoneSubagentIds?.has(entry.id) ?? false;
     entry.session.subagentState = {
       status: entry.status,
@@ -190,6 +253,8 @@ export class SubagentStateManager {
       ...(entry.unread ? { unread: true } : {}),
       ...(isUndone ? { undone: true } : {}),
       ...(preview === undefined ? {} : { resultPreview: preview }),
+      ...(lastMsg === undefined ? {} : { lastMessagePreview: lastMsg.text, lastMessageFrom: lastMsg.from }),
+      ...(lastMsg?.at === undefined ? {} : { lastMessageAt: lastMsg.at }),
     };
     await this.rt.core.persistSessionAsync(
       entry.session,
@@ -214,6 +279,9 @@ export class SubagentStateManager {
     error?: string;
     unread: boolean;
     resultPreview?: string;
+    lastMessagePreview?: string;
+    lastMessageFrom?: "subagent" | "parent";
+    lastMessageAt?: string;
     reloadedFromRunning: boolean;
   } {
     if (saved === undefined) {
@@ -242,6 +310,9 @@ export class SubagentStateManager {
       ...(saved.error === undefined ? {} : { error: saved.error }),
       unread: reloadedFromRunning ? true : saved.unread === true,
       ...(saved.resultPreview === undefined ? {} : { resultPreview: saved.resultPreview }),
+      ...(saved.lastMessagePreview === undefined ? {} : { lastMessagePreview: saved.lastMessagePreview }),
+      ...(saved.lastMessageFrom === undefined ? {} : { lastMessageFrom: saved.lastMessageFrom }),
+      ...(saved.lastMessageAt === undefined ? {} : { lastMessageAt: saved.lastMessageAt }),
       reloadedFromRunning,
     };
   }
@@ -277,6 +348,7 @@ export class SubagentStateManager {
         const childCfg = this.rt.context.configForSession(loaded);
         loaded.systemPrompt = buildSystemPrompt(loaded.workspace, session.clientSystemPrompt, {
           disabledTools: loaded.disabledTools,
+          isSubagent: true,
           fullAccess: loaded.fullAccess === true,
           efficientMode: effectiveEfficientMode,
           operatorMode: effectiveOperatorMode,
@@ -324,6 +396,17 @@ export class SubagentStateManager {
           ...(restored.stopReason === undefined ? {} : { stopReason: restored.stopReason }),
           ...(restored.error === undefined ? {} : { error: restored.error }),
           ...(result === undefined ? {} : { result }),
+          ...(restored.lastMessagePreview === undefined
+            ? result === undefined
+              ? {}
+              : { lastMessage: { from: "subagent", text: result, at: restored.finishedAt ?? loaded.updatedAt } }
+            : {
+                lastMessage: {
+                  from: restored.lastMessageFrom ?? "subagent",
+                  text: restored.lastMessagePreview,
+                  at: restored.lastMessageAt ?? restored.finishedAt ?? loaded.updatedAt,
+                },
+              }),
           turnCount: restored.turns,
           background: false,
           cancelRequested: restored.status === "cancelled",
@@ -334,6 +417,8 @@ export class SubagentStateManager {
           runId: 0,
           waiters: new Set(),
         };
+        loaded.subagentParentSession = session;
+        loaded.subagentEntry = entry;
         if (!this.rt.runningSubagentIds.has(entry.id)) {
           (session.subagents ??= new Map()).set(entry.id, entry);
         }
@@ -365,6 +450,15 @@ export class SubagentStateManager {
     background: boolean;
     unread: boolean;
     cancelling?: boolean;
+    waitingForReply?: boolean;
+    pendingQuestion?: string;
+    activeTool?: string;
+    lastTool?: string;
+    unreadMessageCount?: number;
+    lastUnreadMessage?: string;
+    lastMessage?: string;
+    lastMessageFrom?: "subagent" | "parent";
+    lastMessageAt?: string;
     resultPreview?: string;
     reloadedFromRunning?: boolean;
   }> {
@@ -381,6 +475,14 @@ export class SubagentStateManager {
         background: boolean;
         unread: boolean;
         cancelling?: boolean;
+        waitingForReply?: boolean;
+        pendingQuestion?: string;
+        activeTool?: string;
+        lastTool?: string;
+        unreadMessageCount?: number;
+        lastMessage?: string;
+        lastMessageFrom?: "subagent" | "parent";
+        lastMessageAt?: string;
         resultPreview?: string;
         reloadedFromRunning?: boolean;
       }
@@ -394,6 +496,7 @@ export class SubagentStateManager {
         summary.updatedAt,
         1,
       );
+      const lastMsg = restored.lastMessagePreview ?? restored.resultPreview;
       byId.set(summary.id, {
         id: summary.id,
         title: summary.title ?? "Subagent",
@@ -404,13 +507,26 @@ export class SubagentStateManager {
         ...(restored.stopReason === undefined ? {} : { stopReason: restored.stopReason }),
         background: false,
         unread: restored.unread,
+        ...(lastMsg === undefined ? {} : { lastMessage: lastMsg, lastMessageFrom: restored.lastMessageFrom ?? "subagent" }),
+        ...(restored.lastMessageAt === undefined ? {} : { lastMessageAt: restored.lastMessageAt }),
         ...(restored.resultPreview === undefined ? {} : { resultPreview: restored.resultPreview }),
         ...(restored.reloadedFromRunning ? { reloadedFromRunning: true } : {}),
       });
     }
     for (const entry of session.subagents?.values() ?? []) {
       const preview = this.subagentResultPreview(entry);
+      const lastMsg = this.subagentLastMessagePreview(entry);
       const displayStatus = entry.status === "running" && entry.cancelRequested ? "cancelling" : entry.status;
+      const waitingForReply = entry.status === "running" && entry.pendingReply !== undefined;
+      const unreadMessageCount = entry.unreadChildMessages?.length ?? 0;
+      const latestUnreadRaw =
+        unreadMessageCount > 0
+          ? entry.unreadChildMessages![unreadMessageCount - 1]!.text.replace(/\s+/gu, " ").trim()
+          : undefined;
+      const lastUnreadMessage =
+        latestUnreadRaw !== undefined && latestUnreadRaw.length > 0
+          ? truncateMiddle(latestUnreadRaw, 180)
+          : undefined;
       byId.set(entry.id, {
         id: entry.id,
         title: entry.title,
@@ -422,6 +538,13 @@ export class SubagentStateManager {
         background: entry.background,
         unread: entry.unread,
         ...(displayStatus === "cancelling" ? { cancelling: true } : {}),
+        ...(waitingForReply ? { waitingForReply: true, pendingQuestion: truncateMiddle(entry.pendingReply!.question.replace(/\s+/gu, " ").trim(), 160) } : {}),
+        ...(entry.status === "running" && entry.activeTool !== undefined ? { activeTool: entry.activeTool } : {}),
+        ...(entry.status === "running" && entry.lastTool !== undefined ? { lastTool: entry.lastTool } : {}),
+        ...(unreadMessageCount > 0 ? { unreadMessageCount } : {}),
+        ...(lastUnreadMessage === undefined ? {} : { lastUnreadMessage }),
+        ...(lastMsg === undefined ? {} : { lastMessage: lastMsg.text, lastMessageFrom: lastMsg.from }),
+        ...(lastMsg?.at === undefined ? {} : { lastMessageAt: lastMsg.at }),
         ...(preview === undefined ? {} : { resultPreview: preview }),
         ...(entry.reloadedFromRunning ? { reloadedFromRunning: true } : {}),
       });
@@ -448,18 +571,35 @@ export class SubagentStateManager {
       status: string;
       turns: number;
       unread?: boolean;
+      waitingForReply?: boolean;
+      pendingQuestion?: string;
+      unreadMessageCount?: number;
+      lastUnreadMessage?: string;
+      lastMessage?: string;
       resultPreview?: string;
       reloadedFromRunning?: boolean;
     }[],
   ): string | undefined {
     if (session.subagentParentSessionId !== undefined) return undefined;
     const allUnread = (snapshots ?? this.listSubagentSnapshots(session)).filter(
-      (item) => item.status !== "running" && item.unread === true,
+      (item) =>
+        (item.status !== "running" && item.unread === true) ||
+        item.waitingForReply === true ||
+        (item.unreadMessageCount ?? 0) > 0,
     );
     if (allUnread.length === 0) return undefined;
     const selected = allUnread.slice(-MAX_UNREAD_NOTICE_SUBAGENTS);
     const omitted = allUnread.length - selected.length;
     const lines = selected.map((item) => {
+      if (item.waitingForReply === true) {
+        const q = item.pendingQuestion !== undefined ? ` — "${truncateMiddle(item.pendingQuestion, 160)}"` : "";
+        return `- subagent_id: ${item.id} [waiting_for_reply, turns=${item.turns}]: ${item.title}${q} (reply with subagent_send)`;
+      }
+      if (item.status === "running" && (item.unreadMessageCount ?? 0) > 0) {
+        const previewText = item.lastUnreadMessage ?? item.lastMessage;
+        const msg = previewText !== undefined ? ` — ${truncateMiddle(previewText, 160)}` : "";
+        return `- subagent_id: ${item.id} [running, ${item.unreadMessageCount} unread msg, turns=${item.turns}]: ${item.title}${msg}`;
+      }
       const note = item.reloadedFromRunning
         ? " (was running before session reload and is now cancelled)"
         : item.resultPreview !== undefined
@@ -469,8 +609,8 @@ export class SubagentStateManager {
     });
     const header =
       omitted > 0
-        ? `Background subagent updates (showing ${selected.length} of ${allUnread.length} uncollected results, ${omitted} omitted — call subagent_list to view all or subagent_status to read full output):`
-        : "Background subagent updates (uncollected results — call subagent_status to read full output):";
+        ? `Subagent updates (showing ${selected.length} of ${allUnread.length} uncollected results/messages, ${omitted} omitted — call subagent_list to view all or subagent_status to read full output):`
+        : "Subagent updates (uncollected results/messages — call subagent_status to read full output or subagent_send to reply):";
     return `${header}\n${lines.join("\n")}`;
   }
 
@@ -519,12 +659,22 @@ export class SubagentStateManager {
 
   formatSubagentSnapshot(
     entry: ManagedSubagent,
-    options?: { waitTimedOutMs?: number },
+    options?: {
+      waitTimedOutMs?: number;
+      interruptedBySiblingQuestion?: boolean;
+      unreadMessages?: readonly SubagentMessageRecord[];
+    },
   ): {
     output: string;
     rawOutput: Record<string, unknown>;
   } {
-    const displayStatus = entry.status === "running" && entry.cancelRequested ? "cancelling" : entry.status;
+    const waitingForReply = entry.status === "running" && entry.pendingReply !== undefined;
+    const displayStatus =
+      entry.status === "running" && entry.cancelRequested
+        ? "cancelling"
+        : waitingForReply
+          ? "waiting_for_reply"
+          : entry.status;
     const lines = [
       `subagent_id: ${entry.id}`,
       `Title: ${entry.title}`,
@@ -538,24 +688,52 @@ export class SubagentStateManager {
       entry.status === "running"
         ? this.lastSubagentAssistantText(entry.session, entry.runTranscriptStart)
         : entry.result;
+    const unreadMessages = options?.unreadMessages ?? entry.unreadChildMessages ?? [];
+    const recentMessages = entry.recentMessages ?? [];
     if (entry.status === "running") {
       lines.push(`Steps: ${entry.stepCount}`);
       if (entry.activeTool !== undefined) lines.push(`Current activity: ${entry.activeTool}`);
       else if (entry.lastTool !== undefined) lines.push(`Last activity: ${entry.lastTool}`);
-      if (options?.waitTimedOutMs !== undefined) {
-        lines.push(`Wait timed out after ${options.waitTimedOutMs} ms; subagent is still running in background.`);
+      if (waitingForReply && entry.pendingReply !== undefined) {
+        lines.push(`Waiting for reply: yes`);
+        lines.push(
+          `Note: Subagent is paused waiting for your reply. Use subagent_send with subagent_id: "${entry.id}" to respond.`,
+        );
+        lines.push("", "Pending question:", entry.pendingReply.question);
+      } else if (options?.interruptedBySiblingQuestion === true) {
+        lines.push("Note: Returned early because another subagent is waiting for your reply; this subagent is still running.");
+      } else if (options?.waitTimedOutMs !== undefined) {
+        lines.push(`Wait timed out after ${options.waitTimedOutMs} ms; subagent is still running.`);
       } else if (entry.cancelRequested) {
         lines.push("Note: Cancellation requested; subagent is still unwinding.");
       } else {
-        lines.push("Note: Still running in background.");
+        lines.push("Note: Still running.");
+      }
+      if (unreadMessages.length > 0) {
+        lines.push("", "Unread messages from subagent:");
+        for (const msg of unreadMessages) {
+          lines.push(`- [${msg.at}] ${msg.text}`);
+        }
       }
       if (latestText !== undefined) {
         lines.push("", "Latest output:", latestText);
       }
     } else if (entry.status === "completed") {
+      if (unreadMessages.length > 0) {
+        lines.push("", "Unread messages from subagent:");
+        for (const msg of unreadMessages) {
+          lines.push(`- [${msg.at}] ${msg.text}`);
+        }
+      }
       lines.push("", "Result:", latestText ?? "(subagent returned no final text)");
     } else if (entry.status === "failed") {
       lines.push("", `Error: ${entry.error ?? "Subagent failed."}`);
+      if (unreadMessages.length > 0) {
+        lines.push("", "Unread messages from subagent:");
+        for (const msg of unreadMessages) {
+          lines.push(`- [${msg.at}] ${msg.text}`);
+        }
+      }
       if (latestText !== undefined) {
         lines.push("", "Last output:", latestText);
       }
@@ -566,9 +744,18 @@ export class SubagentStateManager {
           ? "Note: Subagent was running before session reload and is now cancelled."
           : "Note: Subagent was cancelled.",
       );
+      if (unreadMessages.length > 0) {
+        lines.push("", "Unread messages from subagent:");
+        for (const msg of unreadMessages) {
+          lines.push(`- [${msg.at}] ${msg.text}`);
+        }
+      }
       if (latestText !== undefined) {
         lines.push("", "Last output:", latestText);
       }
+    }
+    if (entry.lastMessage !== undefined && entry.lastMessage.text !== latestText && entry.lastMessage.text !== entry.pendingReply?.question) {
+      lines.push("", `Last message (${entry.lastMessage.from} at ${entry.lastMessage.at}):`, entry.lastMessage.text);
     }
     const rawOutput: Record<string, unknown> = {
       session_id: entry.id,
@@ -576,6 +763,13 @@ export class SubagentStateManager {
       title: entry.title,
       status: displayStatus,
       ...(displayStatus === "cancelling" ? { cancelling: true } : {}),
+      ...(waitingForReply && entry.pendingReply !== undefined
+        ? {
+            waiting_for_reply: true,
+            pending_question: entry.pendingReply.question,
+            pending_question_at: entry.pendingReply.requestedAt,
+          }
+        : {}),
       turns: entry.turnCount,
       unread: entry.unread,
       started_at: entry.startedAt,
@@ -592,6 +786,15 @@ export class SubagentStateManager {
         ? {}
         : { wait_timed_out: true, timeout_ms: options.waitTimedOutMs }),
       ...(latestText === undefined ? {} : { result: latestText }),
+      ...(entry.lastMessage === undefined
+        ? {}
+        : {
+            last_message: entry.lastMessage.text,
+            last_message_from: entry.lastMessage.from,
+            last_message_at: entry.lastMessage.at,
+          }),
+      ...(unreadMessages.length > 0 ? { unread_messages: unreadMessages } : {}),
+      ...(recentMessages.length > 0 ? { recent_messages: recentMessages } : {}),
       ...(entry.error === undefined ? {} : { error: entry.error }),
     };
     return { output: lines.join("\n"), rawOutput };
@@ -601,24 +804,46 @@ export class SubagentStateManager {
     entry: ManagedSubagent,
     timeoutMs: number,
     signal: AbortSignal,
-  ): Promise<{ timedOut: boolean }> {
+    options?: { ignorePendingReply?: boolean; siblingInterruptWaiters?: Set<() => void> },
+  ): Promise<{ timedOut: boolean; waitingForReply?: boolean; interruptedBySiblingQuestion?: boolean }> {
     if (signal.aborted) throw abortError();
     if (entry.status !== "running") return { timedOut: false };
-    return await new Promise<{ timedOut: boolean }>((resolve, reject) => {
+    if (options?.ignorePendingReply !== true && entry.pendingReply !== undefined) {
+      return { timedOut: false, waitingForReply: true };
+    }
+    return await new Promise<{ timedOut: boolean; waitingForReply?: boolean; interruptedBySiblingQuestion?: boolean }>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
       const cleanup = () => {
         if (timer !== undefined) clearTimeout(timer);
         signal.removeEventListener("abort", onAbort);
         entry.waiters.delete(onDone);
+        options?.siblingInterruptWaiters?.delete(onSiblingInterrupt);
       };
-      const finish = (timedOut: boolean) => {
+      const finish = (timedOut: boolean, waitingForReply = false, interruptedBySiblingQuestion = false) => {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve({ timedOut });
+        resolve({
+          timedOut,
+          ...(waitingForReply ? { waitingForReply: true } : {}),
+          ...(interruptedBySiblingQuestion ? { interruptedBySiblingQuestion: true } : {}),
+        });
       };
-      const onDone = () => finish(false);
+      const onDone = () => {
+        if (entry.status !== "running") {
+          finish(false, false, false);
+          return;
+        }
+        if (options?.ignorePendingReply !== true && entry.pendingReply !== undefined) {
+          finish(false, true, false);
+        }
+      };
+      const onSiblingInterrupt = () => {
+        if (entry.status === "running" && entry.pendingReply === undefined) {
+          finish(false, false, true);
+        }
+      };
       const onAbort = () => {
         if (settled) return;
         settled = true;
@@ -626,6 +851,7 @@ export class SubagentStateManager {
         reject(abortError());
       };
       entry.waiters.add(onDone);
+      options?.siblingInterruptWaiters?.add(onSiblingInterrupt);
       signal.addEventListener("abort", onAbort, { once: true });
       if (timeoutMs > 0) {
         timer = setTimeout(() => finish(entry.status === "running"), timeoutMs);

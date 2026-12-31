@@ -105,7 +105,7 @@ import { projectsOverlap } from "../recycleBin/activity.js";
 import { BrowserBin } from "../recycleBin/browser.js";
 import { binPath, projectFor } from "../recycleBin/store.js";
 import { errorMessage, expandDisabledTools, newId, toStoredSession } from "./helpers.js";
-import type { AgentSession, SessionCheckpoint } from "./types.js";
+import { type AgentSession, type SessionCheckpoint, SUBAGENT_TOOL_NAMES } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 
 export function privateStoragePaths(dataDir: string | undefined): string[] {
@@ -210,6 +210,7 @@ export class SessionManager {
       workspace,
       systemPrompt: buildSystemPrompt(workspace, clientSystemPrompt, {
         ...(disabledTools === undefined ? {} : { disabledTools }),
+        ...(options?.subagentParentSessionId === undefined ? {} : { isSubagent: true }),
         fullAccess,
         efficientMode: effectiveEfficientMode,
         operatorMode: effectiveOperatorMode,
@@ -374,7 +375,14 @@ export class SessionManager {
       }
     }
     workspace.allowReadableDir(this.rt.store.tempImageDirectory(stored.id));
+    const isSubagentSession = stored.subagentParentSessionId !== undefined;
+    // Standalone resume of a subagent has no live parent session, so keep both ask_user and message_parent disabled;
+    // resolveManagedSubagent re-enables message_parent when attaching the subagent to its live parent.
+    const loadedDisabledTools = isSubagentSession
+      ? [...new Set([...SUBAGENT_TOOL_NAMES, "restore_git", "ask_user", "message_parent"])]
+      : undefined;
     const systemPrompt = buildSystemPrompt(workspace, effectiveSystemPrompt, {
+      ...(loadedDisabledTools === undefined ? {} : { disabledTools: loadedDisabledTools }),
       fullAccess,
       efficientMode: effectiveEfficientMode,
       operatorMode: effectiveOperatorMode,
@@ -439,6 +447,7 @@ export class SessionManager {
       config: structuredClone(effectiveConfig),
       configGeneration: options?.configGeneration ?? this.rt.configReloadGeneration,
       fullAccess,
+      ...(loadedDisabledTools === undefined ? {} : { disabledTools: loadedDisabledTools }),
       planMode: stored.planMode === true,
       approvedWebSites:
         stored.approvedWebSites !== undefined && stored.approvedWebSites.length > 0

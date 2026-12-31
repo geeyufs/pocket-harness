@@ -496,6 +496,16 @@ export function parseStoredSession(value: unknown): StoredSession {
             ...(typeof (record.subagentState as { resultPreview?: unknown }).resultPreview === "string"
               ? { resultPreview: (record.subagentState as PersistedSubagentState).resultPreview }
               : {}),
+            ...(typeof (record.subagentState as { lastMessagePreview?: unknown }).lastMessagePreview === "string"
+              ? { lastMessagePreview: (record.subagentState as PersistedSubagentState).lastMessagePreview }
+              : {}),
+            ...((record.subagentState as { lastMessageFrom?: unknown }).lastMessageFrom === "subagent" ||
+                (record.subagentState as { lastMessageFrom?: unknown }).lastMessageFrom === "parent"
+              ? { lastMessageFrom: (record.subagentState as PersistedSubagentState).lastMessageFrom }
+              : {}),
+            ...(typeof (record.subagentState as { lastMessageAt?: unknown }).lastMessageAt === "string"
+              ? { lastMessageAt: (record.subagentState as PersistedSubagentState).lastMessageAt }
+              : {}),
           },
         }
       : {}),

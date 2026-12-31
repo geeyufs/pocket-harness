@@ -70,7 +70,12 @@ export class ContextUsageManager {
     allBindings: readonly McpToolBinding[],
   ): ToolDefinition[] {
     const disabled = new Set(session.disabledTools ?? []);
-    if (session.subagentParentSessionId !== undefined) disabled.add("restore_git");
+    if (session.subagentParentSessionId !== undefined) {
+      disabled.add("restore_git");
+      disabled.add("ask_user");
+    } else {
+      disabled.add("message_parent");
+    }
     const builtins = TOOL_DEFINITIONS.filter((tool) => !disabled.has(tool.function.name));
     if (session.planMode) {
       return builtins.flatMap((tool) => {

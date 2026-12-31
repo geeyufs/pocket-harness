@@ -5,7 +5,7 @@ import type { LlmResult } from "../llm.js";
 import type { SessionStore } from "../sessionStore.js";
 import type { ForegroundCancelResult } from "../tools.js";
 import type { AgentHost, ClientSystemPrompt, McpToolBinding, PromptContent, StopReason, TokenUsage, WireMessage } from "../types.js";
-import type { AgentSession, SessionCheckpoint, SteerSessionResult } from "./types.js";
+import type { AgentSession, ManagedSubagent, SessionCheckpoint, SteerSessionResult } from "./types.js";
 import type { AgentRuntime } from "./runtime.js";
 import { ContextUsageManager, toolDefinitionsFingerprint } from "./contextUsage.js";
 import { CompactionManager } from "./compaction.js";
@@ -283,8 +283,16 @@ export class HarnessCore {
     return this.rt.promptRunner.prompt(session, prompt, host, signal);
   }
 
-  steerSession(session: AgentSession, prompt: PromptContent): SteerSessionResult {
-    return this.rt.promptRunner.steer(session, prompt);
+  persistSubagentState(session: AgentSession, entry: ManagedSubagent): Promise<void> {
+    return this.rt.subagentState.persistSubagentState(session, entry);
+  }
+
+  steerSession(
+    session: AgentSession,
+    prompt: PromptContent,
+    options?: { force?: boolean; noRewind?: boolean },
+  ): SteerSessionResult {
+    return this.rt.promptRunner.steer(session, prompt, options);
   }
 
   // Retained as private delegates so existing JavaScript unit tests can still

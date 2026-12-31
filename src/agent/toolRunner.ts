@@ -175,6 +175,7 @@ export class ToolRunnerManager {
     if (
       descriptor.name === "ask_user" ||
       descriptor.name === "update_todos" ||
+      descriptor.name === "message_parent" ||
       SUBAGENT_TOOL_NAME_SET.has(descriptor.name)
     ) {
       const outcome =
@@ -182,17 +183,19 @@ export class ToolRunnerManager {
           ? await this.rt.toolPermissions.runAskUserToolCall(call, args, host, signal)
           : descriptor.name === "update_todos"
             ? await this.rt.toolPermissions.runTodoToolCall(session, call, args, host)
-            : descriptor.name === "subagent"
-              ? await this.rt.subagentTools.runSubagentToolCall(session, call, args, host, signal, reservedImages)
-              : descriptor.name === "subagent_status"
-                ? await this.rt.subagentTools.runSubagentStatusToolCall(session, call, args, host)
-                : descriptor.name === "subagent_wait"
-                  ? await this.rt.subagentTools.runSubagentWaitToolCall(session, call, args, host, signal)
-                  : descriptor.name === "subagent_send"
-                    ? await this.rt.subagentTools.runSubagentSendToolCall(session, call, args, host, signal, reservedImages)
-                    : descriptor.name === "subagent_cancel"
-                      ? await this.rt.subagentTools.runSubagentCancelToolCall(session, call, args, host, signal)
-                      : await this.rt.subagentTools.runSubagentListToolCall(session, call, host);
+            : descriptor.name === "message_parent"
+              ? await this.rt.subagentTools.runMessageParentToolCall(session, call, args, host, signal)
+              : descriptor.name === "subagent"
+                ? await this.rt.subagentTools.runSubagentToolCall(session, call, args, host, signal, reservedImages)
+                : descriptor.name === "subagent_status"
+                  ? await this.rt.subagentTools.runSubagentStatusToolCall(session, call, args, host)
+                  : descriptor.name === "subagent_wait"
+                    ? await this.rt.subagentTools.runSubagentWaitToolCall(session, call, args, host, signal)
+                    : descriptor.name === "subagent_send"
+                      ? await this.rt.subagentTools.runSubagentSendToolCall(session, call, args, host, signal, reservedImages)
+                      : descriptor.name === "subagent_cancel"
+                        ? await this.rt.subagentTools.runSubagentCancelToolCall(session, call, args, host, signal)
+                        : await this.rt.subagentTools.runSubagentListToolCall(session, call, host);
       let afterHook: HookOutcome;
       try {
         afterHook = await this.rt.extensions.runHooks(

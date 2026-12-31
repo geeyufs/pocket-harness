@@ -35,6 +35,9 @@ export interface PersistedSubagentState {
   unread?: boolean;
   undone?: boolean;
   resultPreview?: string;
+  lastMessagePreview?: string;
+  lastMessageFrom?: "subagent" | "parent";
+  lastMessageAt?: string;
 }
 
 export interface StoredSession {

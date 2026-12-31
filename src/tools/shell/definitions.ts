@@ -251,17 +251,12 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent",
       description:
-        "Delegate an isolated task to a child subagent session. Use foreground (default) when your next step needs the answer, or pass background: true to continue other work while it runs. Multiple subagents can be invoked in parallel. Child sessions inherit workspace and external tools and cannot nest further.",
+        "Start an isolated child subagent session and return its subagent_id immediately. Multiple subagents can run in parallel. Use subagent_wait (pass timeout_ms: 0 for no timeout) to wait for a result or question, subagent_status to check progress and messages, subagent_send to message or steer it, and subagent_cancel to stop it. Child sessions inherit workspace and external tools and cannot nest further.",
       parameters: {
         type: "object",
         properties: {
           description: { type: "string", description: "Required short title for the child session. Name it after the task you are delegating." },
           prompt: { type: "string", description: "Complete self-contained task prompt." },
-          background: {
-            type: "boolean",
-            description:
-              "Start the subagent in the background and return its subagent_id immediately. Use subagent_wait to collect the result, subagent_status to check progress, subagent_cancel to stop it, and subagent_send after it finishes.",
-          },
         },
         required: ["description", "prompt"],
         additionalProperties: false,
@@ -273,7 +268,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_status",
       description:
-        "Read a subagent's current status, turn count, active step/tool progress (while running), and final answer (when finished). Reading a finished background subagent marks its result as read.",
+        "Read a subagent's current status (including waiting_for_reply), turn count, active step/tool progress (while running), unread messages from it, last message, and final answer (when finished). Reading a finished subagent marks its result and messages as read.",
       parameters: {
         type: "object",
         properties: {
@@ -289,17 +284,17 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_wait",
       description:
-        "Wait for a running background subagent to finish, up to timeout_ms, then return its status and final answer (or a timeout notice with current progress if still running).",
+        "Wait for a running subagent to finish or ask a question (waiting_for_reply), up to timeout_ms (or with no timeout when timeout_ms is 0), then return its status, pending question or final answer, and latest message.",
       parameters: {
         type: "object",
         properties: {
           subagent_id: { type: "string", description: "Subagent session id." },
           timeout_ms: {
             type: "integer",
-            minimum: 1000,
+            minimum: 0,
             maximum: MAX_TIMER_DELAY_MS,
             description:
-              `Maximum wait in milliseconds. Defaults to the harness shell timeout (min 1000; max ${MAX_SUBAGENT_WAIT_TIMEOUT_MS}, or the configured shell timeout when higher).`,
+              `Maximum wait in milliseconds. Pass 0 to wait with no timeout until the subagent finishes or asks a question. Defaults to the harness shell timeout (otherwise min 1000; max ${MAX_SUBAGENT_WAIT_TIMEOUT_MS}, or the configured shell timeout when higher).`,
           },
         },
         required: ["subagent_id"],
@@ -312,17 +307,12 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_send",
       description:
-        "Continue a completed, failed, or cancelled subagent with a follow-up prompt (preserving its conversation history). Fails if the subagent is still running. Blocks until the follow-up finishes unless background: true is passed.",
+        "Send a message to a subagent. If the subagent is paused waiting for a reply, delivers your answer immediately so it resumes. If it is actively running, delivers your message live via steering so it sees it on its next step without stopping its work. If it has completed, failed, or been cancelled, starts a follow-up turn (preserving its conversation history) and returns immediately.",
       parameters: {
         type: "object",
         properties: {
-          subagent_id: { type: "string", description: "Existing finished or stopped subagent session id." },
-          prompt: { type: "string", description: "Follow-up task prompt for the subagent." },
-          background: {
-            type: "boolean",
-            description:
-              "Run the follow-up in the background and return immediately. Defaults to false (waits for the reply).",
-          },
+          subagent_id: { type: "string", description: "Target subagent session id." },
+          prompt: { type: "string", description: "Message, reply, or follow-up prompt for the subagent." },
         },
         required: ["subagent_id", "prompt"],
         additionalProperties: false,
@@ -334,7 +324,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_cancel",
       description:
-        "Cancel a running background subagent and any background work it started, waiting up to timeout_ms for it to unwind. If it is still unwinding when timeout_ms elapses, returns immediately so you can check subagent_status later.",
+        "Cancel a running subagent and any background work it started, waiting up to timeout_ms for it to unwind. If it is still unwinding when timeout_ms elapses, returns immediately so you can check subagent_status later.",
       parameters: {
         type: "object",
         properties: {
@@ -356,10 +346,38 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_list",
       description:
-        "List subagents started in this session with their statuses, turn counts, and unread markers for uncollected background results.",
+        "List subagents started in this session with their statuses (including waiting_for_reply), turn counts, active tool, unread markers, and last message preview.",
       parameters: {
         type: "object",
         properties: {},
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "message_parent",
+      description:
+        "Send a message to the main agent that started you. Use wait_for_reply: false (default) for quick progress updates or findings without pausing your work, or wait_for_reply: true to ask a question and pause until the main agent replies (or timeout_ms elapses).",
+      parameters: {
+        type: "object",
+        properties: {
+          message: { type: "string", description: "The update, finding, blocker, or question to send to the main agent." },
+          wait_for_reply: {
+            type: "boolean",
+            description:
+              "When true, pause and wait for the main agent to reply via subagent_send. Defaults to false.",
+          },
+          timeout_ms: {
+            type: "integer",
+            minimum: 1000,
+            maximum: MAX_TIMER_DELAY_MS,
+            description:
+              `Maximum time in milliseconds to wait for a reply when wait_for_reply is true. Defaults to the harness shell timeout (min 1000; max ${MAX_SUBAGENT_WAIT_TIMEOUT_MS}, or the configured shell timeout when higher).`,
+          },
+        },
+        required: ["message"],
         additionalProperties: false,
       },
     },

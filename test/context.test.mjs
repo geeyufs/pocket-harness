@@ -662,6 +662,7 @@ test("loaded skills are tracked, re-injected after compaction, persisted, and sh
     assert.match(afterCompactTrailing.content, /Updated strict rule\./);
 
     // Subagent receives neutral suggested-skills carry-over for active skills.
+    session.waitForTurnWork = true;
     assert.equal(await core.prompt(session, { text: "Spawn child" }, host, signal), "end_turn");
     const childCall = calls.find((call) => lastUserText(call) === "Child task");
     assert.ok(childCall, "expected subagent model call");
@@ -845,6 +846,7 @@ test("subagent carries over all active loaded skills with neutral wording", asyn
 
     // Mixed: both normal and manual-only active skills carry over with neutral wording.
     const mixedSession = await core.newSession(workspace);
+    mixedSession.waitForTurnWork = true;
     assert.equal(await core.prompt(mixedSession, { text: "Load both" }, host, signal), "end_turn");
     assert.equal(await core.prompt(mixedSession, { text: "Spawn child" }, host, signal), "end_turn");
     const mixedChildCall = calls.find((call) => lastUserText(call) === "Child task");
@@ -858,6 +860,7 @@ test("subagent carries over all active loaded skills with neutral wording", asyn
 
     // Manual-only: active manual-only skill still carries over with neutral wording.
     const manualOnlySession = await core.newSession(workspace);
+    manualOnlySession.waitForTurnWork = true;
     assert.equal(await core.prompt(manualOnlySession, { text: "Load manual only" }, host, signal), "end_turn");
     const callsBeforeManual = calls.length;
     assert.equal(await core.prompt(manualOnlySession, { text: "Spawn child" }, host, signal), "end_turn");

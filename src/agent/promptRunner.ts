@@ -45,13 +45,27 @@ const MAX_AUTO_OUTPUT_LIMIT_RETRIES = 3;
 export class PromptRunner {
   constructor(private readonly rt: AgentRuntime) {}
 
-  steer(session: AgentSession, prompt: PromptContent): SteerSessionResult {
+  steer(
+    session: AgentSession,
+    prompt: PromptContent,
+    options?: {
+      force?: boolean;
+      noRewind?: boolean;
+      onConsumed?: () => void;
+      shouldDeliver?: () => boolean;
+      rejectAtMaxSteps?: boolean;
+    },
+  ): SteerSessionResult {
     const cfg = this.rt.context.configForSession(session);
-    if (cfg.steerMode === false) {
+    if (options?.force !== true && cfg.steerMode === false) {
       return { accepted: false, rewinding: false, reason: "disabled" };
     }
     const steerState = session.activeTurnSteer;
-    if (session.deleted === true || steerState === undefined) {
+    if (
+      session.deleted === true ||
+      steerState === undefined ||
+      (options?.rejectAtMaxSteps === true && steerState.atMaxSteps === true)
+    ) {
       return { accepted: false, rewinding: false, reason: "not_active" };
     }
     const hasContent =
@@ -98,13 +112,28 @@ export class PromptRunner {
         error: `Model "${activeModel}" does not support audio input. Remove the audio or choose a model that supports audio.`,
       };
     }
-    const hasPromptHooks = session.hooks?.some((hook) => hook.event === "userPromptSubmit") === true;
-    const rewindEnabled = cfg.steerRewindStep === true;
+    const hasPromptHooks =
+      prompt.origin !== "tool" &&
+      session.hooks?.some((hook) => hook.event === "userPromptSubmit") === true;
+    const rewindEnabled = options?.noRewind !== true && cfg.steerRewindStep === true;
+    const notifyWakeWaiters = () => {
+      if (session.subagentWakeWaiters !== undefined && session.subagentWakeWaiters.size > 0) {
+        const waiters = [...session.subagentWakeWaiters];
+        session.subagentWakeWaiters.clear();
+        for (const waiter of waiters) waiter();
+      }
+    };
     if (hasPromptHooks) {
       const hookPromise = this.rt.extensions
         .runHooks(session, "userPromptSubmit", { prompt: prompt.text }, steerState.turnSignal)
         .catch(() => ({ denied: false, output: "" }));
-      steerState.pending.push({ prompt, hookPromise });
+      steerState.pending.push({
+        prompt,
+        hookPromise,
+        ...(options?.onConsumed === undefined ? {} : { onConsumed: options.onConsumed }),
+        ...(options?.shouldDeliver === undefined ? {} : { shouldDeliver: options.shouldDeliver }),
+      });
+      notifyWakeWaiters();
       if (rewindEnabled) {
         void hookPromise.then((outcome) => {
           if (
@@ -120,7 +149,12 @@ export class PromptRunner {
       }
       return { accepted: true, rewinding: false };
     }
-    steerState.pending.push({ prompt });
+    steerState.pending.push({
+      prompt,
+      ...(options?.onConsumed === undefined ? {} : { onConsumed: options.onConsumed }),
+      ...(options?.shouldDeliver === undefined ? {} : { shouldDeliver: options.shouldDeliver }),
+    });
+    notifyWakeWaiters();
     if (rewindEnabled && steerState.modelStepController !== undefined) {
       steerState.rewindRequested = true;
       steerState.modelStepController.abort();
@@ -134,22 +168,33 @@ export class PromptRunner {
     steerState: ActiveTurnSteerState,
     host: AgentHost,
     signal: AbortSignal,
+    expiryChecks?: Array<{ msg: WireMessage; resolve: () => string | undefined }>,
   ): Promise<boolean> {
     let applied = 0;
     while (steerState.pending.length > 0) {
       const entry = steerState.pending.shift()!;
+      if (entry.shouldDeliver !== undefined && !entry.shouldDeliver()) {
+        continue;
+      }
       const item = entry.prompt;
       throwIfAborted(signal);
       let text = item.text;
+      if (item.resolveText !== undefined) {
+        const resolved = item.resolveText();
+        if (resolved === undefined) continue;
+        text = resolved;
+      }
       const hookOutcome =
-        entry.hookPromise !== undefined
-          ? await entry.hookPromise
-          : await this.rt.extensions.runHooks(
-              session,
-              "userPromptSubmit",
-              { prompt: text },
-              signal,
-            );
+        item.origin === "tool"
+          ? { denied: false, output: "" }
+          : entry.hookPromise !== undefined
+            ? await entry.hookPromise
+            : await this.rt.extensions.runHooks(
+                session,
+                "userPromptSubmit",
+                { prompt: text },
+                signal,
+              );
       throwIfAborted(signal);
       if (hookOutcome.denied) {
         const notice = `Prompt blocked by hook: ${hookOutcome.reason ?? "no reason given"}`;
@@ -177,11 +222,26 @@ export class PromptRunner {
                 })),
               ]
             : undefined;
-      session.messages.push({
+      const pushedMessage: WireMessage = {
         role: "user",
+        ...(item.origin === "tool" ? { origin: "tool" as const } : {}),
         content: parts !== undefined ? parts : text,
-      });
-      session.transcript.push(transcriptEntry("user", text, parts));
+      };
+      session.messages.push(pushedMessage);
+      if (expiryChecks !== undefined && (item.resolveText !== undefined || entry.shouldDeliver !== undefined)) {
+        const currentText = text;
+        expiryChecks.push({
+          msg: pushedMessage,
+          resolve: () => {
+            if (item.resolveText !== undefined) return item.resolveText();
+            return entry.shouldDeliver !== undefined && !entry.shouldDeliver() ? undefined : currentText;
+          },
+        });
+      }
+      if (item.origin !== "tool") {
+        session.transcript.push(transcriptEntry("user", text, parts));
+      }
+      entry.onConsumed?.();
       applied += 1;
     }
     if (applied > 0) {
@@ -337,6 +397,15 @@ export class PromptRunner {
           // Best-effort flush of deferred background usage.
         }
       }
+      if (
+        session.activePrompts === 0 &&
+        session.subagentParentSessionId === undefined &&
+        session.deleted !== true &&
+        session.backgroundWorkCancelled !== true &&
+        (session.pendingSubagentWakeMessages?.length ?? 0) > 0
+      ) {
+        this.rt.subagentTools.scheduleParentAutoWake(session);
+      }
       if (logCfg.sessionsLog) {
         host.debug?.(`Performance: prompt finished session=${session.id} status=${outcome} duration_ms=${Math.round(performance.now() - started)}`);
       }
@@ -355,6 +424,18 @@ export class PromptRunner {
       rewindRequested: false,
     };
     session.activeTurnSteer = steerState;
+    if (session.subagentParentSessionId === undefined) {
+      session.lastActiveHost = host;
+    }
+    if (session.subagentEntry !== undefined) {
+      session.subagentEntry.turnStarted = true;
+      const queued = session.subagentEntry.pendingInboundSteers?.splice(0);
+      if (queued !== undefined && queued.length > 0) {
+        for (const item of queued) {
+          steerState.pending.push({ prompt: item });
+        }
+      }
+    }
     let prepared: Awaited<ReturnType<typeof preparePromptTurn>>;
     try {
       prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
@@ -367,9 +448,49 @@ export class PromptRunner {
       if (!signal.aborted) await this.notifyUnprocessedSteers(steerState, host);
       return prepared.stopReason;
     }
-    const { sessionCfg, turnFiles, stopTimedGitBackup } = prepared;
+    const { sessionCfg, turnFiles, stopTimedGitBackup, wakeMessage, wakeRemovedInSetup } = prepared;
     let firstTitle = prepared.firstTitle;
+    const pendingActiveExpiryChecks: Array<{ msg: WireMessage; resolve: () => string | undefined }> = [];
+    if (wakeMessage !== undefined && (prompt.resolveText !== undefined || prompt.shouldDeliver !== undefined)) {
+      pendingActiveExpiryChecks.push({
+        msg: wakeMessage,
+        resolve: () => {
+          if (prompt.resolveText !== undefined) return prompt.resolveText();
+          return prompt.shouldDeliver !== undefined && !prompt.shouldDeliver()
+            ? undefined
+            : typeof wakeMessage.content === "string"
+              ? wakeMessage.content
+              : undefined;
+        },
+      });
+    }
 
+    const runActiveExpiryChecks = (): { removedAny: boolean; removedWakeMessage: boolean; mutated: boolean } => {
+      let removedAny = false;
+      let removedWakeMessage = false;
+      let mutated = false;
+      const stillTracked: typeof pendingActiveExpiryChecks = [];
+      for (const check of pendingActiveExpiryChecks) {
+        const idx = session.messages.indexOf(check.msg);
+        if (idx === -1) continue;
+        const resolved = check.resolve();
+        if (resolved === undefined) {
+          session.messages.splice(idx, 1);
+          removedAny = true;
+          mutated = true;
+          if (check.msg === wakeMessage) removedWakeMessage = true;
+        } else {
+          if (check.msg.content !== resolved) {
+            check.msg.content = resolved;
+            mutated = true;
+          }
+          stillTracked.push(check);
+        }
+      }
+      pendingActiveExpiryChecks.length = 0;
+      pendingActiveExpiryChecks.push(...stillTracked);
+      return { removedAny, removedWakeMessage, mutated };
+    };
     const priorJobs = session.waitForTurnWork ? new Set(session.shellJobs.list().map((job) => job.id)) : undefined;
     const turnSubagents = new Set<string>();
     this.rt.turnSubagentsBySignal.set(signal, turnSubagents);
@@ -595,11 +716,47 @@ export class PromptRunner {
             }
           }
           if (payloadRetry === undefined) {
-            await this.appendPendingSteers(session, steerState, host, signal);
+            const wakeMessagePresent = wakeMessage !== undefined && session.messages.includes(wakeMessage);
+            const baseMessageCount = session.messages.length - (wakeMessagePresent ? 1 : 0);
+            let removedAnyTracked = false;
+            while (true) {
+              if (steerState.pending.length > 0) {
+                await this.appendPendingSteers(
+                  session,
+                  steerState,
+                  host,
+                  signal,
+                  pendingActiveExpiryChecks,
+                );
+              }
+              if (pendingActiveExpiryChecks.length === 0) {
+                if (steerState.pending.length > 0) continue;
+                break;
+              }
+              const outcome = runActiveExpiryChecks();
+              if (outcome.removedAny) removedAnyTracked = true;
+              if (!outcome.mutated) {
+                if (steerState.pending.length > 0) continue;
+                break;
+              }
+              if (session.deleted !== true) {
+                await this.rt.core.persistSessionAsync(session, host);
+              }
+            }
+            if (
+              prompt.origin === "tool" &&
+              stepNumber === 0 &&
+              (removedAnyTracked || wakeRemovedInSetup === true) &&
+              session.messages.length <= baseMessageCount &&
+              steerState.pending.length === 0
+            ) {
+              stopReason = "end_turn";
+              break;
+            }
             payloadRetry = this.prepareProactiveImageReduction(session, requestConfig, tools, host);
             if (payloadRetry !== undefined) payloadRetryOriginalMessageCount = session.messages.length;
           } else if (steerState.pending.length > 0) {
-            await this.appendPendingSteers(session, steerState, host, signal);
+            await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
             payloadRetry = undefined;
             payloadRetryOriginalMessageCount = 0;
           }
@@ -722,7 +879,10 @@ export class PromptRunner {
           const modelStepController = new AbortController();
           const stepSignal = AbortSignal.any([signal, modelStepController.signal]);
           steerState.modelStepController = modelStepController;
+          steerState.atMaxSteps = sessionCfg.maxSteps !== undefined && stepNumber + 1 >= sessionCfg.maxSteps;
           if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
+          throwIfAborted(signal);
+          pendingActiveExpiryChecks.length = 0;
           try {
             const completion = streamChatCompletion(
               modelCallConfig,
@@ -785,7 +945,7 @@ export class PromptRunner {
                   text: "\n\n[Interrupted response rolled back to apply your steer.]\n\n",
                 });
               }
-              await this.appendPendingSteers(session, steerState, host, signal);
+              await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
               stepRewoundForSteer = true;
               break;
             }
@@ -849,7 +1009,7 @@ export class PromptRunner {
                   text: "\n\n[Interrupted response rolled back to apply your steer.]\n\n",
                 });
               }
-              await this.appendPendingSteers(session, steerState, host, signal);
+              await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
               stepRewoundForSteer = true;
               break;
             }
@@ -1384,8 +1544,62 @@ export class PromptRunner {
         }
 
         if (result.toolCalls.length === 0 || incompleteToolCalls) {
+          const drainWakeMessages = () => {
+            const wakeMessages = session.pendingSubagentWakeMessages?.splice(0);
+            if (wakeMessages !== undefined && wakeMessages.length > 0) {
+              const deliverable = wakeMessages.filter((item) => item.shouldDeliver === undefined || item.shouldDeliver());
+              if (deliverable.length === 0) return;
+              let deliveredItems = deliverable;
+              steerState.pending.push({
+                prompt: {
+                  text: deliverable.map((item) => item.text).join("\n\n"),
+                  origin: "tool",
+                  resolveText: () => {
+                    const live = deliverable.filter((item) => item.shouldDeliver === undefined || item.shouldDeliver());
+                    deliveredItems = live;
+                    return live.length === 0 ? undefined : live.map((item) => item.text).join("\n\n");
+                  },
+                },
+                onConsumed: () => {
+                  for (const item of deliveredItems) item.onConsumed?.();
+                },
+              });
+            }
+          };
+          const enqueueUnreadFinishedTurnSubagents = () => {
+            const unreadFinished = [...turnSubagents]
+              .map((id) => session.subagents?.get(id))
+              .filter(
+                (entry): entry is NonNullable<typeof entry> =>
+                  entry !== undefined &&
+                  entry.status !== "running" &&
+                  entry.status !== "cancelled" &&
+                  entry.unread === true,
+              );
+            if (unreadFinished.length === 0) return false;
+            const notices = unreadFinished.map((entry) =>
+              entry.status === "failed"
+                ? `[Subagent ${entry.id} (${entry.title}) failed]\nError: ${entry.error ?? "Subagent failed."}`
+                : `[Subagent ${entry.id} (${entry.title}) completed]\n${entry.result ?? "(subagent returned no final text)"}`,
+            );
+            steerState.pending.push({
+              prompt: { text: notices.join("\n\n"), origin: "tool" },
+              onConsumed: () => {
+                for (const entry of unreadFinished) {
+                  entry.unread = false;
+                  entry.unreadChildMessages = undefined;
+                  void this.rt.subagentState.persistSubagentState(session, entry);
+                }
+              },
+            });
+            return true;
+          };
+          const atStepLimit = sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps;
+          if (!atStepLimit) {
+            drainWakeMessages();
+          }
           if (!incompleteToolCalls && steerState.pending.length > 0 && !signal.aborted) {
-            if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+            if (atStepLimit) {
               if (session.activeTurnSteer === steerState) {
                 session.activeTurnSteer = undefined;
               }
@@ -1393,8 +1607,86 @@ export class PromptRunner {
               stopReason = stopReasonForFinish(result.finishReason);
               break;
             }
-            const applied = await this.appendPendingSteers(session, steerState, host, signal);
+            const applied = await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
             if (applied) continue;
+          }
+          if (!incompleteToolCalls && !signal.aborted && priorJobs !== undefined) {
+            if (
+              !atStepLimit &&
+              enqueueUnreadFinishedTurnSubagents()
+            ) {
+              const applied = await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
+              if (applied) continue;
+            }
+            const runningTurnSubagents = [...turnSubagents]
+              .map((id) => session.subagents?.get(id))
+              .filter((entry): entry is NonNullable<typeof entry> => entry?.status === "running");
+            if (runningTurnSubagents.length > 0) {
+              await this.rt.core.persistSessionAsync(session, host, { writeSummary: false }).catch(() => {});
+              await new Promise<void>((resolve) => {
+                if (signal.aborted) {
+                  resolve();
+                  return;
+                }
+                let settled = false;
+                const onWake = () => {
+                  if (settled) return;
+                  settled = true;
+                  cleanup();
+                  resolve();
+                };
+                const onSubagentChange = () => {
+                  if (settled) return;
+                  if (runningTurnSubagents.some((entry) => entry.status !== "running")) {
+                    settled = true;
+                    cleanup();
+                    resolve();
+                  }
+                };
+                const onAbort = () => onWake();
+                const cleanup = () => {
+                  signal.removeEventListener("abort", onAbort);
+                  session.subagentWakeWaiters?.delete(onWake);
+                  for (const entry of runningTurnSubagents) {
+                    entry.waiters.delete(onSubagentChange);
+                  }
+                };
+                (session.subagentWakeWaiters ??= new Set()).add(onWake);
+                for (const entry of runningTurnSubagents) {
+                  entry.waiters.add(onSubagentChange);
+                }
+                signal.addEventListener("abort", onAbort, { once: true });
+                if (
+                  steerState.pending.length > 0 ||
+                  (session.pendingSubagentWakeMessages?.length ?? 0) > 0 ||
+                  runningTurnSubagents.some((entry) => entry.status !== "running")
+                ) {
+                  onWake();
+                }
+              });
+              if (signal.aborted) {
+                stopReason = "cancelled";
+                break;
+              }
+              if (!atStepLimit) {
+                drainWakeMessages();
+                if (steerState.pending.length === 0) {
+                  enqueueUnreadFinishedTurnSubagents();
+                }
+              }
+              if (steerState.pending.length > 0 && !signal.aborted) {
+                if (atStepLimit) {
+                  if (session.activeTurnSteer === steerState) {
+                    session.activeTurnSteer = undefined;
+                  }
+                  await this.notifyUnprocessedSteers(steerState, host);
+                  stopReason = stopReasonForFinish(result.finishReason);
+                  break;
+                }
+                const applied = await this.appendPendingSteers(session, steerState, host, signal, pendingActiveExpiryChecks);
+                if (applied) continue;
+              }
+            }
           }
           if (session.activeTurnSteer === steerState) {
             session.activeTurnSteer = undefined;
@@ -1452,13 +1744,82 @@ export class PromptRunner {
               // The final save at the end of cleanup reports any persistent storage error.
             });
           }
-          for (const id of turnSubagents) {
-            const entry = session.subagents?.get(id);
-            if (entry !== undefined) await this.rt.subagentState.waitForManagedSubagent(entry, 0, signal);
+          const runningAtFinally = [...turnSubagents]
+            .map((id) => session.subagents?.get(id))
+            .filter((entry): entry is NonNullable<typeof entry> => entry?.status === "running");
+          if (runningAtFinally.length > 0) {
+            await new Promise<void>((resolve, reject) => {
+              if (signal.aborted) {
+                reject(new Error("Aborted"));
+                return;
+              }
+              let settled = false;
+              const cleanup = () => {
+                signal.removeEventListener("abort", onAbort);
+                session.subagentWakeWaiters?.delete(onWake);
+                for (const entry of runningAtFinally) {
+                  entry.waiters.delete(onSubagentChange);
+                }
+              };
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+              };
+              const shouldStopWaiting = () =>
+                (session.pendingSubagentWakeMessages?.length ?? 0) > 0 ||
+                runningAtFinally.some((entry) => entry.pendingReply !== undefined) ||
+                runningAtFinally.every((entry) => entry.status !== "running");
+              const onWake = () => {
+                if (shouldStopWaiting()) finish();
+              };
+              const onSubagentChange = () => {
+                if (shouldStopWaiting()) finish();
+              };
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(new Error("Aborted"));
+              };
+              (session.subagentWakeWaiters ??= new Set()).add(onWake);
+              for (const entry of runningAtFinally) {
+                entry.waiters.add(onSubagentChange);
+              }
+              signal.addEventListener("abort", onAbort, { once: true });
+              if (shouldStopWaiting()) finish();
+            });
           }
-          for (const job of session.shellJobs.list()) {
-            if (!priorJobs.has(job.id) && !job.persistent && job.status === "running") {
-              await session.shellJobs.wait(job.id, 0, signal);
+          const pendingSubagentWakeForFinally = () =>
+            (session.pendingSubagentWakeMessages?.length ?? 0) > 0 ||
+            runningAtFinally.some((entry) => entry.pendingReply !== undefined);
+          if (!pendingSubagentWakeForFinally()) {
+            for (const job of session.shellJobs.list()) {
+              if (pendingSubagentWakeForFinally()) break;
+              if (!priorJobs.has(job.id) && !job.persistent && job.status === "running") {
+                const jobWaitController = new AbortController();
+                const onTurnAbort = () => jobWaitController.abort();
+                const onWakeInterrupt = () => {
+                  if (pendingSubagentWakeForFinally()) jobWaitController.abort();
+                };
+                if (signal.aborted) {
+                  jobWaitController.abort();
+                } else {
+                  signal.addEventListener("abort", onTurnAbort, { once: true });
+                }
+                (session.subagentWakeWaiters ??= new Set()).add(onWakeInterrupt);
+                try {
+                  if (!pendingSubagentWakeForFinally()) {
+                    await session.shellJobs.wait(job.id, 0, jobWaitController.signal);
+                  }
+                } catch (waitError) {
+                  if (signal.aborted || !pendingSubagentWakeForFinally()) throw waitError;
+                } finally {
+                  signal.removeEventListener("abort", onTurnAbort);
+                  session.subagentWakeWaiters?.delete(onWakeInterrupt);
+                }
+              }
             }
           }
           throwIfAborted(signal);
@@ -1484,8 +1845,25 @@ export class PromptRunner {
           await this.rt.store.pruneTurnFiles(session.id).catch((error) =>
             host.debug?.(`Could not prune turn checkpoints: ${errorMessage(error)}`));
         }
+        if (pendingActiveExpiryChecks.length > 0) {
+          if (stopReason === "cancelled" || signal.aborted) {
+            for (const check of pendingActiveExpiryChecks.splice(0)) {
+              const idx = session.messages.indexOf(check.msg);
+              if (idx !== -1) session.messages.splice(idx, 1);
+            }
+          } else {
+            runActiveExpiryChecks();
+          }
+        }
         await stopTimedGitBackup();
         await this.rt.core.persistSessionAsync(session, host);
+        while (pendingActiveExpiryChecks.length > 0) {
+          const postSaveExpiry = runActiveExpiryChecks();
+          if (!postSaveExpiry.mutated) break;
+          if (session.deleted !== true) {
+            await this.rt.core.persistSessionAsync(session, host);
+          }
+        }
       }
     }
     return stopReason;

@@ -7,7 +7,7 @@ import { RequestBodyLimitError } from "../llm/errors.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
 import type { PendingGitPreview, ShellJobManager } from "../tools.js";
 import { TurnFileRecorder } from "../turnFiles.js";
-import type { ClientSystemPrompt, McpToolBinding, PlanItem, PromptContent, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
+import type { AgentHost, ClientSystemPrompt, McpToolBinding, PlanItem, PromptContent, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
 import { Workspace } from "../workspace.js";
 
 export class HarnessError extends Error {
@@ -123,7 +123,7 @@ export function attachmentPart(item: ToolAttachment): WireContentPart {
 
 export const PLAN_TOOLS = new Set([
   "read_file", "list_dir", "search_files", "glob", "inspect_git", "diff_turn", "web_search", "web_fetch", "ask_user",
-  "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "skill",
+  "job_list", "job_output", "shell_output", "subagent_list", "subagent_status", "message_parent", "skill",
 ]);
 
 export interface ToolCallMetadata {
@@ -175,6 +175,14 @@ export function isCompactionSizeFailure(error: unknown): boolean {
 export interface PendingSteerEntry {
   prompt: PromptContent;
   hookPromise?: Promise<HookOutcome>;
+  onConsumed?: () => void;
+  shouldDeliver?: () => boolean;
+}
+
+export interface PendingSubagentWakeMessage {
+  text: string;
+  onConsumed?: () => void;
+  shouldDeliver?: () => boolean;
 }
 
 export interface ActiveTurnSteerState {
@@ -182,6 +190,7 @@ export interface ActiveTurnSteerState {
   turnSignal: AbortSignal;
   modelStepController?: AbortController;
   rewindRequested: boolean;
+  atMaxSteps?: boolean;
 }
 
 export interface SteerSessionResult {
@@ -257,6 +266,8 @@ export interface AgentSession {
   remoteSkillCatalogStatus?: Record<string, RemoteSkillCatalogOutcome>;
   parentSessionId?: string;
   subagentParentSessionId?: string;
+  subagentParentSession?: AgentSession;
+  subagentEntry?: ManagedSubagent;
   subagentState?: PersistedSubagentState;
   childSessionIds?: string[];
   cursors?: StoredCursor[];
@@ -268,6 +279,16 @@ export interface AgentSession {
   storedSubagentSummaries?: Map<string, SessionSummary>;
   undoneSubagentIds?: Set<string>;
   backgroundWorkCancelled?: boolean;
+  lastActiveHost?: AgentHost;
+  pendingSubagentWakeMessages?: PendingSubagentWakeMessage[];
+  autoWakePromise?: Promise<void>;
+  autoWakeController?: AbortController;
+  subagentWakeWaiters?: Set<() => void>;
+  activeSubagentWaiters?: Set<() => void>;
+  onSubagentWake?: (
+    session: AgentSession,
+    prompt: PromptContent,
+  ) => Promise<"delivered" | "retry" | "cancelled"> | "delivered" | "retry" | "cancelled";
   disabledTools?: string[];
   undoStack?: SessionCheckpoint[];
   redoStack?: SessionCheckpoint[];
@@ -313,6 +334,22 @@ export const SUBAGENT_TOOL_NAME_SET = new Set<string>(SUBAGENT_TOOL_NAMES);
 
 export type SubagentRunStatus = "running" | "completed" | "failed" | "cancelled";
 
+export interface SubagentMessageRecord {
+  id: string;
+  from: "subagent" | "parent";
+  text: string;
+  at: string;
+  waitForReply?: boolean;
+}
+
+export interface PendingParentReply {
+  messageId: string;
+  question: string;
+  requestedAt: string;
+  resolve: (reply: string) => void;
+  reject: (error: Error) => void;
+}
+
 export interface ManagedSubagent {
   id: string;
   title: string;
@@ -336,6 +373,13 @@ export interface ManagedSubagent {
   controller?: AbortController;
   runPromise?: Promise<void>;
   waiters: Set<() => void>;
+  subagentWaitCount?: number;
+  turnStarted?: boolean;
+  pendingInboundSteers?: PromptContent[];
+  pendingReply?: PendingParentReply;
+  unreadChildMessages?: SubagentMessageRecord[];
+  recentMessages?: SubagentMessageRecord[];
+  lastMessage?: { from: "subagent" | "parent"; text: string; at: string };
 }
 
 export const PARALLEL_READ_BUILTIN_TOOLS = new Set([

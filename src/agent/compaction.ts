@@ -1400,16 +1400,20 @@ export class CompactionManager {
 
   cancelBackgroundWork(session: AgentSession): void {
     session.backgroundWorkCancelled = true;
+    session.autoWakeController?.abort();
+    session.autoWakeController = undefined;
+    session.pendingSubagentWakeMessages = undefined;
     this.resetPrecompute(session, true);
     session.shellJobs?.closeAll();
     for (const entry of session.subagents?.values() ?? []) {
-      if (entry.status === "running" || entry.runPromise !== undefined) {
+      if (entry.status === "running") {
         entry.cancelRequested = true;
         entry.status = "cancelled";
         entry.stopReason = "cancelled";
         entry.finishedAt = new Date().toISOString();
         entry.controller?.abort();
         entry.controller = undefined;
+        this.rt.subagentState.rejectPendingReply(entry, new Error("Subagent was cancelled."));
         session.activeSubagents?.delete(entry.session);
         void this.rt.subagentState.persistSubagentState(session, entry);
         this.rt.subagentState.resolveSubagentWaiters(entry);

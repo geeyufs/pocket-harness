@@ -1052,6 +1052,7 @@ test("damaged crash files in the shared activity folder do not block commands, b
       };
       const core = new HarnessCore(config, new SessionStore(dataDir));
       const session = await core.newSession(cwd);
+      session.waitForTurnWork = true;
       const events = [];
       const host = { emit(event) { events.push(event); }, requestPermission() { throw new Error("unexpected"); } };
       const stop = await core.prompt(session, { text: "run subagent", generateTitle: false }, host, AbortSignal.timeout(10000));

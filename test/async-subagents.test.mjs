@@ -85,13 +85,20 @@ test("background subagent continues across turns, supports status/wait/list, and
         sendSse(response, { content: "Worker initial answer: 42" }, "stop");
         return;
       }
-      // Follow-up turn sees prior conversation!
+      // Steered or follow-up turn sees prior conversation!
       const sawInitial = messages.some(
         (m) => m.role === "assistant" && typeof m.content === "string" && m.content.includes("42"),
       );
+      const latestUser = userMessages[userMessages.length - 1];
       sendSse(
         response,
-        { content: sawInitial ? `Follow-up saw 42 and got: ${userMessages[1]}` : "Missing history!" },
+        {
+          content: sawInitial
+            ? userMessages.length === 2
+              ? `Worker initial answer: 42 (steered: ${latestUser})`
+              : `Follow-up saw 42 and got: ${latestUser}`
+            : "Missing history!",
+        },
         "stop",
       );
       return;
@@ -123,7 +130,7 @@ test("background subagent continues across turns, supports status/wait/list, and
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_start") {
-      const match = /Started background subagent (\S+)/.exec(last.content);
+      const match = /Started subagent (\S+)/.exec(last.content);
       savedSubagentId = match?.[1];
       sendSse(response, { content: `Started ${savedSubagentId}` }, "stop");
       return;
@@ -175,7 +182,7 @@ test("background subagent continues across turns, supports status/wait/list, and
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_send_busy") {
-      assert.match(last.content, /currently running/i);
+      assert.match(last.content, /Delivered live message to running subagent/i);
       // Release the background worker right as we start waiting
       setTimeout(() => releaseWorker?.(), 20);
       sendSse(
@@ -199,7 +206,7 @@ test("background subagent continues across turns, supports status/wait/list, and
     }
     if (last.role === "tool" && last.tool_call_id === "call_wait") {
       assert.match(last.content, /Status: completed/);
-      assert.match(last.content, /Worker initial answer: 42/);
+      assert.match(last.content, /Worker initial answer: 42 \(steered: Too early\)/);
       sendSse(
         response,
         {
@@ -247,6 +254,26 @@ test("background subagent continues across turns, supports status/wait/list, and
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_followup") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_followup_wait",
+              type: "function",
+              function: {
+                name: "subagent_wait",
+                arguments: JSON.stringify({ subagent_id: savedSubagentId, timeout_ms: 5000 }),
+              },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "call_followup_wait") {
       assert.match(last.content, /Follow-up saw 42 and got: Double check 42/);
       sendSse(response, { content: "Follow-up complete" }, "stop");
       return;
@@ -367,10 +394,10 @@ test("subagent_cancel stops only the target subagent, wait abort does not kill i
     if (last.role === "tool" && (last.tool_call_id === "call_a" || last.tool_call_id === "call_b")) {
       for (const msg of messages) {
         if (msg.role === "tool" && msg.tool_call_id === "call_a") {
-          subA = /Started background subagent (\S+)/.exec(msg.content)?.[1];
+          subA = /Started subagent (\S+)/.exec(msg.content)?.[1];
         }
         if (msg.role === "tool" && msg.tool_call_id === "call_b") {
-          subB = /Started background subagent (\S+)/.exec(msg.content)?.[1];
+          subB = /Started subagent (\S+)/.exec(msg.content)?.[1];
         }
       }
       sendSse(response, { content: "Launched both" }, "stop");
@@ -652,7 +679,7 @@ test("unread background completion notice appears on next turn and clears after 
 
     if (last.role === "user" && last.content === "Next turn after background finish") {
       const sysTexts = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
-      sawUnreadNotice = sysTexts.includes("Background subagent updates") && sysTexts.includes(subId);
+      sawUnreadNotice = sysTexts.includes("Subagent updates") && sysTexts.includes(subId);
       sendSse(
         response,
         {
@@ -680,7 +707,7 @@ test("unread background completion notice appears on next turn and clears after 
 
     if (last.role === "user" && last.content === "Turn after reading") {
       const sysTexts = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
-      sawNoticeAfterRead = sysTexts.includes("Background subagent updates");
+      sawNoticeAfterRead = sysTexts.includes("Subagent updates");
       sendSse(response, { content: "Clean" }, "stop");
       return;
     }
@@ -794,7 +821,8 @@ test("unread background completion notice appears on next turn and clears after 
     // Wait times out with live progress details
     assert.equal(await core.prompt(session, { text: "Check progress and wait timeout" }, host, new AbortController().signal), "end_turn");
 
-    // Let background subagent finish between turns
+    // Let background subagent finish between turns while detached (no active host to auto-wake)
+    session.lastActiveHost = undefined;
     releaseTool?.();
     await session.subagents?.get(subId)?.runPromise;
     assert.equal(session.subagents?.get(subId)?.unread, true);
@@ -924,7 +952,24 @@ test("subagent follow-up loses outside-root access when parent disables fullAcce
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_priv") {
-      subId = /Subagent (\S+) finished:/.exec(last.content)?.[1];
+      subId = /subagent_id:\s*(\S+)/.exec(last.content)?.[1];
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_priv_wait",
+              type: "function",
+              function: { name: "subagent_wait", arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }) },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "call_priv_wait") {
       sendSse(response, { content: "Done priv" }, "stop");
       return;
     }
@@ -950,6 +995,23 @@ test("subagent follow-up loses outside-root access when parent disables fullAcce
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_priv_followup") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_priv_followup_wait",
+              type: "function",
+              function: { name: "subagent_wait", arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }) },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "call_priv_followup_wait") {
       assert.doesNotMatch(last.content, /outside secret/);
       assert.match(last.content, /outside the workspace roots/i);
       sendSse(response, { content: "Blocked outside access" }, "stop");
@@ -1030,7 +1092,9 @@ test("subagent follow-up loses outside-root access when parent disables fullAcce
     assert.ok(bgId);
     assert.match(await core.undoSession(session), /Cannot undo while background jobs or subagents are running/);
 
-    // Once background subagent finishes, undo hides it both in memory and across reload without breaking redo
+    // Once background subagent finishes (while detached so no auto-wake adds an extra turn),
+    // undo hides it both in memory and across reload without breaking redo
+    session.lastActiveHost = undefined;
     releaseBg?.();
     await session.subagents?.get(bgId)?.runPromise;
     assert.equal(await core.undoSession(session), "Undid the previous turn.");
@@ -1139,7 +1203,24 @@ test("follow-up does not leak prior turn output, parent abort during cancel is n
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_t1") {
-      subId = /Subagent (\S+) finished:/.exec(last.content)?.[1];
+      subId = /subagent_id:\s*(\S+)/.exec(last.content)?.[1];
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_t1_wait",
+              type: "function",
+              function: { name: "subagent_wait", arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }) },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "call_t1_wait") {
       sendSse(response, { content: "Turn 1 done" }, "stop");
       return;
     }
@@ -1534,7 +1615,7 @@ test("subagent_cancel waits for slow tool unwind so follow-up cannot race with t
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_start_slow") {
-      subId = /Started background subagent (\S+)/.exec(last.content)?.[1];
+      subId = /Started subagent (\S+)/.exec(last.content)?.[1];
       sendSse(response, { content: "Started" }, "stop");
       return;
     }
@@ -1578,6 +1659,23 @@ test("subagent_cancel waits for slow tool unwind so follow-up cannot race with t
       return;
     }
     if (last.role === "tool" && last.tool_call_id === "call_restart") {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: "call_restart_wait",
+              type: "function",
+              function: { name: "subagent_wait", arguments: JSON.stringify({ subagent_id: subId, timeout_ms: 5000 }) },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && last.tool_call_id === "call_restart_wait") {
       assert.match(last.content, /Recovered after cancel: Fresh follow-up/);
       sendSse(response, { content: "Restarted cleanly" }, "stop");
       return;
@@ -1700,10 +1798,10 @@ test("reloading a parent session preserves failed and cancelled subagent states 
     if (last.role === "tool" && (last.tool_call_id === "call_fail" || last.tool_call_id === "call_ok")) {
       for (const msg of messages) {
         if (msg.role === "tool" && msg.tool_call_id === "call_fail") {
-          failedId = /Started background subagent (\S+)/.exec(msg.content)?.[1];
+          failedId = /Started subagent (\S+)/.exec(msg.content)?.[1];
         }
         if (msg.role === "tool" && msg.tool_call_id === "call_ok") {
-          cancelledId = /Subagent (\S+) finished:/.exec(msg.content)?.[1];
+          cancelledId = /Started subagent (\S+)/.exec(msg.content)?.[1];
         }
       }
       sendSse(
@@ -1718,11 +1816,28 @@ test("reloading a parent session preserves failed and cancelled subagent states 
             },
             {
               index: 1,
+              id: "call_wait_ok",
+              type: "function",
+              function: { name: "subagent_wait", arguments: JSON.stringify({ subagent_id: cancelledId, timeout_ms: 5000 }) },
+            },
+          ],
+        },
+        "tool_calls",
+      );
+      return;
+    }
+    if (last.role === "tool" && (last.tool_call_id === "call_wait_fail" || last.tool_call_id === "call_wait_ok")) {
+      sendSse(
+        response,
+        {
+          tool_calls: [
+            {
+              index: 0,
               id: "call_turn2_bg",
               type: "function",
               function: {
                 name: "subagent_send",
-                arguments: JSON.stringify({ subagent_id: cancelledId, prompt: "Hang on turn 2", background: true }),
+                arguments: JSON.stringify({ subagent_id: cancelledId, prompt: "Hang on turn 2" }),
               },
             },
           ],
@@ -1731,7 +1846,7 @@ test("reloading a parent session preserves failed and cancelled subagent states 
       );
       return;
     }
-    if (last.role === "tool" && (last.tool_call_id === "call_wait_fail" || last.tool_call_id === "call_turn2_bg")) {
+    if (last.role === "tool" && last.tool_call_id === "call_turn2_bg") {
       sendSse(response, { content: "Setup complete" }, "stop");
       return;
     }

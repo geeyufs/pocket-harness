@@ -28,6 +28,8 @@ export type PreparedPromptTurn =
       promptCancelled: () => boolean;
       stopTimedGitBackup: () => Promise<void>;
       firstTitle?: SessionTitleInput;
+      wakeMessage?: WireMessage;
+      wakeRemovedInSetup?: boolean;
     };
 
 export async function preparePromptTurn(
@@ -318,16 +320,20 @@ export async function preparePromptTurn(
   const textBeforeHooks = userText;
 
   let promptHook: HookOutcome;
-  try {
-    promptHook = await rt.extensions.runHooks(
-      session,
-      "userPromptSubmit",
-      { prompt: userText },
-      signal,
-    );
-  } catch (error) {
-    if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
-    throw error;
+  if (prompt.origin === "tool") {
+    promptHook = { denied: false, output: "" };
+  } else {
+    try {
+      promptHook = await rt.extensions.runHooks(
+        session,
+        "userPromptSubmit",
+        { prompt: userText },
+        signal,
+      );
+    } catch (error) {
+      if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+      throw error;
+    }
   }
   if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
   if (promptHook.denied) {
@@ -340,7 +346,10 @@ export async function preparePromptTurn(
     userText = `${userText}\n\nAdditional context from hooks:\n${promptHook.output}`;
   }
 
-  const checkpoint = host.cursorCreated === undefined ? undefined : rt.checkpoints.makeCheckpoint(session);
+  const checkpoint =
+    prompt.origin === "tool" || host.cursorCreated === undefined
+      ? undefined
+      : rt.checkpoints.makeCheckpoint(session);
   // A cursor anchored after an assistant message must not skip over later
   // tool calls or other visible timeline entities in the same turn.
   let liveAnchorMessageId: string | undefined;
@@ -490,17 +499,32 @@ export async function preparePromptTurn(
     session.cursors = previousCursors;
   };
   turnMutated = true;
-  rt.checkpoints.pushUndoCheckpoint(session);
+  if (prompt.origin !== "tool") {
+    rt.checkpoints.pushUndoCheckpoint(session);
+  }
   if (pendingTitle !== undefined && session.title === undefined) {
     session.title = pendingTitle;
     assignedTitle = pendingTitle;
   }
+  if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+  if (prompt.resolveText !== undefined) {
+    const resolved = prompt.resolveText();
+    if (resolved === undefined) {
+      return { kind: "stop", stopReason: "end_turn" };
+    }
+    userText = resolved;
+  } else if (prompt.shouldDeliver !== undefined && !prompt.shouldDeliver()) {
+    return { kind: "stop", stopReason: "end_turn" };
+  }
   const userMessage: WireMessage = {
     role: "user",
+    ...(prompt.origin === "tool" ? { origin: "tool" as const } : {}),
     content: effectiveModelParts !== undefined ? effectiveModelParts : userText,
   };
-  session.transcript.push(userEntry);
-  pushedUserEntry = userEntry;
+  if (prompt.origin !== "tool") {
+    session.transcript.push(userEntry);
+    pushedUserEntry = userEntry;
+  }
   session.messages.push(userMessage);
   pushedUserMessage = userMessage;
   let invalidated: StoredCursor[] = [];
@@ -525,7 +549,54 @@ export async function preparePromptTurn(
     }
     throw error;
   }
-  if (session.deleted !== true) await cleanupDiscardedRedoState();
+  if (prompt.resolveText !== undefined) {
+    const resolvedAfterSave = prompt.resolveText();
+    if (resolvedAfterSave === undefined) {
+      rollbackPendingTurn?.();
+      if (session.deleted !== true) {
+        await rt.core.persistSessionAsync(session, host);
+      }
+      if ((session.activeTurnSteer?.pending.length ?? 0) > 0 && !promptCancelled()) {
+        handedOffTimedBackup = true;
+        return {
+          kind: "ready",
+          sessionCfg,
+          turnFiles,
+          promptCancelled,
+          stopTimedGitBackup: stopTimedGitBackup ?? (async () => {}),
+          firstTitle,
+          wakeRemovedInSetup: true,
+        };
+      }
+      return { kind: "stop", stopReason: "end_turn" };
+    }
+    if (resolvedAfterSave !== userText) {
+      userText = resolvedAfterSave;
+      userMessage.content = effectiveModelParts !== undefined ? effectiveModelParts : userText;
+      if (session.deleted !== true) {
+        await rt.core.persistSessionAsync(session, host);
+      }
+    }
+  } else if (prompt.shouldDeliver !== undefined && !prompt.shouldDeliver()) {
+    rollbackPendingTurn?.();
+    if (session.deleted !== true) {
+      await rt.core.persistSessionAsync(session, host);
+    }
+    if ((session.activeTurnSteer?.pending.length ?? 0) > 0 && !promptCancelled()) {
+      handedOffTimedBackup = true;
+      return {
+        kind: "ready",
+        sessionCfg,
+        turnFiles,
+        promptCancelled,
+        stopTimedGitBackup: stopTimedGitBackup ?? (async () => {}),
+        firstTitle,
+        wakeRemovedInSetup: true,
+      };
+    }
+    return { kind: "stop", stopReason: "end_turn" };
+  }
+  if (prompt.origin !== "tool" && session.deleted !== true) await cleanupDiscardedRedoState();
   if (cursor !== undefined && host.cursorCreated !== undefined) {
     for (const old of invalidated) {
       try { await rt.store.deleteCursorAsync(session.id, old.id); }
@@ -533,7 +604,15 @@ export async function preparePromptTurn(
     }
     await host.cursorCreated(cursor, invalidated.map((old) => old.id));
   }
-  if (promptCancelled()) return { kind: "stop", stopReason: "cancelled" };
+  if (promptCancelled()) {
+    if (prompt.origin === "tool") {
+      rollbackPendingTurn?.();
+      if (session.deleted !== true) {
+        await rt.core.persistSessionAsync(session, host);
+      }
+    }
+    return { kind: "stop", stopReason: "cancelled" };
+  }
 
   handedOffTimedBackup = true;
   return {
@@ -543,6 +622,7 @@ export async function preparePromptTurn(
     promptCancelled,
     stopTimedGitBackup: stopTimedGitBackup ?? (async () => {}),
     firstTitle,
+    ...(prompt.origin === "tool" ? { wakeMessage: userMessage } : {}),
   };
   } finally {
     if (turnMutated && !turnCommitted) {

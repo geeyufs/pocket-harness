@@ -841,6 +841,7 @@ test("a subagent can load a user-requested manual-only skill", async () => {
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), store);
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     await core.prompt(session, { text: "Delegate a task using fixture-child-manual" }, makeHost([]), new AbortController().signal);
     const child = (await store.listAsync()).find((entry) => entry.title === "Child");
     assert.ok(child);
@@ -1064,6 +1065,7 @@ test("custom commands, hooks, plugins, and todo updates run through the agent lo
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     const events = [];
     const host = makeHost(events);
     const signal = new AbortController().signal;
@@ -1157,6 +1159,7 @@ test("native subagents, conversation undo and redo, and session-tree branching w
     const store = new SessionStore(dataDir, { snapshotFsync: false });
     const core = new HarnessCore(config, store);
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     const events = [];
     const host = makeHost(events);
     const signal = new AbortController().signal;
@@ -1165,8 +1168,11 @@ test("native subagents, conversation undo and redo, and session-tree branching w
     const parentToolMessage = session.messages
       .filter((message) => message.role === "tool")
       .at(-1);
-    assert.match(parentToolMessage.content, /Subagent .* finished:/);
-    assert.match(parentToolMessage.content, /Child result\./);
+    assert.match(parentToolMessage.content, /Started subagent /);
+    const completionNotice = session.messages.find(
+      (message) => message.role === "user" && typeof message.content === "string" && message.content.includes("Child result."),
+    );
+    assert.ok(completionNotice, "parent should receive subagent completion notice");
     const childCall = model.calls.find((call) => lastUserText(call) === "Do child work");
     assert.ok(childCall);
     const childTools = childCall.tools.map((tool) => tool.function.name);
@@ -1479,8 +1485,12 @@ test("subagents run in parallel and inherit parent external tools and extension 
     return { content: "ok" };
   });
   try {
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { maxSteps: 20 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     session.mcpTools = [
       {
         modelName: "parent_mcp_tool",
@@ -1514,8 +1524,12 @@ test("subagents run in parallel and inherit parent external tools and extension 
     assert.equal(permissionRequests.filter((request) => request.name === "workspace_extensions").length, 1);
     const toolMessages = session.messages.filter((message) => message.role === "tool");
     assert.equal(toolMessages.length, 2);
-    assert.match(toolMessages[0].content, /Child 1 got mcp-ok/);
-    assert.match(toolMessages[1].content, /Child 2 got mcp-ok/);
+    const allCompletionText = session.messages
+      .filter((message) => message.role === "user" && typeof message.content === "string")
+      .map((message) => message.content)
+      .join("\n");
+    assert.match(allCompletionText, /Child 1 got mcp-ok/);
+    assert.match(allCompletionText, /Child 2 got mcp-ok/);
     const childCall = model.calls.find((call) => lastUserText(call) === "Child 1");
     const childToolNames = childCall.tools.map((tool) => tool.function.name);
     assert.equal(childToolNames.includes("subagent"), false);
@@ -1579,6 +1593,7 @@ test("extension approval loads only approved files, lists extra roots, and isola
   try {
     const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
     const session = await core.newSession(workspace, [extraRoot]);
+    session.waitForTurnWork = true;
     const permissionRequests = [];
     const host = {
       emit: async () => {},
@@ -1659,8 +1674,12 @@ test("mutating MCP tools, subagent+read boundaries, and hooked reads do not over
     return { content: "ok" };
   });
   try {
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { maxSteps: 20 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     let activeMutations = 0;
     let maxConcurrentMutations = 0;
     let activeHooked = 0;
@@ -1711,8 +1730,7 @@ test("mutating MCP tools, subagent+read boundaries, and hooked reads do not over
       "end_turn",
     );
     assert.equal(maxConcurrentMutations, 1);
-    const readResult = session.messages.find((message) => message.role === "tool" && message.tool_call_id === "read1");
-    assert.match(readResult.content, /after-child/);
+    assert.equal(fs.readFileSync(path.join(workspace, "target.txt"), "utf8"), "after-child");
 
     session.hooks = [{ event: "beforeTool", matcher: "hooked_read", run: () => undefined }];
     assert.equal(
@@ -1727,7 +1745,7 @@ test("mutating MCP tools, subagent+read boundaries, and hooked reads do not over
   }
 });
 
-test("cancelling one subagent in a large parallel batch stops queued subagents", async () => {
+test("cancelling an approval inside one parallel subagent cancels only that subagent without aborting siblings or parent", async () => {
   const workspace = tempDir("parallel-cancel");
   const dataDir = tempDir("parallel-cancel-data");
   const startedChildren = [];
@@ -1738,6 +1756,7 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
   const model = await startScriptedModel(async (body) => {
     const user = lastUserText(body);
     if (user === "Launch ten") {
+      if (lastToolResult(body) !== undefined) return { content: "ok" };
       return {
         toolCalls: Array.from({ length: 10 }, (_, index) => ({
           id: `sub-${index}`,
@@ -1768,18 +1787,26 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
     return { content: "ok" };
   });
   try {
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { maxSteps: 20 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     const host = {
       emit: async () => {},
-      requestPermission: async () => "cancelled",
+      requestPermission: async () => {
+        releaseSiblings();
+        return "cancelled";
+      },
     };
     const stop = await core.prompt(session, { text: "Launch ten" }, host, new AbortController().signal);
-    assert.equal(stop, "cancelled");
-    assert.ok(startedChildren.length < 10);
-    const toolMessages = session.messages.filter((message) => message.role === "tool");
-    assert.equal(toolMessages.length, 10);
-    assert.ok(toolMessages.some((message) => message.content.includes("Cancelled by the user before this tool ran.")));
+    assert.equal(stop, "end_turn");
+    const children = [...(session.subagents?.values() ?? [])];
+    assert.equal(children.length, 10);
+    const child0 = children.find((entry) => entry.title === "Sub 0");
+    assert.equal(child0?.status, "cancelled");
+    assert.ok(children.filter((entry) => entry.status === "completed").length === 9);
   } finally {
     releaseSiblings();
     await model.close();
@@ -1788,7 +1815,7 @@ test("cancelling one subagent in a large parallel batch stops queued subagents",
   }
 });
 
-test("cancelling an approval inside a foreground subagent_send stops the parent turn", async () => {
+test("cancelling an approval inside a subagent_send follow-up cancels that subagent cleanly", async () => {
   const workspace = tempDir("subagent-send-cancel");
   const dataDir = tempDir("subagent-send-cancel-data");
   let spawnedId;
@@ -1813,15 +1840,19 @@ test("cancelling an approval inside a foreground subagent_send stops the parent 
       return { content: "First done" };
     }
     if (user === "Follow up") {
-      return {
-        toolCalls: [
-          {
-            id: "sub-follow",
-            name: "subagent_send",
-            arguments: JSON.stringify({ subagent_id: spawnedId, prompt: "Second step" }),
-          },
-        ],
-      };
+      const toolResult = lastToolResult(body);
+      if (toolResult === undefined) {
+        return {
+          toolCalls: [
+            {
+              id: "sub-follow",
+              name: "subagent_send",
+              arguments: JSON.stringify({ subagent_id: spawnedId, prompt: "Second step" }),
+            },
+          ],
+        };
+      }
+      return { content: "Follow-up sent" };
     }
     if (user === "Second step") {
       return {
@@ -1837,8 +1868,12 @@ test("cancelling an approval inside a foreground subagent_send stops the parent 
     return { content: "ok" };
   });
   try {
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { maxSteps: 20 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     const host = {
       emit: async () => {},
       requestPermission: async () => "cancelled",
@@ -1847,7 +1882,8 @@ test("cancelling an approval inside a foreground subagent_send stops the parent 
     spawnedId = [...session.subagents.keys()][0];
     assert.ok(spawnedId);
     const stop = await core.prompt(session, { text: "Follow up" }, host, new AbortController().signal);
-    assert.equal(stop, "cancelled");
+    assert.equal(stop, "end_turn");
+    assert.equal(session.subagents.get(spawnedId)?.status, "cancelled");
   } finally {
     await model.close();
     removeDir(workspace);
@@ -1913,8 +1949,12 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
     assert.doesNotMatch(disabledBoth, /^Available skills /m);
     assert.doesNotMatch(disabledBoth, /^- helper:/m);
 
-    const core = new HarnessCore(makeConfig(model.baseUrl, dataDir), new SessionStore(dataDir, { snapshotFsync: false }));
+    const core = new HarnessCore(
+      makeConfig(model.baseUrl, dataDir, { maxSteps: 20 }),
+      new SessionStore(dataDir, { snapshotFsync: false }),
+    );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     const host = {
       emit: async () => {},
       requestPermission: async () => "allow",
@@ -1931,6 +1971,7 @@ test("prompt omits disabled subagent and unavailable skill guidance, including f
     const restrictedSession = await core.newSession(workspace, [], undefined, {
       disabledTools: ["skill"],
     });
+    restrictedSession.waitForTurnWork = true;
     const restrictedStop = await core.prompt(
       restrictedSession,
       { text: "Delegate without skill" },
@@ -2269,6 +2310,7 @@ test("plugin tools cannot shadow built-ins or MCP tools, sanitize names, default
       new SessionStore(dataDir, { snapshotFsync: false }),
     );
     const session = await core.newSession(workspace);
+    session.waitForTurnWork = true;
     session.mcpTools = [
       {
         modelName: "mcp_dup",
@@ -2837,6 +2879,7 @@ test("subfolder skills survive compaction and subagent handoff, and forks isolat
       store,
     );
     const session = await core.newSession(wsA);
+    session.waitForTurnWork = true;
     await core.prompt(session, { text: "read and load" }, makeHost([]), new AbortController().signal);
 
     // Compact: synthetic discovery note is omitted from summarizer, while loaded subfolder skill IS re-injected post-compaction!
@@ -4407,6 +4450,7 @@ test("upward/configured/remote skill review regressions: readable companions, bi
     };
     syncBuiltinESMExports();
     const session = await core.newSession(subWs);
+    session.waitForTurnWork = true;
     fsBuiltin.readFileSync = originalReadFile;
     syncBuiltinESMExports();
     assert.deepEqual(fullReadSkillPaths, []);
@@ -4650,6 +4694,7 @@ test("upward/configured/remote skill round-two regressions: atomic cache swap, U
     // Refresh to rev 2: atomic swap must remove old.txt and install new.txt + rev 2 SKILL.md.
     catalogRev = 2;
     const sessionRev2 = await core.newSession(ws);
+    sessionRev2.waitForTurnWork = true;
     await core.prompt(sessionRev2, { text: "load-utf16" }, makeHost([]), new AbortController().signal);
     assert.equal(fs.existsSync(path.join(cachedDir, "old.txt")), false);
     assert.equal(fs.existsSync(path.join(cachedDir, "new.txt")), true);
@@ -4820,6 +4865,7 @@ test("upward/configured/remote skill round-three regressions: case-alias manifes
       store,
     );
     const session = await core.newSession(ws);
+    session.waitForTurnWork = true;
 
     const makeCtx = () => ({
       workspace: session.workspace,
@@ -5104,6 +5150,7 @@ test("remote skill cache fallback enforces typed transient errors, reachable omi
     assert.equal(fs.statSync(cachedSkillPath).size, 512 * 1024);
     indexMode = "manual";
     const sManual = await core.newSession(ws);
+    sManual.waitForTurnWork = true;
     fileStatus = 503;
     const fallbackManualRes = await executeTool("skill", { id: "guarded-skill" }, makeCtx(sManual));
     assert.equal(fallbackManualRes.isError, false);

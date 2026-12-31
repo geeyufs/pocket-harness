@@ -228,8 +228,22 @@ export class SubagentToolsManager {
     if (entry === undefined) {
       return { output: `Error: Unknown subagent: ${subagentId}.`, status: "failed" };
     }
-    const unreadMessages = entry.unreadChildMessages?.splice(0) ?? [];
-    if (entry.status !== "running" && entry.unread) {
+    const canReadToolResult =
+      session.activeTurnSteer !== undefined &&
+      session.activeTurnSteer.atMaxSteps !== true;
+    const unreadMessages = canReadToolResult
+      ? (entry.unreadChildMessages?.splice(0) ?? [])
+      : [...(entry.unreadChildMessages ?? [])];
+    if (canReadToolResult) {
+      if (unreadMessages.length > 0) {
+        const readIds = (entry.readByToolMessageIds ??= new Set());
+        for (const msg of unreadMessages) readIds.add(msg.id);
+      }
+      if (entry.pendingReply !== undefined) {
+        entry.pendingReply.deliveredToParent = true;
+      }
+    }
+    if (entry.status !== "running" && entry.unread && canReadToolResult) {
       entry.unread = false;
       await this.rt.subagentState.persistSubagentState(session, entry);
     }
@@ -296,27 +310,41 @@ export class SubagentToolsManager {
     } finally {
       entry.subagentWaitCount = Math.max(0, (entry.subagentWaitCount ?? 1) - 1);
     }
+    const canReadToolResult =
+      session.activeTurnSteer !== undefined &&
+      session.activeTurnSteer.atMaxSteps !== true;
     if (entry.pendingReply !== undefined) {
       const pending = entry.pendingReply;
       // Wake any sibling parallel subagent_wait calls so the tool batch completes immediately.
       for (const wakeSibling of [...siblingInterruptWaiters]) wakeSibling();
       // If the parent is already at maxSteps (activeTurnSteer cleared or atMaxSteps), it will not get another
       // model step to read this tool result; enqueue a wake message so a fresh turn handles the pending question.
-      if (session.activeTurnSteer === undefined || session.activeTurnSteer.atMaxSteps === true) {
-        const noticeText = `[Subagent ${entry.id} (${entry.title}) is waiting for your reply]\n${pending.question}\n\nReply to this subagent using subagent_send with subagent_id: "${entry.id}".`;
-        (session.pendingSubagentWakeMessages ??= []).push({
-          text: noticeText,
-          shouldDeliver: () => entry.pendingReply?.messageId === pending.messageId,
-          onConsumed: () => {
-            if (entry.unreadChildMessages === undefined) return;
-            entry.unreadChildMessages = entry.unreadChildMessages.filter((item) => item.id !== pending.messageId);
-            if (entry.unreadChildMessages.length === 0) entry.unreadChildMessages = undefined;
-          },
-        });
+      if (!canReadToolResult) {
+        if (pending.wakeEnqueued !== true) {
+          pending.wakeEnqueued = true;
+          const noticeText = `[Subagent ${entry.id} (${entry.title}) is waiting for your reply]\n${pending.question}\n\nReply to this subagent using subagent_send with subagent_id: "${entry.id}".`;
+          (session.pendingSubagentWakeMessages ??= []).push({
+            text: noticeText,
+            shouldDeliver: () => entry.pendingReply?.messageId === pending.messageId,
+            onConsumed: () => {
+              if (entry.unreadChildMessages === undefined) return;
+              entry.unreadChildMessages = entry.unreadChildMessages.filter((item) => item.id !== pending.messageId);
+              if (entry.unreadChildMessages.length === 0) entry.unreadChildMessages = undefined;
+            },
+          });
+        }
+      } else {
+        pending.deliveredToParent = true;
       }
     }
-    const unreadMessages = entry.unreadChildMessages?.splice(0) ?? [];
-    if (entry.status !== "running" && entry.unread) {
+    const unreadMessages = canReadToolResult
+      ? (entry.unreadChildMessages?.splice(0) ?? [])
+      : [...(entry.unreadChildMessages ?? [])];
+    if (canReadToolResult && unreadMessages.length > 0) {
+      const readIds = (entry.readByToolMessageIds ??= new Set());
+      for (const msg of unreadMessages) readIds.add(msg.id);
+    }
+    if (entry.status !== "running" && entry.unread && canReadToolResult) {
       entry.unread = false;
       await this.rt.subagentState.persistSubagentState(session, entry);
     }
@@ -510,6 +538,7 @@ export class SubagentToolsManager {
         rawOutput: { session_id: entry.id, subagent_id: entry.id, status: entry.status, cancelled: false },
       };
     }
+    const cancelStarted = performance.now();
     entry.cancelRequested = true;
     this.rt.subagentState.rejectPendingReply(entry, abortError("Subagent was cancelled."));
     entry.controller?.abort();
@@ -576,10 +605,17 @@ export class SubagentToolsManager {
       entry.unread = false;
     }
     await this.rt.subagentState.persistSubagentState(session, entry);
+    const durationMs = Math.round(performance.now() - cancelStarted);
     return {
-      output: `subagent_id: ${entry.id}\nCancelled subagent ${subagentId}.`,
+      output: `subagent_id: ${entry.id}\nCancelled subagent ${subagentId} (${durationMs} ms).`,
       status: "completed",
-      rawOutput: { session_id: entry.id, subagent_id: entry.id, status: "cancelled", cancelled: true },
+      rawOutput: {
+        session_id: entry.id,
+        subagent_id: entry.id,
+        status: "cancelled",
+        cancelled: true,
+        duration_ms: durationMs,
+      },
     };
   }
 
@@ -609,18 +645,26 @@ export class SubagentToolsManager {
         tags.push(`${item.unreadMessageCount} unread msg`);
       }
       const activity =
-        item.status === "running" && item.activeTool !== undefined
-          ? ` (active: ${item.activeTool})`
+        item.status === "running"
+          ? item.activeTool !== undefined
+            ? ` (active: ${item.activeTool})`
+            : item.lastTool !== undefined
+              ? ` (last: ${item.lastTool})`
+              : ""
           : "";
       const suffix = item.finishedAt === undefined ? "" : ` finished=${item.finishedAt}`;
       const preview =
         item.waitingForReply && item.pendingQuestion !== undefined
           ? ` — waiting for reply: "${truncateMiddle(item.pendingQuestion, 120)}"`
-          : item.lastMessage !== undefined
-            ? ` — last (${item.lastMessageFrom ?? "subagent"}): ${truncateMiddle(item.lastMessage, 120)}`
-            : item.resultPreview !== undefined
-              ? ` — ${truncateMiddle(item.resultPreview, 120)}`
-              : "";
+          : item.lastUnreadMessage !== undefined
+            ? ` — unread (subagent): ${truncateMiddle(item.lastUnreadMessage, 120)}`
+            : item.lastMessage !== undefined && item.lastMessageFrom === "subagent"
+              ? ` — last (subagent): ${truncateMiddle(item.lastMessage, 120)}`
+              : item.resultPreview !== undefined
+                ? ` — ${truncateMiddle(item.resultPreview, 120)}`
+                : item.lastMessage !== undefined
+                  ? ` — last (${item.lastMessageFrom ?? "parent"}): ${truncateMiddle(item.lastMessage, 120)}`
+                  : "";
       return `subagent_id: ${item.id} [${tags.join(", ")}] turns=${item.turns} ${item.title}${activity}${suffix}${preview}`;
     });
     return {
@@ -824,7 +868,11 @@ export class SubagentToolsManager {
         entry.unreadChildMessages = undefined;
       }
     };
-    const shouldDeliver = options?.shouldDeliver;
+    const shouldDeliver =
+      options?.shouldDeliver ??
+      (options?.messageId !== undefined
+        ? () => !(entry.readByToolMessageIds?.has(options.messageId!) ?? false)
+        : undefined);
     // 1. If the parent is currently in an active turn, try steering into it.
     if ((parentSession.activePrompts ?? 0) > 0) {
       if (parentSession.subagentWakeWaiters !== undefined && parentSession.subagentWakeWaiters.size > 0) {
@@ -986,9 +1034,12 @@ export class SubagentToolsManager {
       if ((entry.subagentWaitCount ?? 0) > 0) {
         this.rt.subagentState.resolveSubagentWaiters(entry);
       } else {
+        entry.pendingReply.wakeEnqueued = true;
         this.deliverSubagentMessageToParent(parentSession, entry, noticeText, {
           messageId: record.id,
-          shouldDeliver: () => entry.pendingReply?.messageId === record.id,
+          shouldDeliver: () =>
+            entry.pendingReply?.messageId === record.id &&
+            entry.pendingReply.deliveredToParent !== true,
         });
         this.rt.subagentState.resolveSubagentWaiters(entry);
       }

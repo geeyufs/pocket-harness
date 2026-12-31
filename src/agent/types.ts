@@ -355,6 +355,8 @@ export interface PendingParentReply {
   messageId: string;
   question: string;
   requestedAt: string;
+  deliveredToParent?: boolean;
+  wakeEnqueued?: boolean;
   resolve: (reply: string) => void;
   reject: (error: Error) => void;
 }
@@ -387,6 +389,7 @@ export interface ManagedSubagent {
   pendingInboundSteers?: PromptContent[];
   pendingReply?: PendingParentReply;
   unreadChildMessages?: SubagentMessageRecord[];
+  readByToolMessageIds?: Set<string>;
   recentMessages?: SubagentMessageRecord[];
   lastMessage?: { from: "subagent" | "parent"; text: string; at: string };
 }

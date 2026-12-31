@@ -688,7 +688,11 @@ export class SubagentStateManager {
       entry.status === "running"
         ? this.lastSubagentAssistantText(entry.session, entry.runTranscriptStart)
         : entry.result;
-    const unreadMessages = options?.unreadMessages ?? entry.unreadChildMessages ?? [];
+    const rawUnreadMessages = options?.unreadMessages ?? entry.unreadChildMessages ?? [];
+    const unreadMessages =
+      waitingForReply && entry.pendingReply !== undefined
+        ? rawUnreadMessages.filter((msg) => msg.id !== entry.pendingReply!.messageId)
+        : rawUnreadMessages;
     const recentMessages = entry.recentMessages ?? [];
     if (entry.status === "running") {
       lines.push(`Steps: ${entry.stepCount}`);

@@ -2,6 +2,8 @@ import { abortError, isAbortError } from "../../abort.js";
 import type { HarnessConfig, WebSearchProviderConfig, WebSearchProviderType } from "../../config/types.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, errorMessage, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
+import { getCachedWebSearch, setCachedWebSearch, webSearchCacheKey } from "./cache.js";
+import { parseRetryAfterMs, runWithDuckDuckGoGuard, SearchRateLimitError } from "./ddgGuard.js";
 import {
   detectSearchBotBlock,
   parseDuckDuckGoLiteResults,
@@ -14,7 +16,7 @@ import {
   type WebSearchInput,
   type WebSearchResult,
 } from "./html.js";
-import { executeWebHttpRequest, formatHttpErrorMessage, resolveRedirectLocation } from "./http.js";
+import { executeWebHttpRequest, formatHttpErrorMessage, headerValue, resolveRedirectLocation } from "./http.js";
 
 export const DEFAULT_WEB_SEARCH_URL = "https://html.duckduckgo.com/html/?q={query}";
 const DEFAULT_DDG_LITE_URL = "https://lite.duckduckgo.com/lite/?q={query}";
@@ -392,54 +394,68 @@ async function runSingleSearchProvider(
         const query = withDomainOperators(input.query, input.allowedDomains, input.blockedDomains);
         const url = buildQueryTemplateUrl(template, query);
         validateWebUrl(url);
-        const res = await executeWebHttpRequest({
-          url,
-          method: "GET",
-          headers: { Accept: "text/html, application/xhtml+xml, application/json;q=0.9" },
-          timeoutMs,
-          signal,
-          allowLocal,
-          binaryMode: "text_only",
-          allowNon2xx: true,
+        return await runWithDuckDuckGoGuard(signal, timeoutMs, async (remainingTimeoutMs) => {
+          const res = await executeWebHttpRequest({
+            url,
+            method: "GET",
+            headers: { Accept: "text/html, application/xhtml+xml, application/json;q=0.9" },
+            timeoutMs: remainingTimeoutMs,
+            signal,
+            allowLocal,
+            binaryMode: "text_only",
+            allowNon2xx: true,
+            onResponseHeaders: (status, headers) => {
+              if (status === 202 || status === 429 || status === 403) {
+                const statusBlockReason = detectSearchBotBlock(status, "", 0);
+                if (statusBlockReason !== undefined) {
+                  const retryAfterMs = parseRetryAfterMs(headerValue(headers, "retry-after"));
+                  throw new SearchRateLimitError(statusBlockReason, retryAfterMs);
+                }
+              }
+            },
+          });
+          const looksJson =
+            res.contentType.toLowerCase().includes("json") || /^\s*[[{]/u.test(res.text);
+          let parsed: WebSearchResult[];
+          if (looksJson) {
+            let jsonPayload: unknown;
+            try {
+              jsonPayload = JSON.parse(res.text);
+            } catch {
+              throw new Error(`${label} returned invalid JSON.`);
+            }
+            const apiError = extractJsonApiErrorFromObject(jsonPayload);
+            if (apiError !== undefined) throw new Error(apiError);
+            const containerItems = getRecognizedJsonSearchItems(jsonPayload);
+            if (containerItems === undefined) {
+              throw new Error(`${label} returned an unexpected JSON response format.`);
+            }
+            parsed = parseJsonSearchResults(res.text, stripUrlQueryAndCredentials(res.finalUrl), fetchLimit);
+            if (parsed.length === 0 && containerItems.length > 0) {
+              throw new Error(`${label} returned results in an unrecognized JSON format.`);
+            }
+          } else {
+            parsed =
+              provider.type === "duckduckgo_lite"
+                ? parseDuckDuckGoLiteResults(res.text, res.finalUrl, fetchLimit)
+                : parseWebSearchResults(res.text, res.finalUrl, fetchLimit);
+          }
+          const botBlockReason = detectSearchBotBlock(res.status, res.text, parsed.length);
+          if (botBlockReason !== undefined) {
+            const retryAfterMs = parseRetryAfterMs(headerValue(res.headers, "retry-after"));
+            throw new SearchRateLimitError(botBlockReason, retryAfterMs);
+          }
+          const loginWallReason = detectLoginWallHtml(res.text, parsed.length);
+          if (loginWallReason !== undefined) {
+            throw new Error(loginWallReason);
+          }
+          if (res.status < 200 || res.status >= 300) {
+            throw new Error(
+              formatHttpErrorMessage(res.status, res.statusText, res.headers, res.contentType, res.text),
+            );
+          }
+          return { provider: provider.type, label, results: parsed };
         });
-        const looksJson =
-          res.contentType.toLowerCase().includes("json") || /^\s*[[{]/u.test(res.text);
-        let parsed: WebSearchResult[];
-        if (looksJson) {
-          let jsonPayload: unknown;
-          try {
-            jsonPayload = JSON.parse(res.text);
-          } catch {
-            throw new Error(`${label} returned invalid JSON.`);
-          }
-          const apiError = extractJsonApiErrorFromObject(jsonPayload);
-          if (apiError !== undefined) throw new Error(apiError);
-          const containerItems = getRecognizedJsonSearchItems(jsonPayload);
-          if (containerItems === undefined) {
-            throw new Error(`${label} returned an unexpected JSON response format.`);
-          }
-          parsed = parseJsonSearchResults(res.text, stripUrlQueryAndCredentials(res.finalUrl), fetchLimit);
-          if (parsed.length === 0 && containerItems.length > 0) {
-            throw new Error(`${label} returned results in an unrecognized JSON format.`);
-          }
-        } else {
-          parsed =
-            provider.type === "duckduckgo_lite"
-              ? parseDuckDuckGoLiteResults(res.text, res.finalUrl, fetchLimit)
-              : parseWebSearchResults(res.text, res.finalUrl, fetchLimit);
-        }
-        const blockReason =
-          detectSearchBotBlock(res.status, res.text, parsed.length) ??
-          detectLoginWallHtml(res.text, parsed.length);
-        if (blockReason !== undefined) {
-          throw new Error(blockReason);
-        }
-        if (res.status < 200 || res.status >= 300) {
-          throw new Error(
-            formatHttpErrorMessage(res.status, res.statusText, res.headers, res.contentType, res.text),
-          );
-        }
-        return { provider: provider.type, label, results: parsed };
       }
 
       case "tavily": {
@@ -822,69 +838,200 @@ export function resolveConfiguredSearchProviders(
   return [{ type: "duckduckgo" }, { type: "duckduckgo_lite" }];
 }
 
-export async function executeWebSearchQuery(
-  input: WebSearchInput,
-  config: Pick<HarnessConfig, "webSearchProviders" | "webSearchUrl" | "allowLocalWebRequests">,
-  signal: AbortSignal,
-  options?: { providerTimeoutMs?: number },
-): Promise<{
+interface WebSearchQueryOutcome {
   provider: WebSearchProviderType;
   label: string;
   results: WebSearchResult[];
   summary?: string;
   failures: Array<{ provider: WebSearchProviderType; label: string; error: string }>;
-}> {
-  const limit = input.limit ?? 5;
+}
+
+interface InFlightSearchEntry {
+  promise: Promise<void>;
+  requestedLimit: number;
+  providerTimeoutMs: number;
+  outcome?: WebSearchQueryOutcome;
+  error?: Error;
+}
+
+const inFlightSearches = new Map<string, InFlightSearchEntry>();
+
+function normalizeSearchInput(input: WebSearchInput): WebSearchInput {
+  const dedupeDomains = (domains?: readonly string[]): string[] | undefined => {
+    if (domains === undefined || domains.length === 0) return undefined;
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    for (const domain of domains) {
+      const normalized = domain.trim().toLowerCase();
+      if (normalized.length > 0 && !seen.has(normalized)) {
+        seen.add(normalized);
+        ordered.push(normalized);
+      }
+    }
+    return ordered.length > 0 ? ordered : undefined;
+  };
+  const allowedDomains = dedupeDomains(input.allowedDomains);
+  const blockedDomains = dedupeDomains(input.blockedDomains);
+  return {
+    query: input.query.trim(),
+    ...(input.limit === undefined ? {} : { limit: input.limit }),
+    ...(allowedDomains === undefined ? {} : { allowedDomains }),
+    ...(blockedDomains === undefined ? {} : { blockedDomains }),
+  };
+}
+
+function cloneOutcomeForLimit(outcome: WebSearchQueryOutcome, limit: number): WebSearchQueryOutcome {
+  return {
+    provider: outcome.provider,
+    label: outcome.label,
+    results: outcome.results.slice(0, limit).map((item) => ({ ...item })),
+    ...(outcome.summary === undefined ? {} : { summary: outcome.summary }),
+    failures: outcome.failures.map((failure) => ({ ...failure })),
+  };
+}
+
+async function waitForInFlightSearch(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) throw abortError();
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.finally(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+}
+
+export async function executeWebSearchQuery(
+  input: WebSearchInput,
+  config: Pick<HarnessConfig, "webSearchProviders" | "webSearchUrl" | "allowLocalWebRequests">,
+  signal: AbortSignal,
+  options?: { providerTimeoutMs?: number; bypassCache?: boolean },
+): Promise<WebSearchQueryOutcome> {
+  if (signal.aborted) throw abortError();
+  const effectiveInput = normalizeSearchInput(input);
+  const limit = effectiveInput.limit ?? 5;
   const hasDomainFilter =
-    (input.allowedDomains !== undefined && input.allowedDomains.length > 0) ||
-    (input.blockedDomains !== undefined && input.blockedDomains.length > 0);
+    (effectiveInput.allowedDomains !== undefined && effectiveInput.allowedDomains.length > 0) ||
+    (effectiveInput.blockedDomains !== undefined && effectiveInput.blockedDomains.length > 0);
   const fetchLimit = hasDomainFilter ? Math.min(20, Math.max(limit * 3, 12)) : limit;
   const allowLocal = config.allowLocalWebRequests === true;
   const providerTimeoutMs = options?.providerTimeoutMs ?? SEARCH_TIMEOUT_MS;
   const providers = resolveConfiguredSearchProviders(config);
-  const failures: Array<{ provider: WebSearchProviderType; label: string; error: string }> = [];
+  const useCache = options?.bypassCache !== true;
+  const cacheKey = useCache ? webSearchCacheKey(effectiveInput, providers, allowLocal) : undefined;
 
-  for (const provider of providers) {
-    try {
-      const outcome = await runSingleSearchProvider(
-        provider,
-        input,
-        fetchLimit,
-        allowLocal,
-        providerTimeoutMs,
-        signal,
-      );
-      const filtered = filterResultsByDomains(
-        outcome.results,
-        input.allowedDomains,
-        input.blockedDomains,
-      ).slice(0, limit);
-      if (hasDomainFilter && filtered.length === 0 && (outcome.unresolvedOpaqueCount ?? 0) > 0) {
-        throw new Error("Could not resolve Gemini grounding redirect URLs to verify domain filters.");
+  if (useCache && cacheKey !== undefined) {
+    while (true) {
+      if (signal.aborted) throw abortError();
+      const cached = getCachedWebSearch(effectiveInput, limit, providers, allowLocal);
+      if (cached !== undefined) {
+        return cached;
       }
-      const summary = hasDomainFilter ? undefined : outcome.summary;
-      return {
-        provider: outcome.provider,
-        label: outcome.label,
-        results: filtered,
-        ...(summary === undefined ? {} : { summary }),
-        failures,
-      };
-    } catch (error) {
-      if (signal.aborted || isAbortError(error)) throw error;
-      failures.push({
-        provider: provider.type,
-        label: WEB_SEARCH_PROVIDER_LABELS[provider.type],
-        error: errorMessage(error),
-      });
+      const existing = inFlightSearches.get(cacheKey);
+      if (
+        existing === undefined ||
+        existing.requestedLimit < limit ||
+        existing.providerTimeoutMs !== providerTimeoutMs
+      ) {
+        break;
+      }
+      await waitForInFlightSearch(existing.promise, signal);
+      if (signal.aborted) throw abortError();
+      if (existing.outcome !== undefined && existing.requestedLimit >= limit) {
+        return cloneOutcomeForLimit(existing.outcome, limit);
+      }
+      if (existing.error !== undefined) {
+        throw existing.error;
+      }
     }
   }
 
-  if (failures.length === 1) {
-    throw new Error(`Web search failed (${failures[0]!.label}): ${failures[0]!.error}`);
+  let finishInFlight: (() => void) | undefined;
+  let inFlightEntry: InFlightSearchEntry | undefined;
+  if (cacheKey !== undefined) {
+    const existing = inFlightSearches.get(cacheKey);
+    if (
+      existing === undefined ||
+      (existing.providerTimeoutMs === providerTimeoutMs && existing.requestedLimit < limit)
+    ) {
+      const promise = new Promise<void>((resolve) => {
+        finishInFlight = resolve;
+      });
+      inFlightEntry = { promise, requestedLimit: limit, providerTimeoutMs };
+      inFlightSearches.set(cacheKey, inFlightEntry);
+    }
   }
-  const detail = failures.map((f) => `- ${f.label}: ${f.error}`).join("\n");
-  throw new Error(`All configured web search providers failed:\n${detail}`);
+
+  try {
+    const failures: Array<{ provider: WebSearchProviderType; label: string; error: string }> = [];
+
+    for (const provider of providers) {
+      try {
+        const outcome = await runSingleSearchProvider(
+          provider,
+          effectiveInput,
+          fetchLimit,
+          allowLocal,
+          providerTimeoutMs,
+          signal,
+        );
+        const filtered = filterResultsByDomains(
+          outcome.results,
+          effectiveInput.allowedDomains,
+          effectiveInput.blockedDomains,
+        ).slice(0, limit);
+        if (hasDomainFilter && filtered.length === 0 && (outcome.unresolvedOpaqueCount ?? 0) > 0) {
+          throw new Error("Could not resolve Gemini grounding redirect URLs to verify domain filters.");
+        }
+        const summary = hasDomainFilter ? undefined : outcome.summary;
+        const finalOutcome: WebSearchQueryOutcome = {
+          provider: outcome.provider,
+          label: outcome.label,
+          results: filtered,
+          ...(summary === undefined ? {} : { summary }),
+          failures,
+        };
+        if (inFlightEntry !== undefined) {
+          inFlightEntry.outcome = finalOutcome;
+        }
+        if (useCache && failures.length === 0) {
+          setCachedWebSearch(effectiveInput, limit, providers, allowLocal, finalOutcome);
+        }
+        return finalOutcome;
+      } catch (error) {
+        if (signal.aborted || isAbortError(error)) throw error;
+        failures.push({
+          provider: provider.type,
+          label: WEB_SEARCH_PROVIDER_LABELS[provider.type],
+          error: errorMessage(error),
+        });
+      }
+    }
+
+    const terminalError =
+      failures.length === 1
+        ? new Error(`Web search failed (${failures[0]!.label}): ${failures[0]!.error}`)
+        : new Error(
+            `All configured web search providers failed:\n${failures.map((f) => `- ${f.label}: ${f.error}`).join("\n")}`,
+          );
+    if (inFlightEntry !== undefined) {
+      inFlightEntry.error = terminalError;
+    }
+    throw terminalError;
+  } finally {
+    if (cacheKey !== undefined && inFlightEntry !== undefined && inFlightSearches.get(cacheKey) === inFlightEntry) {
+      inFlightSearches.delete(cacheKey);
+    }
+    finishInFlight?.();
+  }
 }
 
 export async function toolWebSearch(

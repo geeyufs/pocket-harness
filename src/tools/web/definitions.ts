@@ -60,7 +60,7 @@ export const WEB_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "web_search",
       description:
-        "Search the web using the configured search provider(s) with automatic fallback and return ranked titles, URLs, and snippets.",
+        "Search the web using the configured search provider(s) with automatic fallback and return ranked titles, URLs, and snippets. Prefer 1-2 focused queries per turn rather than firing large parallel search bursts to avoid search-engine rate limits.",
       parameters: {
         type: "object",
         properties: {

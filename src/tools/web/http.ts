@@ -725,6 +725,7 @@ export interface WebHttpRequestOptions {
   binaryMode?: "sniff" | "text_only";
   retryOnBotBlock?: boolean;
   allowNon2xx?: boolean;
+  onResponseHeaders?: (status: number, headers: http.IncomingHttpHeaders) => void;
 }
 
 export interface WebHttpResponse {
@@ -1093,6 +1094,14 @@ export async function executeWebHttpRequest(options: WebHttpRequestOptions): Pro
     const contentLength = /^\d+$/u.test(contentLengthRaw) ? Number(contentLengthRaw) : undefined;
     const status = response.statusCode ?? 0;
     const statusText = response.statusMessage ?? "";
+    if (options.onResponseHeaders !== undefined) {
+      try {
+        options.onResponseHeaders(status, response.headers);
+      } catch (error) {
+        if (!response.destroyed) response.destroy();
+        throw error;
+      }
+    }
 
     let rawResult: Awaited<ReturnType<typeof readIncomingBytes>>;
     try {

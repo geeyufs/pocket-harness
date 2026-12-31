@@ -287,6 +287,16 @@ export function buildSystemPrompt(
     scriptLanguages.length > 0
       ? "- For git checkout, switch, restore, reset, and clean, prefer a standalone shell command with literal arguments (and git -C <path> when targeting another directory) instead of chaining steps, dynamic variables, or run_snippet."
       : "- For git checkout, switch, restore, reset, and clean, prefer a standalone shell command with literal arguments (and git -C <path> when targeting another directory) instead of chaining steps or dynamic variables.",
+    ...(!disabledTools.has("web_search")
+      ? [
+          "- For web_search, prefer 1-2 focused queries rather than firing large parallel bursts, so search engines do not rate-limit requests.",
+        ]
+      : []),
+    ...(!disabledTools.has("web_fetch") || !disabledTools.has("web_search")
+      ? [
+          `- Before cloning or downloading a remote repository, always inspect it first using ${[!disabledTools.has("web_fetch") ? "web_fetch" : undefined, !disabledTools.has("web_search") ? "web_search" : undefined].filter((t): t is string => t !== undefined).join(" or ")} to check its README, layout, files, and relevance.`,
+        ]
+      : []),
     ...(!disabledTools.has("ask_user")
       ? [
           "- Use ask_user when a decision or missing detail from the user is needed before proceeding.",

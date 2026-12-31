@@ -8,7 +8,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 
-import { clearWebPageCache, describeToolCall, executeTool } from "../dist/tools.js";
+import { clearWebPageCache, clearWebSearchCache, describeToolCall, executeTool, executeWebSearchQuery, resetDuckDuckGoGuard, TOOL_DEFINITIONS } from "../dist/tools.js";
+import { buildSystemPrompt } from "../dist/prompt.js";
+import { getCachedWebSearch, setCachedWebSearch } from "../dist/tools/web/cache.js";
+import { DEFAULT_DDG_COOLDOWN_MS, getDuckDuckGoCooldownRemainingMs } from "../dist/tools/web/ddgGuard.js";
 import { isTransientWebError, WebTransportError } from "../dist/tools/web/http.js";
 import { Workspace } from "../dist/workspace.js";
 
@@ -2394,6 +2397,618 @@ test("regression (Sol review): stacked decompression, no-store cache, UTF-16LE, 
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await new Promise((resolve) => destServer.close(resolve));
+    removeDir(root);
+  }
+});
+
+test("web_search paces DuckDuckGo, enforces 3s shared cooldown with capped backoff, caches recent queries, and guides the agent", async () => {
+  assert.equal(DEFAULT_DDG_COOLDOWN_MS, 3_000);
+  clearWebSearchCache();
+  resetDuckDuckGoGuard({ minIntervalMs: 80, baseCooldownMs: 120, maxCooldownMs: 260 });
+
+  const root = tempDir("websearch-ddg-guard");
+  let ddgHits = 0;
+  let ddgLiteHits = 0;
+  let tavilyHits = 0;
+  let ddgInFlight = 0;
+  let maxDdgInFlight = 0;
+  let tavilyInFlight = 0;
+  let maxTavilyInFlight = 0;
+  const ddgRequestTimes = [];
+  let ddgMode = "ok";
+
+  const server = http.createServer(async (req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (parsed.pathname === "/ddg" || parsed.pathname === "/ddg-lite") {
+      const isLite = parsed.pathname === "/ddg-lite";
+      if (isLite) ddgLiteHits += 1;
+      else ddgHits += 1;
+      ddgInFlight += 1;
+      maxDdgInFlight = Math.max(maxDdgInFlight, ddgInFlight);
+      ddgRequestTimes.push(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      ddgInFlight -= 1;
+
+      if (ddgMode === "202") {
+        res.writeHead(202, { "Content-Type": "text/html" });
+        res.end("<html><body><div class=\"anomaly-modal\">Unfortunately, bots use DuckDuckGo too.</div></body></html>");
+        return;
+      }
+      if (ddgMode === "429-retry-after") {
+        res.writeHead(429, { "Content-Type": "text/html", "Retry-After": "1" });
+        res.end("<html><body>Too Many Requests</body></html>");
+        return;
+      }
+      if (ddgMode === "500-on-main" && !isLite) {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end("upstream error");
+        return;
+      }
+      const q = parsed.searchParams.get("q") ?? "";
+      res.writeHead(200, { "Content-Type": "text/html" });
+      if (isLite) {
+        res.end(
+          `<table><tr><td><a class="result-link" href="https://lite.example/${encodeURIComponent(q)}">Lite ${q}</a></td></tr>` +
+            `<tr><td class="result-snippet">Lite snippet for ${q}</td></tr></table>`,
+        );
+      } else {
+        res.end(
+          `<div class="result"><a class="result__a" href="https://ddg.example/${encodeURIComponent(q)}/1">DDG ${q} 1</a><div class="result__snippet">Snippet 1</div></div>` +
+            `<div class="result"><a class="result__a" href="https://ddg.example/${encodeURIComponent(q)}/2">DDG ${q} 2</a><div class="result__snippet">Snippet 2</div></div>` +
+            `<div class="result"><a class="result__a" href="https://ddg.example/${encodeURIComponent(q)}/3">DDG ${q} 3</a><div class="result__snippet">Snippet 3</div></div>`,
+        );
+      }
+      return;
+    }
+    if (parsed.pathname === "/tavily") {
+      tavilyHits += 1;
+      tavilyInFlight += 1;
+      maxTavilyInFlight = Math.max(maxTavilyInFlight, tavilyInFlight);
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      tavilyInFlight -= 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: [
+            { title: `Tavily ${body.query}`, url: `https://tavily.example/${encodeURIComponent(body.query)}`, content: "From Tavily" },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const workspace = new Workspace(root);
+    const ddgProviders = [
+      { type: "duckduckgo", url: `${baseUrl}/ddg?q={query}` },
+      { type: "duckduckgo_lite", url: `${baseUrl}/ddg-lite?q={query}` },
+    ];
+    const ddgWithTavily = [
+      { type: "duckduckgo", url: `${baseUrl}/ddg?q={query}` },
+      { type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" },
+    ];
+
+    // 1. Concurrent DDG searches are serialized and spaced by minIntervalMs.
+    const [r1, r2, r3] = await Promise.all([
+      executeTool("web_search", { query: "alpha" }, makeContext(workspace, "", { webSearchProviders: ddgProviders })),
+      executeTool("web_search", { query: "beta" }, makeContext(workspace, "", { webSearchProviders: ddgProviders })),
+      executeTool("web_search", { query: "gamma" }, makeContext(workspace, "", { webSearchProviders: ddgProviders })),
+    ]);
+    assert.equal(r1.isError, false);
+    assert.equal(r2.isError, false);
+    assert.equal(r3.isError, false);
+    assert.equal(maxDdgInFlight, 1, "DuckDuckGo requests must be serialized");
+    assert.equal(ddgHits, 3);
+    assert.ok(ddgRequestTimes[1] - ddgRequestTimes[0] >= 75, "second DDG request should wait for pacing interval");
+    assert.ok(ddgRequestTimes[2] - ddgRequestTimes[1] >= 75, "third DDG request should wait for pacing interval");
+
+    // 2. Cancelling a queued DDG search aborts promptly without blocking later searches.
+    const cancelCtrl = new AbortController();
+    const slowP1 = executeTool("web_search", { query: "queue-1" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    const cancelP2 = executeTool(
+      "web_search",
+      { query: "queue-2" },
+      { ...makeContext(workspace, "", { webSearchProviders: ddgProviders }), signal: cancelCtrl.signal },
+    );
+    const slowP3 = executeTool("web_search", { query: "queue-3" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    setTimeout(() => cancelCtrl.abort(), 15);
+    await assert.rejects(cancelP2, (err) => err.name === "AbortError");
+    const [q1Res, q3Res] = await Promise.all([slowP1, slowP3]);
+    assert.equal(q1Res.isError, false);
+    assert.equal(q3Res.isError, false);
+
+    // 3. Keyed providers are NOT serialized by the DDG guard.
+    await Promise.all([
+      executeTool("web_search", { query: "t1" }, makeContext(workspace, "", { webSearchProviders: [{ type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" }] })),
+      executeTool("web_search", { query: "t2" }, makeContext(workspace, "", { webSearchProviders: [{ type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" }] })),
+      executeTool("web_search", { query: "t3" }, makeContext(workspace, "", { webSearchProviders: [{ type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" }] })),
+    ]);
+    assert.ok(maxTavilyInFlight >= 2, "keyed providers should still run concurrently");
+
+    // 4. Short-term search cache: exact query with smaller limit hits cache; different casing/whitespace, larger limit, and bypassCache miss.
+    const hitsBeforeCache = ddgHits;
+    const cachedExact = await executeTool("web_search", { query: "alpha", limit: 2 }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(cachedExact.isError, false);
+    assert.equal(ddgHits, hitsBeforeCache, "exact query with smaller limit should hit search cache");
+    assert.match(cachedExact.output, /DDG alpha 1/);
+    assert.match(cachedExact.output, /DDG alpha 2/);
+    assert.doesNotMatch(cachedExact.output, /DDG alpha 3/);
+
+    const differentCase = await executeTool("web_search", { query: "Alpha", limit: 2 }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(differentCase.isError, false);
+    assert.equal(ddgHits, hitsBeforeCache + 1, "different query casing must not collide in search cache");
+
+    const largerLimit = await executeTool("web_search", { query: "alpha", limit: 10 }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(largerLimit.isError, false);
+    assert.equal(ddgHits, hitsBeforeCache + 2, "larger limit than cached must fetch fresh results");
+
+    const bypassRes = await executeWebSearchQuery(
+      { query: "alpha", limit: 2 },
+      { webSearchProviders: ddgProviders, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+      { bypassCache: true },
+    );
+    assert.equal(bypassRes.results.length, 2);
+    assert.equal(ddgHits, hitsBeforeCache + 3, "bypassCache must skip search cache");
+
+    // 5. Non-rate-limit errors (e.g. HTTP 500) do NOT trigger cooldown, so DDG Lite fallback still runs.
+    ddgMode = "500-on-main";
+    const liteBefore = ddgLiteHits;
+    const fallbackLite = await executeTool("web_search", { query: "fallback-500" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(fallbackLite.isError, false);
+    assert.match(fallbackLite.output, /Lite fallback-500/);
+    assert.equal(ddgLiteHits, liteBefore + 1);
+    assert.equal(getDuckDuckGoCooldownRemainingMs(), 0);
+
+    // 6. HTTP 202 triggers shared cooldown: DDG Lite is skipped immediately without hitting the network.
+    ddgMode = "202";
+    const ddgHitsBefore202 = ddgHits;
+    const liteHitsBefore202 = ddgLiteHits;
+    const blockedRes = await executeTool("web_search", { query: "rate-limited-1" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(blockedRes.isError, true);
+    assert.match(blockedRes.output, /HTTP 202/i);
+    assert.match(blockedRes.output, /cooling down/i);
+    assert.equal(ddgHits, ddgHitsBefore202 + 1);
+    assert.equal(ddgLiteHits, liteHitsBefore202, "DDG Lite must not be hammered during shared cooldown");
+    assert.ok(getDuckDuckGoCooldownRemainingMs() > 0);
+
+    // 7. During cooldown, a keyed fallback skips DDG immediately with zero DDG hits.
+    const tavilyHitsBeforeCooldown = tavilyHits;
+    const fastFallback = await executeTool("web_search", { query: "during-cooldown" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily }));
+    assert.equal(fastFallback.isError, false);
+    assert.match(fastFallback.output, /Tavily during-cooldown/);
+    assert.match(fastFallback.output, /fallback from DuckDuckGo/);
+    assert.equal(ddgHits, ddgHitsBefore202 + 1, "DDG must not be called while cooling down");
+    assert.equal(tavilyHits, tavilyHitsBeforeCooldown + 1);
+
+    // 8. Consecutive blocks double the cooldown up to maxCooldownMs; success resets backoff.
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(getDuckDuckGoCooldownRemainingMs(), 0);
+    const secondBlock = await executeTool("web_search", { query: "rate-limited-2" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(secondBlock.isError, true);
+    const secondCooldown = getDuckDuckGoCooldownRemainingMs();
+    assert.ok(secondCooldown > 150 && secondCooldown <= 260, `expected doubled cooldown (~240ms), got ${secondCooldown}ms`);
+
+    // Wait for cooldown to expire, then succeed -> resets consecutive backoff to base (120ms).
+    await new Promise((resolve) => setTimeout(resolve, 270));
+    ddgMode = "ok";
+    const recovered = await executeTool("web_search", { query: "recovered" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(recovered.isError, false);
+    assert.equal(getDuckDuckGoCooldownRemainingMs(), 0);
+
+    // Retry-After header is honored up to maxCooldownMs.
+    ddgMode = "429-retry-after";
+    const retryAfterRes = await executeTool("web_search", { query: "retry-after-q" }, makeContext(workspace, "", { webSearchProviders: ddgProviders }));
+    assert.equal(retryAfterRes.isError, true);
+    const cappedCooldown = getDuckDuckGoCooldownRemainingMs();
+    assert.ok(cappedCooldown > 180 && cappedCooldown <= 260, `expected Retry-After capped at 260ms, got ${cappedCooldown}ms`);
+
+    // 9. Prompt and tool definition guidance discourage large web_search bursts and inspect repos via web tools before cloning.
+    const defaultPrompt = buildSystemPrompt(workspace);
+    assert.match(defaultPrompt, /web_search.*1-2 focused queries/i);
+    assert.match(defaultPrompt, /Before cloning or downloading a remote repository.*web_fetch or web_search/i);
+    const disabledPrompt = buildSystemPrompt(workspace, undefined, { disabledTools: ["web_search"] });
+    assert.doesNotMatch(disabledPrompt, /web_search.*1-2 focused queries/i);
+    assert.match(disabledPrompt, /Before cloning or downloading a remote repository.*web_fetch/i);
+    const noWebPrompt = buildSystemPrompt(workspace, undefined, { disabledTools: ["web_fetch", "web_search"] });
+    assert.doesNotMatch(noWebPrompt, /Before cloning or downloading a remote repository/i);
+    const webSearchDef = TOOL_DEFINITIONS.find((tool) => tool.function.name === "web_search");
+    assert.match(webSearchDef?.function.description ?? "", /1-2 focused queries/i);
+  } finally {
+    resetDuckDuckGoGuard();
+    clearWebSearchCache();
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(root);
+  }
+});
+
+test("web_search review regressions: JSON 429 cooldown, uncached fallback recovery, cache key fidelity, in-flight dedupe, abort-before-cache, and byte budget", async () => {
+  clearWebSearchCache();
+  resetDuckDuckGoGuard({ minIntervalMs: 40, baseCooldownMs: 120, maxCooldownMs: 250 });
+
+  const root = tempDir("websearch-review-fixes");
+  let ddgHits = 0;
+  let ddgLiteHits = 0;
+  let tavilyHits = 0;
+  let customAuthHits = 0;
+  let fail500Hits = 0;
+  let speedHits = 0;
+  let ddgMode = "json-429";
+  let bigHits = 0;
+  const seenDdgQueries = [];
+
+  const server = http.createServer(async (req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (parsed.pathname === "/ddg" || parsed.pathname === "/ddg-lite") {
+      const isLite = parsed.pathname === "/ddg-lite";
+      if (isLite) ddgLiteHits += 1;
+      else ddgHits += 1;
+      if (!isLite) seenDdgQueries.push(parsed.searchParams.get("q") ?? "");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      if (ddgMode === "json-429" && !isLite) {
+        res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" });
+        res.end(JSON.stringify({ error: "Rate limit exceeded" }));
+        return;
+      }
+      if (ddgMode === "corrupt-gzip-429" && !isLite) {
+        res.writeHead(429, { "Content-Type": "text/html", "Content-Encoding": "gzip", "Retry-After": "1" });
+        res.end(Buffer.from("not-valid-gzip-payload"));
+        return;
+      }
+      if (ddgMode === "202" && !isLite) {
+        res.writeHead(202, { "Content-Type": "text/html" });
+        res.end("<html><body>bot challenge</body></html>");
+        return;
+      }
+      const q = parsed.searchParams.get("q") ?? "";
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(
+        `<div class="result"><a class="result__a" href="https://ddg.example/hit">DDG ${q}</a><div class="result__snippet">From DDG</div></div>`,
+      );
+      return;
+    }
+    if (parsed.pathname === "/tavily") {
+      tavilyHits += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ results: [{ title: "Tavily Fallback", url: "https://tavily.example/fb", content: "fb" }] }));
+      return;
+    }
+    if (parsed.pathname === "/custom-auth") {
+      customAuthHits += 1;
+      if (req.headers.authorization !== "Bearer secret-tok") {
+        res.writeHead(401, { "Content-Type": "text/plain" });
+        res.end("Unauthorized");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ results: [{ title: "Authed Hit", url: "https://auth.example/1", content: "ok" }] }));
+      return;
+    }
+    if (parsed.pathname === "/big-search") {
+      bigHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ results: [{ title: "Big Hit", url: "https://big.example/1", content: "x".repeat(1_200_000) }] }));
+      return;
+    }
+    if (parsed.pathname === "/fail-500") {
+      fail500Hits += 1;
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      res.writeHead(500, { "Content-Type": "text/plain" });
+      res.end("server down");
+      return;
+    }
+    if (parsed.pathname === "/slow-timeout") {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      if (!res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ results: [{ title: "Too Late", url: "https://late.example/1", content: "late" }] }));
+      }
+      return;
+    }
+    if (parsed.pathname === "/tavily-limit-speed") {
+      speedHits += 1;
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (body.max_results === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      } else if (body.query === "timeout-race") {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          results: Array.from({ length: body.max_results }, (_, idx) => ({
+            title: `Speed Hit ${idx + 1}`,
+            url: `https://speed.example/${idx + 1}`,
+            content: "ok",
+          })),
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const workspace = new Workspace(root);
+    const ddgChain = [
+      { type: "duckduckgo", url: `${baseUrl}/ddg?q={query}` },
+      { type: "duckduckgo_lite", url: `${baseUrl}/ddg-lite?q={query}` },
+    ];
+    const ddgWithTavily = [
+      { type: "duckduckgo", url: `${baseUrl}/ddg?q={query}` },
+      { type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" },
+    ];
+
+    // 1. JSON 429 on DDG triggers shared cooldown (with Retry-After) and skips DDG Lite.
+    const json429 = await executeTool("web_search", { query: "json-limit" }, makeContext(workspace, "", { webSearchProviders: ddgChain }));
+    assert.equal(json429.isError, true);
+    assert.match(json429.output, /HTTP 429/i);
+    assert.match(json429.output, /cooling down/i);
+    assert.equal(ddgLiteHits, 0, "DDG Lite must be skipped after JSON 429 on DDG");
+    assert.ok(getDuckDuckGoCooldownRemainingMs() > 150, "JSON 429 Retry-After should trigger shared cooldown");
+
+    // 2. Fallback result during cooldown is NOT cached, so after cooldown expires the same query retries DDG.
+    const fbDuringCooldown = await executeTool("web_search", { query: "recover-query" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily }));
+    assert.equal(fbDuringCooldown.isError, false);
+    assert.match(fbDuringCooldown.output, /Tavily Fallback/);
+    await new Promise((resolve) => setTimeout(resolve, 270));
+    ddgMode = "ok";
+    const afterCooldown = await executeTool("web_search", { query: "recover-query" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily }));
+    assert.equal(afterCooldown.isError, false);
+    assert.match(afterCooldown.output, /DDG recover-query/);
+
+    // 3. Concurrent identical searches deduplicate in-flight into a single DDG network request.
+    const hitsBeforeDedupe = ddgHits;
+    const [d1, d2, d3] = await Promise.all([
+      executeTool("web_search", { query: "same-concurrent" }, makeContext(workspace, "", { webSearchProviders: ddgChain })),
+      executeTool("web_search", { query: "same-concurrent" }, makeContext(workspace, "", { webSearchProviders: ddgChain })),
+      executeTool("web_search", { query: "same-concurrent" }, makeContext(workspace, "", { webSearchProviders: ddgChain })),
+    ]);
+    assert.equal(d1.isError, false);
+    assert.equal(d2.isError, false);
+    assert.equal(d3.isError, false);
+    assert.equal(ddgHits, hitsBeforeDedupe + 1, "concurrent identical searches should only send one DDG request");
+
+    // 4. Already-aborted signal rejects even when the query is cached.
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      executeWebSearchQuery(
+        { query: "same-concurrent" },
+        { webSearchProviders: ddgChain, webSearchUrl: "", allowLocalWebRequests: true },
+        aborted.signal,
+      ),
+      (err) => err.name === "AbortError",
+    );
+
+    // 5. Blocked-domain order is preserved in cache keys.
+    const hitsBeforeDomains = ddgHits;
+    const dom1 = await executeTool(
+      "web_search",
+      { query: "domain-order", blocked_domains: ["a.example", "b.example", "c.example", "d.example", "e.example", "f.example"] },
+      makeContext(workspace, "", { webSearchProviders: ddgChain }),
+    );
+    const dom2 = await executeTool(
+      "web_search",
+      { query: "domain-order", blocked_domains: ["f.example", "e.example", "d.example", "c.example", "b.example", "a.example"] },
+      makeContext(workspace, "", { webSearchProviders: ddgChain }),
+    );
+    assert.equal(dom1.isError, false);
+    assert.equal(dom2.isError, false);
+    assert.equal(ddgHits, hitsBeforeDomains + 2, "different blocked_domains order must not share a cache entry");
+
+    // 6. Custom provider omitted apiKeyPrefix vs explicit empty apiKeyPrefix do not collide.
+    const authedOk = await executeTool(
+      "web_search",
+      { query: "auth-prefix-test" },
+      makeContext(workspace, "", {
+        webSearchProviders: [{ type: "custom", url: `${baseUrl}/custom-auth?q={query}`, apiKey: "secret-tok" }],
+      }),
+    );
+    assert.equal(authedOk.isError, false);
+    assert.match(authedOk.output, /Authed Hit/);
+    const authedEmptyPrefix = await executeTool(
+      "web_search",
+      { query: "auth-prefix-test" },
+      makeContext(workspace, "", {
+        webSearchProviders: [{ type: "custom", url: `${baseUrl}/custom-auth?q={query}`, apiKey: "secret-tok", apiKeyPrefix: "" }],
+      }),
+    );
+    assert.equal(authedEmptyPrefix.isError, true);
+    assert.match(authedEmptyPrefix.output, /HTTP 401/);
+    assert.equal(customAuthHits, 2);
+
+    // 7. Oversized search response exceeds cache byte budget and is not cached.
+    const big1 = await executeTool(
+      "web_search",
+      { query: "huge-result" },
+      makeContext(workspace, "", {
+        webSearchProviders: [{ type: "custom", url: `${baseUrl}/big-search?q={query}` }],
+      }),
+    );
+    const big2 = await executeTool(
+      "web_search",
+      { query: "huge-result" },
+      makeContext(workspace, "", {
+        webSearchProviders: [{ type: "custom", url: `${baseUrl}/big-search?q={query}` }],
+      }),
+    );
+    assert.equal(big1.isError, false);
+    assert.equal(big2.isError, false);
+    assert.equal(bigHits, 2, "oversized search entry should not be retained in cache");
+
+    // 8. Direct executeWebSearchQuery normalizes query and deduplicates blocked domains before upstream request.
+    seenDdgQueries.length = 0;
+    await executeWebSearchQuery(
+      {
+        query: "  trimmed-direct  ",
+        blockedDomains: ["a.example", "a.example", "b.example", "c.example", "d.example", "e.example"],
+      },
+      { webSearchProviders: ddgChain, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+    );
+    assert.equal(
+      seenDdgQueries.at(-1),
+      "trimmed-direct -site:a.example -site:b.example -site:c.example -site:d.example -site:e.example",
+    );
+
+    // 9. Corrupt-gzip HTTP 429 triggers shared cooldown from response headers and skips DDG Lite.
+    ddgMode = "corrupt-gzip-429";
+    const liteBeforeGzip429 = ddgLiteHits;
+    const gzip429 = await executeTool("web_search", { query: "gzip-429" }, makeContext(workspace, "", { webSearchProviders: ddgChain }));
+    assert.equal(gzip429.isError, true);
+    assert.match(gzip429.output, /HTTP 429/i);
+    assert.match(gzip429.output, /cooling down/i);
+    assert.equal(ddgLiteHits, liteBeforeGzip429, "DDG Lite must be skipped after corrupt-gzip 429 on DDG");
+    assert.ok(getDuckDuckGoCooldownRemainingMs() > 150);
+
+    // 10. Concurrent identical fallback searches during cooldown share one fallback call without caching it.
+    const tavilyBeforeConcurrentFb = tavilyHits;
+    const [fb1, fb2, fb3] = await Promise.all([
+      executeTool("web_search", { query: "concurrent-fb" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily })),
+      executeTool("web_search", { query: "concurrent-fb" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily })),
+      executeTool("web_search", { query: "concurrent-fb" }, makeContext(workspace, "", { webSearchProviders: ddgWithTavily })),
+    ]);
+    assert.equal(fb1.isError, false);
+    assert.equal(fb2.isError, false);
+    assert.equal(fb3.isError, false);
+    assert.equal(tavilyHits, tavilyBeforeConcurrentFb + 1, "concurrent identical fallback searches should share one fallback call");
+
+    // 11. Concurrent identical searches share terminal provider failure instead of retrying one by one.
+    const failProviders = [{ type: "custom", url: `${baseUrl}/fail-500?q={query}` }];
+    const [e1, e2, e3] = await Promise.all([
+      executeTool("web_search", { query: "concurrent-500" }, makeContext(workspace, "", { webSearchProviders: failProviders })),
+      executeTool("web_search", { query: "concurrent-500" }, makeContext(workspace, "", { webSearchProviders: failProviders })),
+      executeTool("web_search", { query: "concurrent-500" }, makeContext(workspace, "", { webSearchProviders: failProviders })),
+    ]);
+    assert.equal(e1.isError, true);
+    assert.equal(e2.isError, true);
+    assert.equal(e3.isError, true);
+    assert.equal(fail500Hits, 1, "concurrent identical failing searches should share the terminal failure");
+
+    // 12. Larger limit request does not wait behind a slow smaller-limit in-flight request,
+    // and the slower smaller-limit request does not overwrite the larger cached result.
+    const speedProviders = [{ type: "tavily", url: `${baseUrl}/tavily-limit-speed`, apiKey: "tvly-key" }];
+    const slowSmall = executeTool("web_search", { query: "limit-race", limit: 1 }, makeContext(workspace, "", { webSearchProviders: speedProviders }));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const fastLargeStarted = Date.now();
+    const fastLarge = await executeTool("web_search", { query: "limit-race", limit: 10 }, makeContext(workspace, "", { webSearchProviders: speedProviders }));
+    const fastLargeElapsed = Date.now() - fastLargeStarted;
+    assert.equal(fastLarge.isError, false);
+    assert.match(fastLarge.output, /Speed Hit 10/);
+    assert.ok(fastLargeElapsed < 120, `larger-limit search should not wait behind slow 1-result search (took ${fastLargeElapsed}ms)`);
+    assert.equal((await slowSmall).isError, false);
+    const hitsAfterSlowSmall = speedHits;
+    const repeatLarge = await executeTool("web_search", { query: "limit-race", limit: 10 }, makeContext(workspace, "", { webSearchProviders: speedProviders }));
+    assert.equal(repeatLarge.isError, false);
+    assert.equal(speedHits, hitsAfterSlowSmall, "slower 1-result search must not overwrite cached 10-result entry");
+
+    // 13. Concurrent callers with different providerTimeoutMs honor their own timeout in both directions.
+    const shortTimeoutP = executeWebSearchQuery(
+      { query: "timeout-race", limit: 5 },
+      { webSearchProviders: speedProviders, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+      { providerTimeoutMs: 40 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const longTimeoutP = executeWebSearchQuery(
+      { query: "timeout-race", limit: 5 },
+      { webSearchProviders: speedProviders, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+      { providerTimeoutMs: 500 },
+    );
+    await assert.rejects(shortTimeoutP, /timed out/i);
+    const longTimeoutRes = await longTimeoutP;
+    assert.equal(longTimeoutRes.results.length, 5);
+
+    const longFirstP = executeWebSearchQuery(
+      { query: "timeout-race", limit: 10 },
+      { webSearchProviders: speedProviders, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+      { providerTimeoutMs: 500 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const shortJoinerStarted = Date.now();
+    await assert.rejects(
+      executeWebSearchQuery(
+        { query: "timeout-race", limit: 10 },
+        { webSearchProviders: speedProviders, webSearchUrl: "", allowLocalWebRequests: true },
+        new AbortController().signal,
+        { providerTimeoutMs: 35 },
+      ),
+      /timed out/i,
+    );
+    assert.ok(Date.now() - shortJoinerStarted < 90, "short-timeout joiner must time out on its own budget");
+    assert.equal((await longFirstP).results.length, 10);
+
+    // 14. An oversized smaller-limit response does not evict a valid cached larger-limit response.
+    const keepProviders = [{ type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" }];
+    setCachedWebSearch(
+      { query: "oversized-small" },
+      20,
+      keepProviders,
+      true,
+      {
+        provider: "tavily",
+        label: "Tavily",
+        results: [{ title: "Keep 20", url: "https://keep.example/20", snippet: "ok" }],
+        failures: [],
+      },
+    );
+    setCachedWebSearch(
+      { query: "oversized-small" },
+      1,
+      keepProviders,
+      true,
+      {
+        provider: "tavily",
+        label: "Tavily",
+        results: [{ title: "Huge 1", url: "https://huge.example/1", snippet: "x".repeat(1_200_000) }],
+        failures: [],
+      },
+    );
+    const preserved = getCachedWebSearch({ query: "oversized-small" }, 20, keepProviders, true);
+    assert.equal(preserved?.results[0]?.title, "Keep 20");
+
+    // 15. Joiner with the same per-provider timeout waits for fallback after primary times out.
+    const chainWithSlowPrimary = [
+      { type: "custom", url: `${baseUrl}/slow-timeout?q={query}` },
+      { type: "tavily", url: `${baseUrl}/tavily`, apiKey: "tvly-key" },
+    ];
+    const tavilyBeforeTimeoutFallback = tavilyHits;
+    const [tf1, tf2] = await Promise.all([
+      executeWebSearchQuery(
+        { query: "per-provider-timeout-chain", limit: 5 },
+        { webSearchProviders: chainWithSlowPrimary, webSearchUrl: "", allowLocalWebRequests: true },
+        new AbortController().signal,
+        { providerTimeoutMs: 60 },
+      ),
+      executeWebSearchQuery(
+        { query: "per-provider-timeout-chain", limit: 5 },
+        { webSearchProviders: chainWithSlowPrimary, webSearchUrl: "", allowLocalWebRequests: true },
+        new AbortController().signal,
+        { providerTimeoutMs: 60 },
+      ),
+    ]);
+    assert.equal(tf1.provider, "tavily");
+    assert.equal(tf2.provider, "tavily");
+    assert.equal(tavilyHits, tavilyBeforeTimeoutFallback + 1);
+  } finally {
+    resetDuckDuckGoGuard();
+    clearWebSearchCache();
+    await new Promise((resolve) => server.close(resolve));
     removeDir(root);
   }
 });

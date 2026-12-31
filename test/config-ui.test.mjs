@@ -1702,6 +1702,7 @@ test("standalone settings save during an ACP session and explain that restart is
 
 test("config UI validates, saves, and tests webSearchProviders with fallback and allowLocalWebRequests", async () => {
   const dirs = makeTempDirs();
+  let okHits = 0;
   const mockSearch = http.createServer((req, res) => {
     const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
     if (parsed.pathname === "/blocked") {
@@ -1710,10 +1711,11 @@ test("config UI validates, saves, and tests webSearchProviders with fallback and
       return;
     }
     if (parsed.pathname === "/ok") {
+      okHits += 1;
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
-          results: [{ title: "Fallback Hit", url: "https://example.com/ok", content: "Works" }],
+          results: [{ title: `Fallback Hit ${okHits}`, url: "https://example.com/ok", content: "Works" }],
         }),
       );
       return;
@@ -1796,7 +1798,32 @@ test("config UI validates, saves, and tests webSearchProviders with fallback and
     assert.equal(tested.body.ok, true);
     assert.equal(tested.body.provider, "tavily");
     assert.deepEqual(tested.body.fallbackFrom, ["DuckDuckGo"]);
-    assert.equal(tested.body.topTitle, "Fallback Hit");
+    assert.equal(tested.body.topTitle, "Fallback Hit 1");
+
+    // Prime the search cache directly, then verify /api/test-web-search bypasses it.
+    const directProviders = [{ type: "tavily", url: `${searchBase}/ok`, apiKey: "tvly-test-key" }];
+    const { executeWebSearchQuery, clearWebSearchCache } = await import("../dist/tools.js");
+    clearWebSearchCache();
+    const primed = await executeWebSearchQuery(
+      { query: "cache-probe", limit: 3 },
+      { webSearchProviders: directProviders, webSearchUrl: "", allowLocalWebRequests: true },
+      new AbortController().signal,
+    );
+    assert.equal(primed.results[0].title, "Fallback Hit 2");
+    const liveTest = await apiFetch(server, "/api/test-web-search", {
+      method: "POST",
+      body: JSON.stringify({
+        scope: "personal",
+        draft: {
+          webSearchProviders: directProviders,
+          allowLocalWebRequests: true,
+        },
+        query: "cache-probe",
+      }),
+    });
+    assert.equal(liveTest.status, 200);
+    assert.equal(liveTest.body.topTitle, "Fallback Hit 3");
+    clearWebSearchCache();
   } finally {
     await server.close();
     await new Promise((resolve) => mockSearch.close(resolve));

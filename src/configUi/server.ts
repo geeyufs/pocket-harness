@@ -398,7 +398,7 @@ export async function startConfigUiServer(options: ConfigUiOptions = {}): Promis
             { query: testQuery, limit: 3 },
             searchConfig,
             AbortSignal.timeout(overallTimeoutMs),
-            { providerTimeoutMs: perProviderTimeoutMs },
+            { providerTimeoutMs: perProviderTimeoutMs, bypassCache: true },
           );
           sendJson(response, 200, {
             ok: true,

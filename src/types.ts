@@ -145,6 +145,7 @@ export interface ToolContext {
   isWebSiteApproved?: (siteKey: string) => boolean;
   searchTimeBudgetMs?: number;
   searchMaxVisitedFiles?: number;
+  expectedGitCommitSnapshot?: import("./tools/git/write.js").GitCommitApprovalSnapshot;
 }
 
 export type AgentEvent =

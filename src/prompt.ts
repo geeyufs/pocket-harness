@@ -281,7 +281,17 @@ export function buildSystemPrompt(
       : []),
     ...(!disabledTools.has("inspect_git")
       ? [
-          '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts"). Use shell for git commands that modify repository state.',
+          '- Use inspect_git for read-only git lookups: checking working-tree status ("status"), viewing recent commit history ("log"), reading a file at another revision ("show"), viewing diffs ("diff"), or listing conflicted files and extracting conflict hunks ("conflicts").',
+        ]
+      : []),
+    ...(!disabledTools.has("resolve_conflicts")
+      ? [
+          '- Use resolve_conflicts to resolve text Git merge conflict hunks cleanly by hunk index ("ours", "theirs", "both", or "custom") instead of manually editing conflict markers. It writes the file without staging it—follow up with git_write (action: "stage") to mark it resolved in Git.',
+        ]
+      : []),
+    ...(!disabledTools.has("git_write")
+      ? [
+          '- Use git_write for routine Git staging ("stage", with optional tracked_only: true), unstaging ("unstage"), committing ("commit", with optional amend/allow_empty), resolving non-text/delete-modify/binary/submodule conflicts ("resolve_conflict"), and finishing/skipping/aborting an in-progress merge, rebase, cherry-pick, revert, or am ("continue", "skip", "abort"); use shell for other git write commands (branching, starting merges/rebases, fetching, pushing, etc.).',
         ]
       : []),
     scriptLanguages.length > 0

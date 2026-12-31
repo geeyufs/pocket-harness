@@ -13,6 +13,8 @@ export type { ShellJobStatus, ForegroundCommandStatus, ForegroundCancelResult, S
 export { prepareEdit, executeTool, toolResultForAcp, parseToolArguments, toolKindForName } from "./tools/dispatch.js";
 export { classifyShellGitCommand, evaluateGitCommandPreview, isVerifiedGitPreviewStillFresh, unquoteGitPath } from "./tools/git/preview.js";
 export type { ClassifiedShellGitCommand, GitPreviewOutcome, GitPreviewRequest, MarkedGitSubcommand, PendingGitPreview, VerifiedGitPreview } from "./tools/git/preview.js";
+export { GIT_WRITE_PREVIEW_ACTIONS, prepareGitCommitApproval, prepareGitWriteApproval } from "./tools/git/write.js";
+export type { GitCommitApprovalSnapshot, PreparedGitCommitApproval } from "./tools/git/write.js";
 export { parseWebFetchArgs, webFetchSiteKey } from "./tools/web/html.js";
 export { clearWebPageCache, clearWebSearchCache } from "./tools/web/cache.js";
 export { resetDuckDuckGoGuard } from "./tools/web/ddgGuard.js";

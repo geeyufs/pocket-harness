@@ -79,4 +79,67 @@ export const GIT_TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "git_write",
+      description:
+        'Routine Git write operations: stage files or all changes (action: "stage", with optional tracked_only: true to skip untracked files), unstage files or all staged changes (action: "unstage"), create/amend a commit with a full message passed safely without shell quoting (action: "commit", with optional amend and allow_empty), finish/skip/abort an in-progress merge, rebase, cherry-pick, revert, or am (action: "continue", "skip", or "abort"), or resolve and stage a non-text/delete-modify/binary/submodule conflict (action: "resolve_conflict" with path and choice). Permission-gated.',
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["stage", "unstage", "commit", "continue", "abort", "skip", "resolve_conflict"],
+            description:
+              'Git write action: "stage", "unstage", "commit", "continue", "abort", "skip", or "resolve_conflict".',
+          },
+          paths: {
+            type: "array",
+            minItems: 1,
+            maxItems: 500,
+            items: { type: "string" },
+            description: 'For "stage" or "unstage": literal file or folder paths to stage or unstage.',
+          },
+          all: {
+            type: "boolean",
+            description:
+              'For "stage" or "unstage": stage or unstage all changes in scope. Cannot be combined with paths.',
+          },
+          tracked_only: {
+            type: "boolean",
+            description:
+              'For "stage": stage only modifications and deletions of already-tracked files (git add -u); skips untracked files with all: true, and requires explicit paths to be tracked. Defaults to false.',
+          },
+          message: {
+            type: "string",
+            description: 'For "commit": commit message (supports multi-line text directly).',
+          },
+          amend: {
+            type: "boolean",
+            description:
+              'For "commit": amend the previous commit instead of creating a new one. Defaults to false.',
+          },
+          allow_empty: {
+            type: "boolean",
+            description:
+              'For "commit": allow creating a commit with no staged changes (--allow-empty). Defaults to false.',
+          },
+          choice: {
+            type: "string",
+            enum: ["ours", "theirs", "delete"],
+            description:
+              'For "resolve_conflict": pick "ours", "theirs", or "delete" for a conflicted entry (works for delete/modify, binary, submodule, or whole-file resolution) and stage the result.',
+          },
+          path: {
+            type: "string",
+            description:
+              'Required conflicted file path for "resolve_conflict"; optional repository directory or file path when targeting a nested repository for "commit", "continue", "abort", "skip", or "all: true".',
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+    },
+  },
 ];

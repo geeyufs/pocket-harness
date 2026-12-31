@@ -415,6 +415,7 @@ export const PARALLEL_EDIT_BUILTIN_TOOLS = new Set([
   "edit_file",
   "edit_batch",
   "apply_patch",
+  "resolve_conflicts",
 ]);
 
 export const FILE_OPERATION_TOOLS = new Set(["delete_file", "move_file", "copy_file"]);

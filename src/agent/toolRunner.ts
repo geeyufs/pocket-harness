@@ -1,7 +1,7 @@
 import { abortError, isAbortError, throwIfAborted } from "../abort.js";
 import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
 import { sentRequestModel, type LlmToolCall } from "../llm.js";
-import { AbortedToolResultError, MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type VerifiedGitPreview } from "../tools.js";
+import { AbortedToolResultError, GIT_WRITE_PREVIEW_ACTIONS, MAX_MODEL_OUTPUT_CHARS, TOOL_DEFINITIONS, describeToolCall, evaluateGitCommandPreview, executeTool, isVerifiedGitPreviewStillFresh, prepareEdit, prepareGitWriteApproval, prepareTurnFileTool, PartialRollbackError, parseToolArguments, toolKindForName, toolResultForAcp, truncateMiddle, webFetchSiteKey, type PreparedGitCommitApproval, type VerifiedGitPreview } from "../tools.js";
 import type { AgentHost, McpToolBinding, PermissionRequest, ToolContent, ToolDescriptor } from "../types.js";
 import { errorMessage, textUpdate } from "./helpers.js";
 import { runGitBackupAction } from "./gitBackupFlow.js";
@@ -107,6 +107,7 @@ export class ToolRunnerManager {
 
     let descriptor: ToolDescriptor;
     let edit: Awaited<ReturnType<typeof prepareEdit>> | undefined;
+    let commitApproval: PreparedGitCommitApproval | undefined;
     let editPreview: ToolContent[] | undefined;
     try {
       const fileOperation = FILE_OPERATION_TOOLS.has(call.name);
@@ -127,8 +128,15 @@ export class ToolRunnerManager {
           initialDescriptor?.requiresPermission !== false)
       ) {
         edit = await prepareEdit(call.name, args, context);
+      } else if (
+        session.fullAccess !== true &&
+        call.name === "git_write" &&
+        typeof args.action === "string" &&
+        GIT_WRITE_PREVIEW_ACTIONS.has(args.action.trim().toLowerCase())
+      ) {
+        commitApproval = await prepareGitWriteApproval(args, context);
       }
-      editPreview = edit?.preview ?? (checkpointTool ? undefined : edit?.result.acpContent);
+      editPreview = commitApproval?.preview ?? edit?.preview ?? (checkpointTool ? undefined : edit?.result.acpContent);
       descriptor = edit?.descriptor ?? initialDescriptor ?? describeToolCall(call.name, args, session.workspace, describeOptions);
       if (editPreview !== undefined) {
         const missing = editPreview.some((block) => block.type === "content" && block.content.type === "text" &&
@@ -378,6 +386,20 @@ export class ToolRunnerManager {
       ...(webFetchSite === undefined ? {} : { webSiteScope: webFetchSite }),
     };
     const ensureEditPreview = async (): Promise<void> => {
+      if (
+        descriptor.name === "git_write" &&
+        typeof args.action === "string" &&
+        GIT_WRITE_PREVIEW_ACTIONS.has(args.action.trim().toLowerCase()) &&
+        commitApproval === undefined
+      ) {
+        commitApproval = await prepareGitWriteApproval(args, {
+          workspace: session.workspace,
+          config: this.rt.context.configForSession(session),
+          signal,
+        });
+        permissionRequest.content = commitApproval.preview;
+        return;
+      }
       if (edit !== undefined || !PARALLEL_EDIT_BUILTIN_TOOLS.has(descriptor.name)) return;
       const prepared = await prepareEdit(descriptor.name, args, {
         workspace: session.workspace,
@@ -650,6 +672,7 @@ export class ToolRunnerManager {
         supportsAudio: modelSupportsAudio(requestConfig, sentRequestModel(requestConfig)),
         signal,
         commitFileEdit,
+        ...(commitApproval === undefined ? {} : { expectedGitCommitSnapshot: commitApproval.snapshot }),
         ...(descriptor.name === "web_fetch"
           ? {
               isWebSiteApproved: (siteKey: string) =>

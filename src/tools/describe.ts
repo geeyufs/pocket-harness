@@ -8,10 +8,12 @@ import { parseListDirArgs } from "./read/listDir.js";
 import { parseSearchFilesArgs } from "./search/args.js";
 import { parseGlobArgs } from "./search/glob.js";
 import { describeFileOperation, parseEditSpecs } from "./edit/ops.js";
+import { parseResolveConflictsArgs } from "./edit/conflicts.js";
 import { parseApplyPatchOptions, parseUnifiedPatch } from "./edit/patch.js";
 import { parseScriptLanguageArg } from "./shell/process.js";
 import { MAX_BACKGROUND_JOB_TIMEOUT_MS, parseShellOutputArgs } from "./shell/jobs.js";
 import { parseInspectGitArgs } from "./git/exec.js";
+import { parseGitWriteArgs } from "./git/write.js";
 import { parseWebFetchArgs, parseWebSearchArgs, webFetchSiteKey } from "./web/html.js";
 
 export function describeToolCall(
@@ -226,6 +228,69 @@ export function describeToolCall(
         },
         ...(parsed.resolvedPath === undefined ? {} : { locations: locationsFor(parsed.resolvedPath) }),
         requiresPermission: false,
+      };
+    }
+    case "git_write": {
+      const parsed = parseGitWriteArgs(args, workspace);
+      let title: string;
+      let locations: { path: string }[] | undefined;
+      if (parsed.action === "commit") {
+        const firstLine = parsed.message!.split(/\r?\n/u)[0] ?? parsed.message!;
+        title = `${parsed.amend ? "Git amend commit" : "Git commit"}${parsed.allowEmpty ? " (empty allowed)" : ""}: "${quotedPreview(firstLine, 72)}"`;
+        if (parsed.resolvedPath !== undefined) {
+          locations = locationsFor(parsed.resolvedPath);
+        }
+      } else if (parsed.action === "continue" || parsed.action === "abort" || parsed.action === "skip") {
+        const suffix =
+          parsed.resolvedPath === undefined ? "" : ` (${workspace.display(parsed.resolvedPath)})`;
+        title = `Git ${parsed.action} in-progress operation${suffix}`;
+        if (parsed.resolvedPath !== undefined) {
+          locations = locationsFor(parsed.resolvedPath);
+        }
+      } else if (parsed.action === "resolve_conflict") {
+        const display = workspace.display(parsed.resolvedPath!);
+        title = `Git resolve conflict (${parsed.choice}) on ${display}`;
+        locations = locationsFor(parsed.resolvedPath!);
+      } else {
+        const verb =
+          parsed.action === "stage"
+            ? parsed.trackedOnly
+              ? "Git stage tracked"
+              : "Git stage"
+            : "Git unstage";
+        if (parsed.all) {
+          const target = parsed.resolvedPath === undefined ? "all changes" : `all changes in ${workspace.display(parsed.resolvedPath)}`;
+          title = `${verb} ${target}`;
+          if (parsed.resolvedPath !== undefined) {
+            locations = locationsFor(parsed.resolvedPath);
+          }
+        } else {
+          const displays = parsed.paths!.map((p) => workspace.display(p));
+          const previewList =
+            displays.length <= 3
+              ? displays.join(", ")
+              : `${displays.slice(0, 3).join(", ")} (+${displays.length - 3} more)`;
+          title = `${verb} ${displays.length} path(s): ${previewList}`;
+          locations = parsed.paths!.flatMap((p) => locationsFor(p));
+        }
+      }
+      return {
+        name,
+        title,
+        kind: "execute",
+        rawInput: {
+          action: parsed.action,
+          ...(parsed.paths === undefined ? {} : { paths: parsed.paths }),
+          ...(parsed.all ? { all: true } : {}),
+          ...(parsed.trackedOnly ? { tracked_only: true } : {}),
+          ...(parsed.message === undefined ? {} : { message: parsed.message }),
+          ...(parsed.amend ? { amend: true } : {}),
+          ...(parsed.allowEmpty ? { allow_empty: true } : {}),
+          ...(parsed.choice === undefined ? {} : { choice: parsed.choice }),
+          ...(parsed.resolvedPath === undefined ? {} : { path: parsed.resolvedPath }),
+        },
+        ...(locations === undefined ? {} : { locations }),
+        requiresPermission: true,
       };
     }
     case "search_files": {
@@ -447,6 +512,24 @@ export function describeToolCall(
         },
         locations: paths.map((filePath) => ({ path: filePath })),
         requiresPermission: !dryRun,
+      };
+    }
+    case "resolve_conflicts": {
+      const parsed = parseResolveConflictsArgs(args);
+      const filePath = workspace.resolve(parsed.inputPath, "write");
+      const display = workspace.display(filePath);
+      return {
+        name,
+        title: `Resolve conflicts in ${display}`,
+        kind: "edit",
+        rawInput: {
+          path: filePath,
+          ...(parsed.resolutions.length > 0 ? { resolutions: parsed.resolutions } : {}),
+          ...(parsed.defaultChoice === undefined ? {} : { default_choice: parsed.defaultChoice }),
+          ...(parsed.fingerprint === undefined ? {} : { fingerprint: parsed.fingerprint }),
+        },
+        locations: locationsFor(filePath),
+        requiresPermission: true,
       };
     }
     case "shell": {

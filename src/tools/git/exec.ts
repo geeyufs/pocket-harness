@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -161,14 +162,49 @@ export function gitConfigEnv(
   return env;
 }
 
+const GIT_TARGETING_ENV_VARS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+  "GIT_PREFIX",
+  "GIT_SUPER_PREFIX",
+  "GIT_GRAFT_FILE",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_LITERAL_PATHSPECS",
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
+] as const;
+
+export function gitTargetingEnvClearOverrides(): NodeJS.ProcessEnv {
+  const overrides: NodeJS.ProcessEnv = {};
+  for (const key of GIT_TARGETING_ENV_VARS) {
+    overrides[key] = undefined;
+  }
+  return overrides;
+}
+
 export async function runGitCommand(
   gitArgs: readonly string[],
   cwd: string,
   signal: AbortSignal,
-  options: { timeoutMs?: number; maxStdoutBytes?: number; extraEnv?: NodeJS.ProcessEnv } = {},
+  options: {
+    timeoutMs?: number;
+    maxStdoutBytes?: number;
+    extraEnv?: NodeJS.ProcessEnv;
+    stdin?: string;
+    allowLocks?: boolean;
+    clearGitTargetingEnv?: boolean;
+  } = {},
 ): Promise<{ exitCode: number | null; stdout: Buffer; stderr: string; stdoutTruncated: boolean }> {
   throwIfAborted(signal);
-  const timeoutMs = Math.min(Math.max(1000, options.timeoutMs ?? 30_000), 60_000);
+  const maxTimeout = options.allowLocks ? 1_800_000 : 60_000;
+  const timeoutMs = Math.min(Math.max(1000, options.timeoutMs ?? 30_000), maxTimeout);
   const maxStdoutBytes = options.maxStdoutBytes ?? MAX_GIT_DIFF_BYTES;
   let gitExecutable = "git";
   if (process.platform === "win32") {
@@ -190,22 +226,31 @@ export async function runGitCommand(
     const stderrDecoder = new StringDecoder("utf8");
     let spawnError: Error | undefined;
 
+    const leadingArgs = options.allowLocks
+      ? [
+          "-c",
+          "safe.bareRepository=explicit",
+          ...gitArgs,
+        ]
+      : [
+          "--no-optional-locks",
+          "-c",
+          "safe.bareRepository=explicit",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "core.untrackedCache=false",
+          ...gitArgs,
+        ];
+
     const child = spawn(
       gitExecutable,
-      [
-        "--no-optional-locks",
-        "-c",
-        "safe.bareRepository=explicit",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.untrackedCache=false",
-        ...gitArgs,
-      ],
+      leadingArgs,
       {
         cwd,
         env: mergeChildEnv(buildChildEnv(process.env), {
           GIT_CONFIG_PARAMETERS: undefined,
+          ...(options.clearGitTargetingEnv ? gitTargetingEnvClearOverrides() : {}),
           ...options.extraEnv,
           GIT_TERMINAL_PROMPT: "0",
           GIT_PAGER: "cat",
@@ -213,9 +258,16 @@ export async function runGitCommand(
         }),
         windowsHide: true,
         detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       },
     );
+
+    if (options.stdin !== undefined && child.stdin !== null) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if git exits before consuming all stdin.
+      });
+      child.stdin.end(options.stdin, "utf8");
+    }
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -252,8 +304,10 @@ export async function runGitCommand(
           stdoutBytes += remaining;
         }
         stdoutTruncated = true;
-        stoppedAtLimit = true;
-        terminateProcessTree(child.pid);
+        if (!options.allowLocks) {
+          stoppedAtLimit = true;
+          terminateProcessTree(child.pid);
+        }
       } else {
         stdoutChunks.push(buf);
         stdoutBytes += buf.byteLength;
@@ -324,12 +378,13 @@ export async function resolveGitRepoInfo(
   cwd: string,
   signal: AbortSignal,
   timeoutMs: number,
+  options?: { clearGitTargetingEnv?: boolean },
 ): Promise<{ repoRoot: string; gitDir: string }> {
   const top = await runGitCommand(
     ["rev-parse", "--show-toplevel", "--git-dir"],
     cwd,
     signal,
-    { timeoutMs },
+    { timeoutMs, ...(options?.clearGitTargetingEnv ? { clearGitTargetingEnv: true } : {}) },
   );
   if (top.exitCode !== 0) {
     throw new Error(top.stderr || "Current workspace is not inside a git repository.");
@@ -577,6 +632,20 @@ export function detectGitInProgressOperations(gitDir: string): string[] {
   }
   if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) ops.push("cherry-pick");
   if (fs.existsSync(path.join(gitDir, "REVERT_HEAD"))) ops.push("revert");
+  if (!ops.includes("cherry-pick") && !ops.includes("revert")) {
+    const todoPath = path.join(gitDir, "sequencer", "todo");
+    try {
+      const todo = fs.readFileSync(todoPath, "utf8");
+      const firstCmd = todo
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0 && !line.startsWith("#"));
+      if (firstCmd?.startsWith("pick ")) ops.push("cherry-pick");
+      else if (firstCmd?.startsWith("revert ")) ops.push("revert");
+    } catch {
+      // No sequencer todo file.
+    }
+  }
   return ops;
 }
 
@@ -652,47 +721,268 @@ export function createGitRevisionRepoResolver(
   };
 }
 
-interface ConflictHunk {
+export interface ConflictHunk {
   index: number;
   startLine: number;
   endLine: number;
+  startOffset: number;
+  endOffset: number;
+  eol: "\r\n" | "\n";
+  hasTrailingEol: boolean;
   lines: string[];
+  oursLines: string[];
+  baseLines: string[];
+  theirsLines: string[];
+  hasBase: boolean;
+  markerLen: number;
+}
+
+const CONFLICT_OPENER_RE = /^(<{2,})(?:\s|$)/u;
+const STANDARD_CONFLICT_OPENER_MIN = 7;
+const CONFLICT_CLOSER_RE = /^(>{7,})(?:\s|$)/u;
+
+export function parseConflictHunks(text: string): {
+  hunks: ConflictHunk[];
+  unclosedStartLine?: number;
+  malformedLine?: number;
+  malformedReason?: string;
+} {
+  interface LineSpan {
+    text: string;
+    start: number;
+    end: number; // exclusive, includes line ending
+    eol: "\r\n" | "\n" | "";
+  }
+  const spans: LineSpan[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) {
+      spans.push({ text: text.slice(pos), start: pos, end: text.length, eol: "" });
+      pos = text.length;
+    } else if (nl > pos && text.charCodeAt(nl - 1) === 13) {
+      spans.push({ text: text.slice(pos, nl - 1), start: pos, end: nl + 1, eol: "\r\n" });
+      pos = nl + 1;
+    } else {
+      spans.push({ text: text.slice(pos, nl), start: pos, end: nl + 1, eol: "\n" });
+      pos = nl + 1;
+    }
+  }
+
+  // Precompute the last possible closer index per marker length in O(N) so
+  // files with many `<<` lines and no matching closers never degrade to O(N^2).
+  const lastCloseByLen = new Map<number, number>();
+  const noMoreHunkForLen = new Set<number>();
+  for (let idx = 0; idx < spans.length; idx++) {
+    const closeMatch = /^(>{2,})(?:\s|$)/u.exec(spans[idx]!.text);
+    if (closeMatch !== null) {
+      lastCloseByLen.set(closeMatch[1]!.length, idx);
+    }
+  }
+
+  const hunks: ConflictHunk[] = [];
+  let malformedLine: number | undefined;
+  let malformedReason: string | undefined;
+  let unclosedStartLine: number | undefined;
+
+  const sliceText = (from: number, to: number): string[] => {
+    const out: string[] = [];
+    for (let k = from; k < to; k++) out.push(spans[k]!.text);
+    return out;
+  };
+
+  let i = 0;
+  while (i < spans.length) {
+    const line = spans[i]!.text;
+    const openMatch = CONFLICT_OPENER_RE.exec(line);
+    if (openMatch === null) {
+      if (CONFLICT_CLOSER_RE.test(line) && malformedLine === undefined) {
+        malformedLine = i + 1;
+        malformedReason = `unexpected closing conflict marker at line ${i + 1}`;
+      }
+      i += 1;
+      continue;
+    }
+
+    const markerLen = openMatch[1]!.length;
+    const lastClose = lastCloseByLen.get(markerLen);
+    if (noMoreHunkForLen.has(markerLen) || lastClose === undefined || lastClose <= i) {
+      if (markerLen >= STANDARD_CONFLICT_OPENER_MIN && unclosedStartLine === undefined) {
+        unclosedStartLine = i + 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    const basePrefix = "|".repeat(markerLen);
+    const sepLine = "=".repeat(markerLen);
+    const closePrefix = ">".repeat(markerLen);
+
+    let baseIndex = -1;
+    let separatorIndex = -1;
+    let closeIndex = -1;
+    let nestedConflictLine: number | undefined;
+    let hitStandardOpenerBeforeClose = false;
+
+    for (let j = i + 1; j <= lastClose; j++) {
+      const candidate = spans[j]!.text;
+      const innerOpen = CONFLICT_OPENER_RE.exec(candidate);
+      if (innerOpen !== null) {
+        const innerLen = innerOpen[1]!.length;
+        if (innerLen >= STANDARD_CONFLICT_OPENER_MIN) {
+          if (markerLen >= STANDARD_CONFLICT_OPENER_MIN) {
+            nestedConflictLine = j + 1;
+          } else {
+            hitStandardOpenerBeforeClose = true;
+          }
+          break;
+        }
+        if (innerLen === markerLen && separatorIndex < 0 && nestedConflictLine === undefined) {
+          nestedConflictLine = j + 1;
+          break;
+        }
+        continue;
+      }
+      if (
+        separatorIndex < 0 &&
+        baseIndex < 0 &&
+        candidate.startsWith(basePrefix) &&
+        (candidate.length === markerLen || /\s/u.test(candidate[markerLen]!))
+      ) {
+        baseIndex = j;
+      } else if (separatorIndex < 0 && candidate === sepLine) {
+        separatorIndex = j;
+      } else if (
+        separatorIndex >= 0 &&
+        candidate.startsWith(closePrefix) &&
+        (candidate.length === markerLen || /\s/u.test(candidate[markerLen]!))
+      ) {
+        closeIndex = j;
+        break;
+      }
+    }
+
+    if (hitStandardOpenerBeforeClose) {
+      // Short opener (e.g. `<< EOF`) before a real >=7-char conflict is ordinary text.
+      i += 1;
+      continue;
+    }
+
+    if (nestedConflictLine !== undefined) {
+      if (malformedLine === undefined) {
+        malformedLine = i + 1;
+        malformedReason = `unclosed conflict starting at line ${i + 1} before new conflict marker at line ${nestedConflictLine}`;
+      }
+      i = nestedConflictLine - 1;
+      continue;
+    }
+
+    if (closeIndex < 0) {
+      noMoreHunkForLen.add(markerLen);
+      if (markerLen >= STANDARD_CONFLICT_OPENER_MIN && unclosedStartLine === undefined) {
+        unclosedStartLine = i + 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    const oursEnd = baseIndex >= 0 ? baseIndex : separatorIndex;
+    const openSpan = spans[i]!;
+    const closeSpan = spans[closeIndex]!;
+    const hunkEol: "\r\n" | "\n" =
+      openSpan.eol === "\r\n" || closeSpan.eol === "\r\n" ? "\r\n" : "\n";
+    hunks.push({
+      index: hunks.length + 1,
+      startLine: i + 1,
+      endLine: closeIndex + 1,
+      startOffset: openSpan.start,
+      endOffset: closeSpan.end,
+      eol: hunkEol,
+      hasTrailingEol: closeSpan.eol.length > 0,
+      lines: sliceText(i, closeIndex + 1),
+      oursLines: sliceText(i + 1, oursEnd),
+      baseLines: baseIndex >= 0 ? sliceText(baseIndex + 1, separatorIndex) : [],
+      theirsLines: sliceText(separatorIndex + 1, closeIndex),
+      hasBase: baseIndex >= 0,
+      markerLen,
+    });
+    i = closeIndex + 1;
+  }
+
+  return {
+    hunks,
+    ...(unclosedStartLine === undefined ? {} : { unclosedStartLine }),
+    ...(malformedLine === undefined ? {} : { malformedLine, malformedReason }),
+  };
+}
+
+export function computeConflictFingerprint(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+}
+
+export interface UnmergedFileInfo {
+  stages: Set<number>;
+  stageShas: Map<number, string>;
+  stageModes: Map<number, string>;
+  isSubmodule: boolean;
+}
+
+export function parseUnmergedStageMap(
+  stdout: Buffer,
+  stdoutTruncated = false,
+): Map<string, UnmergedFileInfo> {
+  const rawEntries = stdout.toString("utf8").split("\0");
+  if (stdoutTruncated && rawEntries.length > 0) {
+    rawEntries.pop();
+  }
+  const byPath = new Map<string, UnmergedFileInfo>();
+  for (const entry of rawEntries) {
+    const tabIndex = entry.indexOf("\t");
+    if (tabIndex < 0) continue;
+    const meta = entry.slice(0, tabIndex).trim().split(/\s+/u);
+    const repoRel = entry.slice(tabIndex + 1);
+    if (meta.length < 3 || repoRel.length === 0) continue;
+    const mode = meta[0]!;
+    const sha = meta[1]!;
+    const stage = Number.parseInt(meta[2]!, 10);
+    let info = byPath.get(repoRel);
+    if (info === undefined) {
+      info = {
+        stages: new Set<number>(),
+        stageShas: new Map<number, string>(),
+        stageModes: new Map<number, string>(),
+        isSubmodule: false,
+      };
+      byPath.set(repoRel, info);
+    }
+    if (Number.isInteger(stage)) {
+      info.stages.add(stage);
+      info.stageShas.set(stage, sha);
+      info.stageModes.set(stage, mode);
+    }
+    if (mode === "160000") info.isSubmodule = true;
+  }
+  return byPath;
+}
+
+export function describeUnmergedConflictKind(info: UnmergedFileInfo): string {
+  const has1 = info.stages.has(1);
+  const has2 = info.stages.has(2);
+  const has3 = info.stages.has(3);
+  let base: string;
+  if (has1 && has2 && has3) base = "both modified";
+  else if (!has1 && has2 && has3) base = "both added";
+  else if (has1 && has2 && !has3) base = "deleted by them";
+  else if (has1 && !has2 && has3) base = "deleted by us";
+  else if (has1 && !has2 && !has3) base = "both deleted";
+  else if (!has1 && has2 && !has3) base = "added by us";
+  else if (!has1 && !has2 && has3) base = "added by them";
+  else base = "unmerged";
+  return info.isSubmodule ? `${base}, submodule` : base;
 }
 
 export function extractConflictHunks(text: string): ConflictHunk[] {
-  const lines = text.replace(/\r\n/gu, "\n").split("\n");
-  const hunks: ConflictHunk[] = [];
-  let startIndex = -1;
-  let markerLen = 0;
-  let sawSeparator = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (startIndex < 0) {
-      const openMatch = /^(<{2,})(?:\s|$)/u.exec(line);
-      if (openMatch !== null) {
-        startIndex = i;
-        markerLen = openMatch[1]!.length;
-        sawSeparator = false;
-      }
-    } else if (!sawSeparator && line === "=".repeat(markerLen)) {
-      sawSeparator = true;
-    } else if (
-      sawSeparator &&
-      line.startsWith(">".repeat(markerLen)) &&
-      (line.length === markerLen || /\s/u.test(line[markerLen]!))
-    ) {
-      hunks.push({
-        index: hunks.length + 1,
-        startLine: startIndex + 1,
-        endLine: i + 1,
-        lines: lines.slice(startIndex, i + 1),
-      });
-      startIndex = -1;
-      markerLen = 0;
-      sawSeparator = false;
-    }
-  }
-  return hunks;
+  return parseConflictHunks(text).hunks;
 }
 
 export function sliceBufferLines(

@@ -10,9 +10,11 @@ import { toolSearchFiles } from "./search/files.js";
 import { toolGlob } from "./search/glob.js";
 import { PartialRollbackError } from "./edit/atomic.js";
 import { type PreparedEdit, prepareFileDeletion, prepareFileTransfer, toolEditBatch, toolEditFile, toolWriteFile } from "./edit/ops.js";
+import { toolResolveConflicts } from "./edit/conflicts.js";
 import { toolJobInput, toolJobKill, toolJobList, toolJobOutput, toolJobWait, toolShellOutput } from "./shell/jobs.js";
 import { toolRunScript, toolShell } from "./shell/script.js";
 import { toolInspectGit } from "./git/inspect.js";
+import { toolGitWrite } from "./git/write.js";
 import { toolWebFetch } from "./web/fetch.js";
 import { isTransientWebError } from "./web/http.js";
 import { toolWebSearch } from "./web/search.js";
@@ -35,6 +37,8 @@ export async function executeTool(
         return await toolGlob(args, context);
       case "inspect_git":
         return await toolInspectGit(args, context);
+      case "git_write":
+        return await toolGitWrite(args, context);
       case "web_fetch":
         return await toolWebFetch(args, context);
       case "web_search":
@@ -45,7 +49,8 @@ export async function executeTool(
       case "copy_file":
       case "edit_file":
       case "edit_batch":
-      case "apply_patch": {
+      case "apply_patch":
+      case "resolve_conflicts": {
         const edit = await prepareEdit(name, args, context);
         if (edit.descriptor?.explicitApproval) {
           throw new ToolInputError("This deletion requires an interactive client to approve the preview.");
@@ -403,9 +408,11 @@ export function toolKindForName(name: string): ToolKind {
     case "edit_file":
     case "edit_batch":
     case "apply_patch":
+    case "resolve_conflicts":
     case "restore_turn":
     case "restore_git":
       return "edit";
+    case "git_write":
     case "shell":
     case "run_snippet":
     case "job_wait":
@@ -443,6 +450,7 @@ export async function prepareEdit(name: string, args: Record<string, unknown>, c
     case "edit_file": return toolEditFile(args, context);
     case "edit_batch": return toolEditBatch(args, context);
     case "apply_patch": return toolApplyPatch(args, context);
+    case "resolve_conflicts": return toolResolveConflicts(args, context);
     default: throw new Error("Expected a file edit.");
   }
 }

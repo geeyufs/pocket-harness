@@ -4,14 +4,57 @@ import { buildChildEnv } from "../../config.js";
 import type { ToolContext, ToolResult } from "../../types.js";
 import { boundRawOutputText, formatT3FileExcerptText, isBinary, MAX_GIT_DIFF_BYTES, MAX_GIT_INSPECT_BYTES, MAX_MODEL_OUTPUT_CHARS, truncateMiddle } from "../common.js";
 import { readExistingTextFile } from "../edit/atomic.js";
-import { detectGitInProgressOperations, disableGitFilterOverrides, extractConflictHunks, gitConfigEnv, nearestExistingDir, parseInspectGitArgs, resolveGitRepoInfo, runGitCommand, sliceBufferLines, toGitRepoRelativePath, workspaceScopePathsForRepo } from "./exec.js";
+import { computeConflictFingerprint, describeUnmergedConflictKind, detectGitInProgressOperations, disableGitFilterOverrides, extractConflictHunks, gitConfigEnv, nearestExistingDir, parseInspectGitArgs, parseUnmergedStageMap, resolveGitRepoInfo, runGitCommand, sliceBufferLines, toGitRepoRelativePath, workspaceScopePathsForRepo } from "./exec.js";
 
 export async function toolInspectGit(args: Record<string, unknown>, context: ToolContext): Promise<ToolResult> {
   const parsed = parseInspectGitArgs(args, context.workspace);
   const timeoutMs = Math.min(context.config.shellTimeoutMs, 60_000);
   const repoLookupCwd =
-    parsed.resolvedPath !== undefined ? nearestExistingDir(parsed.resolvedPath) : context.workspace.cwd;
-  const { repoRoot, gitDir } = await resolveGitRepoInfo(repoLookupCwd, context.signal, timeoutMs);
+    parsed.resolvedPath !== undefined
+      ? parsed.action === "conflicts" &&
+        fs.existsSync(path.join(parsed.resolvedPath, ".git")) &&
+        path.dirname(parsed.resolvedPath) !== parsed.resolvedPath
+        ? path.dirname(parsed.resolvedPath)
+        : nearestExistingDir(parsed.resolvedPath)
+      : context.workspace.cwd;
+  let { repoRoot, gitDir } = await resolveGitRepoInfo(repoLookupCwd, context.signal, timeoutMs).catch(
+    async (error) => {
+      if (
+        parsed.action === "conflicts" &&
+        parsed.resolvedPath !== undefined &&
+        repoLookupCwd !== nearestExistingDir(parsed.resolvedPath)
+      ) {
+        return await resolveGitRepoInfo(nearestExistingDir(parsed.resolvedPath), context.signal, timeoutMs);
+      }
+      throw error;
+    },
+  );
+  // If we stepped up to a parent repo for a directory with .git, only stay in the parent repo
+  // when the target path is actually a conflicted submodule entry there.
+  if (
+    parsed.action === "conflicts" &&
+    parsed.resolvedPath !== undefined &&
+    repoLookupCwd !== nearestExistingDir(parsed.resolvedPath)
+  ) {
+    const rel = toGitRepoRelativePath(repoRoot, parsed.resolvedPath);
+    const check = await runGitCommand(
+      ["-c", "core.quotepath=false", "--literal-pathspecs", "ls-files", "-u", "-z", "--", rel],
+      repoRoot,
+      context.signal,
+      { timeoutMs, maxStdoutBytes: 64_000 },
+    );
+    const info =
+      check.exitCode === 0
+        ? parseUnmergedStageMap(check.stdout, check.stdoutTruncated).get(rel)
+        : undefined;
+    if (!info?.isSubmodule) {
+      ({ repoRoot, gitDir } = await resolveGitRepoInfo(
+        nearestExistingDir(parsed.resolvedPath),
+        context.signal,
+        timeoutMs,
+      ));
+    }
+  }
 
   if (parsed.action === "show") {
     const targetPath = parsed.resolvedPath!;
@@ -394,24 +437,125 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
   let conflictsListDir: string | undefined;
   if (parsed.resolvedPath !== undefined) {
     const targetPath = parsed.resolvedPath;
+    const targetRel = toGitRepoRelativePath(repoRoot, targetPath);
+    const singleUnmergedRes =
+      targetRel !== "."
+        ? await runGitCommand(
+            ["-c", "core.quotepath=false", "--literal-pathspecs", "ls-files", "-u", "-z", "--", targetRel],
+            repoRoot,
+            context.signal,
+            { timeoutMs, maxStdoutBytes: 64_000 },
+          )
+        : undefined;
+    const singleStageInfo =
+      singleUnmergedRes !== undefined && singleUnmergedRes.exitCode === 0
+        ? parseUnmergedStageMap(singleUnmergedRes.stdout, singleUnmergedRes.stdoutTruncated).get(targetRel)
+        : undefined;
+
     const isDir = await fs.promises
       .stat(targetPath)
       .then((stat) => stat.isDirectory())
       .catch(() => false);
-    if (isDir) {
+    if (isDir && !singleStageInfo?.isSubmodule) {
       conflictsListDir = targetPath;
     } else {
       const display = context.workspace.display(targetPath);
-      const { text } = await readExistingTextFile(targetPath, display);
-      const hunks = extractConflictHunks(text);
-      if (hunks.length === 0) {
-        const output = `No conflict markers found in ${display}.`;
+      const conflictKind =
+        singleStageInfo === undefined ? undefined : describeUnmergedConflictKind(singleStageInfo);
+      const stagesList =
+        singleStageInfo === undefined ? undefined : [...singleStageInfo.stages].sort((a, b) => a - b);
+
+      if (singleStageInfo?.isSubmodule) {
+        const output = `${display}: unmerged (${conflictKind}). Submodule conflicts have no text markers; use git_write (action: "resolve_conflict") with choice "ours", "theirs", or "delete".`;
         return {
           output,
           isError: false,
-          rawOutput: { action: "conflicts", path: targetPath, count: 0, inProgress, type: "text", text: output },
+          rawOutput: {
+            action: "conflicts",
+            path: targetPath,
+            count: 0,
+            conflictKind,
+            stages: stagesList,
+            isSubmodule: true,
+            inProgress,
+            type: "text",
+            text: output,
+          },
         };
       }
+
+      const fileExists = await fs.promises
+        .lstat(targetPath)
+        .then(() => true)
+        .catch(() => false);
+      if (!fileExists && singleStageInfo !== undefined) {
+        const output = `${display}: unmerged (${conflictKind}; file is not present in the working tree). Use git_write (action: "resolve_conflict") with choice "ours", "theirs", or "delete".`;
+        return {
+          output,
+          isError: false,
+          rawOutput: {
+            action: "conflicts",
+            path: targetPath,
+            count: 0,
+            conflictKind,
+            stages: stagesList,
+            missingInWorktree: true,
+            inProgress,
+            type: "text",
+            text: output,
+          },
+        };
+      }
+
+      let text: string;
+      let bytes: Buffer;
+      try {
+        ({ text, bytes } = await readExistingTextFile(targetPath, display));
+      } catch (error) {
+        if (singleStageInfo !== undefined) {
+          const detail = error instanceof Error ? error.message : String(error);
+          const output = `${display}: unmerged (${conflictKind}; cannot extract text markers: ${detail}). Use git_write (action: "resolve_conflict") with choice "ours", "theirs", or "delete".`;
+          return {
+            output,
+            isError: false,
+            rawOutput: {
+              action: "conflicts",
+              path: targetPath,
+              count: 0,
+              conflictKind,
+              stages: stagesList,
+              nonText: true,
+              inProgress,
+              type: "text",
+              text: output,
+            },
+          };
+        }
+        throw error;
+      }
+
+      const hunks = extractConflictHunks(text);
+      if (hunks.length === 0) {
+        const output =
+          singleStageInfo !== undefined
+            ? `${display}: unmerged (${conflictKind}; no text conflict markers found). Use git_write (action: "resolve_conflict") with choice "ours", "theirs", or "delete", or git_write (action: "stage") if already resolved.`
+            : `No conflict markers found in ${display}.`;
+        return {
+          output,
+          isError: false,
+          rawOutput: {
+            action: "conflicts",
+            path: targetPath,
+            count: 0,
+            ...(conflictKind === undefined ? {} : { conflictKind }),
+            ...(stagesList === undefined ? {} : { stages: stagesList }),
+            inProgress,
+            type: "text",
+            text: output,
+          },
+        };
+      }
+      const fingerprint = computeConflictFingerprint(bytes);
       const sections = hunks.map((hunk) => {
         const width = String(hunk.endLine).length;
         const numbered = hunk.lines.map(
@@ -419,7 +563,7 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
         );
         return `Conflict ${hunk.index} (lines ${hunk.startLine}-${hunk.endLine}):\n${numbered.join("\n")}`;
       });
-      const header = `${display}: ${hunks.length} conflict hunk(s)${inProgress.length > 0 ? ` (${inProgress.join(", ")} in progress)` : ""}`;
+      const header = `${display}: ${hunks.length} conflict hunk(s) [fingerprint: ${fingerprint}]${conflictKind === undefined ? "" : ` (${conflictKind})`}${inProgress.length > 0 ? ` (${inProgress.join(", ")} in progress)` : ""}`;
       const conflictOutput = truncateMiddle(`${header}\n\n${sections.join("\n\n")}`, MAX_MODEL_OUTPUT_CHARS);
       return {
         output: conflictOutput,
@@ -428,6 +572,9 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
           action: "conflicts",
           path: targetPath,
           count: hunks.length,
+          fingerprint,
+          ...(conflictKind === undefined ? {} : { conflictKind }),
+          ...(stagesList === undefined ? {} : { stages: stagesList }),
           inProgress,
           hunks: hunks.map((h) => ({ index: h.index, startLine: h.startLine, endLine: h.endLine })),
           type: "text",
@@ -465,21 +612,20 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
   if (unmerged.exitCode !== 0) {
     throw new Error(unmerged.stderr || "Could not list merge conflicts.");
   }
-  const rawEntries = unmerged.stdout.toString("utf8").split("\0");
-  if (unmerged.stdoutTruncated && rawEntries.length > 0) {
-    // Drop a potentially cut-off trailing entry when truncated at the byte limit.
-    rawEntries.pop();
-  }
-  const seenFiles = new Set<string>();
-  for (const entry of rawEntries) {
-    const tabIndex = entry.indexOf("\t");
-    if (tabIndex < 0) continue;
-    const repoRelFile = entry.slice(tabIndex + 1);
-    if (repoRelFile.length === 0) continue;
-    const fullPath = path.join(repoRoot, ...repoRelFile.split("/"));
-    seenFiles.add(context.workspace.display(fullPath).split(path.sep).join("/"));
-  }
-  const files = [...seenFiles].sort((a, b) => a.localeCompare(b));
+  const stageMap = parseUnmergedStageMap(unmerged.stdout, unmerged.stdoutTruncated);
+  const details = [...stageMap.entries()]
+    .map(([repoRelFile, info]) => {
+      const fullPath = path.join(repoRoot, ...repoRelFile.split("/"));
+      const displayPath = context.workspace.display(fullPath).split(path.sep).join("/");
+      return {
+        path: displayPath,
+        kind: describeUnmergedConflictKind(info),
+        stages: [...info.stages].sort((a, b) => a - b),
+        ...(info.isSubmodule ? { isSubmodule: true } : {}),
+      };
+    })
+    .sort((a, b) => a.path.localeCompare(b.path));
+  const files = details.map((d) => d.path);
   const stateLine =
     inProgress.length > 0 ? `In progress: ${inProgress.join(", ")}` : "In progress: none";
   if (files.length === 0 && !unmerged.stdoutTruncated) {
@@ -487,13 +633,13 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
     return {
       output,
       isError: false,
-      rawOutput: { action: "conflicts", count: 0, files: [], inProgress, type: "text", text: output },
+      rawOutput: { action: "conflicts", count: 0, files: [], details: [], inProgress, type: "text", text: output },
     };
   }
   const truncNote = unmerged.stdoutTruncated
     ? "\n...(conflict list truncated at byte limit; pass path to inspect individual files)"
     : "";
-  const body = `Conflicted files (${files.length}${unmerged.stdoutTruncated ? "+" : ""}):\n${stateLine}\n${files.map((file) => `- ${file}`).join("\n")}${truncNote}`;
+  const body = `Conflicted files (${files.length}${unmerged.stdoutTruncated ? "+" : ""}):\n${stateLine}\n${details.map((d) => `- ${d.path} (${d.kind})`).join("\n")}${truncNote}`;
   const truncated = unmerged.stdoutTruncated || body.length > MAX_MODEL_OUTPUT_CHARS;
   const conflictListOutput = truncateMiddle(body, MAX_MODEL_OUTPUT_CHARS);
   return {
@@ -503,6 +649,7 @@ export async function toolInspectGit(args: Record<string, unknown>, context: Too
       action: "conflicts",
       count: files.length,
       files,
+      details,
       inProgress,
       ...(truncated ? { truncated: true } : {}),
       type: "text",

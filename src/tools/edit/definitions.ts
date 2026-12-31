@@ -192,4 +192,61 @@ export const EDIT_TOOL_DEFINITIONS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "resolve_conflicts",
+      description:
+        'Resolve Git merge conflict hunks in a text file by hunk index (matching inspect_git action "conflicts"). Supports standard 2-way and diff3 conflict markers. Every hunk must be resolved via resolutions and/or default_choice, and the resulting file is validated to contain no remaining conflict markers before writing atomically. Note: writes the resolved file to disk without staging it—run git_write (action: "stage") afterward to mark it resolved in Git (for binary, delete/modify, or submodule conflicts, use git_write action "resolve_conflict").',
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Path to the conflicted file.",
+          },
+          resolutions: {
+            type: "array",
+            minItems: 1,
+            maxItems: 200,
+            description: "Per-hunk conflict resolutions.",
+            items: {
+              type: "object",
+              properties: {
+                index: {
+                  type: "integer",
+                  minimum: 1,
+                  description: "1-based conflict hunk index.",
+                },
+                choice: {
+                  type: "string",
+                  enum: ["ours", "theirs", "both", "custom"],
+                  description: 'Resolution strategy: "ours", "theirs", "both", or "custom".',
+                },
+                content: {
+                  type: "string",
+                  description: 'Replacement text when choice is "custom" (use "" to delete the hunk).',
+                },
+              },
+              required: ["index", "choice"],
+              additionalProperties: false,
+            },
+          },
+          default_choice: {
+            type: "string",
+            enum: ["ours", "theirs", "both"],
+            description:
+              "Optional default strategy applied to any conflict hunk not listed in resolutions.",
+          },
+          fingerprint: {
+            type: "string",
+            description:
+              'Optional file fingerprint returned by inspect_git (action: "conflicts"). When supplied, refuses to write if the file changed since inspection.',
+          },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+  },
 ];

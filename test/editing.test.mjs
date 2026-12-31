@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { buildSystemPrompt, formatShellEnvironmentNote } from "../dist/prompt.js";
+import { buildSystemPrompt, formatNodeSnippetWindowsNote, formatShellEnvironmentNote } from "../dist/prompt.js";
 import { toolBatchInfo } from "../dist/agent/helpers.js";
 import { HarnessCore } from "../dist/agent.js";
 import { SessionStore } from "../dist/sessionStore.js";
@@ -587,6 +587,40 @@ test("formatShellEnvironmentNote and buildSystemPrompt surface Windows PowerShel
     if (process.platform === "win32") {
       assert.match(prompt, /(?:Windows PowerShell|PowerShell 7) notes:/);
     }
+  } finally {
+    removeDir(root);
+  }
+});
+
+test("formatNodeSnippetWindowsNote and buildSystemPrompt surface Windows-only Node snippet guidance", async () => {
+  const winNodeNote = formatNodeSnippetWindowsNote("win32", ["node", "powershell"]);
+  assert.ok(winNodeNote);
+  assert.match(winNodeNote, /Windows Node snippet notes:/);
+  assert.match(winNodeNote, /path\.join\(\) from separate segments/);
+  assert.match(winNodeNote, /escaped backslashes in string literals/);
+  assert.match(winNodeNote, /spawn\/execFile/);
+  assert.match(winNodeNote, /npm\.cmd/);
+  assert.match(winNodeNote, /shell metacharacters/);
+
+  assert.equal(formatNodeSnippetWindowsNote("linux", ["node"]), undefined);
+  assert.equal(formatNodeSnippetWindowsNote("darwin", ["node"]), undefined);
+  assert.equal(formatNodeSnippetWindowsNote("win32", ["powershell", "python"]), undefined);
+  assert.equal(formatNodeSnippetWindowsNote("win32", []), undefined);
+
+  const root = tempDir("prompt-node-snippet-note");
+  try {
+    const workspace = new Workspace(root);
+    const defaultPrompt = buildSystemPrompt(workspace);
+    const overridePrompt = buildSystemPrompt(workspace, { mode: "override", text: "Custom base." });
+    const disabledPrompt = buildSystemPrompt(workspace, undefined, { disabledTools: ["run_snippet"] });
+    if (process.platform === "win32") {
+      assert.match(defaultPrompt, /Windows Node snippet notes:/);
+      assert.match(overridePrompt, /Windows Node snippet notes:/);
+    } else {
+      assert.doesNotMatch(defaultPrompt, /Windows Node snippet notes:/);
+      assert.doesNotMatch(overridePrompt, /Windows Node snippet notes:/);
+    }
+    assert.doesNotMatch(disabledPrompt, /Windows Node snippet notes:/);
   } finally {
     removeDir(root);
   }

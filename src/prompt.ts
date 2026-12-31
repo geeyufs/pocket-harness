@@ -11,7 +11,7 @@ import {
   renderAmbientInstructions,
   type InstructionFile,
 } from "./instructions.js";
-import { listAvailableScriptLanguages, type ShellInfo } from "./shell.js";
+import { listAvailableScriptLanguages, type ScriptLanguage, type ShellInfo } from "./shell.js";
 import type { ClientSystemPrompt } from "./types.js";
 import { detectShell } from "./tools.js";
 import type { Workspace } from "./workspace.js";
@@ -199,6 +199,14 @@ export function formatShellEnvironmentNote(shell: ShellInfo): string | undefined
   return `Windows PowerShell notes: use PowerShell syntax (no bash heredocs, no &&/|| operators; use foreach ($x in ...) and here-strings @' ... '@). Unix utilities like grep/sed/awk are not installed by default (use cmd /c when needed). Avoid deeply nested quotes in inline commands. ${gitAndServerGuidance}`;
 }
 
+export function formatNodeSnippetWindowsNote(
+  platform: NodeJS.Platform,
+  scriptLanguages: readonly ScriptLanguage[],
+): string | undefined {
+  if (platform !== "win32" || !scriptLanguages.includes("node")) return undefined;
+  return "Windows Node snippet notes: build paths with path.join() from separate segments, and use forward slashes or escaped backslashes in string literals so backslashes are not interpreted as JS escapes; prefer spawn/execFile with an argument array for native executables, and for .cmd/.bat scripts (such as npm.cmd), launch deliberately via a Windows shell with carefully handled arguments (shell metacharacters are interpreted) or run them directly with shell.";
+}
+
 export function buildSystemPrompt(
   workspace: Workspace,
   clientPrompt?: ClientSystemPrompt,
@@ -235,6 +243,7 @@ export function buildSystemPrompt(
   );
   const disabledTools = new Set(options?.disabledTools ?? []);
   const scriptLanguages = disabledTools.has("run_snippet") ? [] : listAvailableScriptLanguages();
+  const nodeSnippetNote = formatNodeSnippetWindowsNote(process.platform, scriptLanguages);
   const skillsStarted = performance.now();
   const skills = disabledTools.has("skill")
     ? []
@@ -343,6 +352,7 @@ export function buildSystemPrompt(
           `- Prefer shell for short one-liners; use run_snippet for multi-line snippets (via content), inline Python/Node or data-processing scripts, commands with tricky quoting, cross-runtime code, or saved script files (via path) using a detected runtime (available languages: ${scriptLanguages.join(", ")}). For scripts you plan to reuse or iterate on, write a normal file and run it via path.`,
         ]
       : []),
+    ...(nodeSnippetNote === undefined ? [] : [`- ${nodeSnippetNote}`]),
     ...(fullAccess
       ? [
           `- File tools have full access outside the workspace roots (default roots: ${roots}). Paths are absolute or relative to ${workspace.cwd}.`,
@@ -371,6 +381,7 @@ export function buildSystemPrompt(
                 `One-off snippet or reusable script runner (run_snippet): ${scriptLanguages.join(", ")} (prefer shell for short one-liners; use run_snippet with content for multi-line snippets, inline Python/Node or data-processing scripts, commands with tricky quoting, or cross-runtime code, or write a normal file and pass path for reusable scripts)`,
               ]
             : []),
+          ...(nodeSnippetNote === undefined ? [] : [nodeSnippetNote]),
           `Workspace roots: ${roots}`,
           ...(fullAccess
             ? ["Access mode: full access (file tools may access paths outside workspace roots and automatic harness permission prompts are disabled; this does not override user, skill, or AGENTS.md instructions that require asking before acting)"]

@@ -167,6 +167,64 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
       const { sessionId, prompt } = context.params;
       debugLog(config, `session/prompt ${sessionId} (${prompt.length} block(s))`);
       ensureNoSessionTransition(sessionId);
+      const existingActive = activePrompts.get(sessionId);
+      if (existingActive !== undefined) {
+        const activeCfg = existingActive.session.config ?? config;
+        if (activeCfg.steerMode === false || existingActive.turnDone === undefined) {
+          throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
+            sessionId,
+          });
+        }
+        const steerContent = promptToContent(prompt, activeCfg.apiStyle);
+        const steered = core.steerSession(existingActive.session, steerContent);
+        if (!steered.accepted) {
+          if (steered.reason === "empty") {
+            throw acp.RequestError.invalidParams({ prompt }, "Prompt is empty.");
+          }
+          if (steered.reason === "unsupported_attachment") {
+            throw acp.RequestError.invalidParams({ prompt }, steered.error ?? "Unsupported attachment.");
+          }
+          throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
+            sessionId,
+          });
+        }
+        debugLog(config, `session/prompt ${sessionId} steered active turn (rewinding=${steered.rewinding})`);
+        const previousSuperseded = existingActive.supersededBySteer;
+        let resolveSuperseded!: (usage: ReturnType<typeof toPromptResponseUsage>) => void;
+        const thisSuperseded = new Promise<{ kind: "superseded"; usage?: ReturnType<typeof toPromptResponseUsage> }>((resolve) => {
+          resolveSuperseded = (usage) => resolve({ kind: "superseded", ...(usage === undefined ? {} : { usage }) });
+        });
+        let settled = false;
+        existingActive.supersededBySteer = () => {
+          if (settled) return;
+          settled = true;
+          resolveSuperseded(existingActive.takeSegmentUsage?.());
+        };
+        previousSuperseded?.();
+        const abortSteerRequest = () => {
+          if (!settled) existingActive.controller.abort();
+        };
+        if (context.signal.aborted) {
+          abortSteerRequest();
+        } else {
+          context.signal.addEventListener("abort", abortSteerRequest, { once: true });
+        }
+        try {
+          const outcome = await Promise.race([
+            existingActive.turnDone.then((result) => ({ kind: "done" as const, result })),
+            thisSuperseded,
+          ]);
+          settled = true;
+          if (outcome.kind === "superseded") {
+            return { stopReason: "end_turn" as const, ...(outcome.usage === undefined ? {} : { usage: outcome.usage }) };
+          }
+          const usage = outcome.result.usage;
+          return { stopReason: outcome.result.stopReason, ...(usage === undefined ? {} : { usage }) };
+        } finally {
+          settled = true;
+          context.signal.removeEventListener("abort", abortSteerRequest);
+        }
+      }
       if (isPromptActive(sessionId)) {
         throw new acp.RequestError(-32603, "A prompt is already running for this session.", {
           sessionId,
@@ -283,83 +341,124 @@ export function registerPromptHandlers(app: acp.AgentApp, ctx: AcpAppContext): a
         if (startingPrompts.get(sessionId) === controller) startingPrompts.delete(sessionId);
       }
       let promptActive = true;
-      let turnUsage: TokenUsage | undefined;
+      let segmentUsage: TokenUsage | undefined;
       const recordTurnUsage = (usage: TokenUsage): void => {
         if (!promptActive) return;
         if (usage.inputTokens === undefined || usage.outputTokens === undefined) return;
-        turnUsage = addTokenUsage(turnUsage, usage);
+        segmentUsage = addTokenUsage(segmentUsage, usage);
       };
-      const activePrompt: ActivePrompt = { controller, session, recordTurnUsage };
-      activePrompts.set(sessionId, activePrompt);
+      const takeSegmentUsage = (): ReturnType<typeof toPromptResponseUsage> => {
+        const snapshot = toPromptResponseUsage(segmentUsage);
+        segmentUsage = undefined;
+        return snapshot;
+      };
+      let initialSuperseded = false;
+      let resolveInitialSuperseded!: (usage: ReturnType<typeof toPromptResponseUsage>) => void;
+      const initialSupersededPromise = new Promise<{ kind: "superseded"; usage?: ReturnType<typeof toPromptResponseUsage> }>((resolve) => {
+        resolveInitialSuperseded = (usage) => resolve({ kind: "superseded", ...(usage === undefined ? {} : { usage }) });
+      });
+      const activePrompt: ActivePrompt = {
+        controller,
+        session,
+        recordTurnUsage,
+        supersededBySteer: () => {
+          if (initialSuperseded) return;
+          initialSuperseded = true;
+          context.signal.removeEventListener("abort", abortFromRequest);
+          resolveInitialSuperseded(takeSegmentUsage());
+        },
+        takeSegmentUsage,
+      };
       const localRecycleBin = matchRecycleBinCommand(content) !== null;
-      try {
-        if (!localRecycleBin) await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
-        const host = makeAcpHost(context.client, sessionId, session.config ?? config, {
-            supportsCompaction: ctx.clientSupportsCompaction,
-            supportsElicitationForm: ctx.clientSupportsElicitationForm,
-            supportsElicitationUrl: ctx.clientSupportsElicitationUrl,
-            supportsSubagents: ctx.clientSupportsSubagents,
-            supportsCursors: ctx.clientSupportsCursors,
-            supportsRewind: ctx.clientSupportsStandardRewind || ctx.clientSupportsPrivateRewind,
-            supportsEndCursorRewind: ctx.clientSupportsStandardRewind,
-            supportsMcpAttribution: mcpActiveSessions.has(sessionId),
-            supportsTokenUsage: ctx.clientSupportsTokenUsage,
-            cursorDelivery: cursorDeliveryFor(sessionId),
-            onTurnUsage: recordTurnUsage,
-            localCommand: localRecycleBin,
-          }, session);
-        host.sessionTitleChanged = (title) => notifyDuringPrompt(context.client, session, {
-          sessionUpdate: "session_info_update",
-          title,
-        });
-        activePrompt.host = host;
-        session.waitForTurnWork = true;
-        if (ctx.clientIsLegacyT3) {
-          const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");
-          session.workspace.t3AttachmentsDir = NodePath.resolve(home, "userdata", "attachments");
-        }
-        const notices = mcpNotices.get(session);
-        if (!localRecycleBin && notices !== undefined && notices.size > 0) {
-          const text = [...notices.values()].join("");
-          notices.clear();
-          await sendMcpNotice(session, context.client, text);
-        }
-        if (controller.signal.aborted) {
+      const runActiveTurn = async (): Promise<{
+        stopReason: import("../types.js").StopReason;
+        usage?: ReturnType<typeof toPromptResponseUsage>;
+      }> => {
+        try {
+          if (!localRecycleBin) await sendSuggestionsCleared(sessionId, context.client, cancelSuggestions(sessionId));
+          const host = makeAcpHost(context.client, sessionId, session.config ?? config, {
+              supportsCompaction: ctx.clientSupportsCompaction,
+              supportsElicitationForm: ctx.clientSupportsElicitationForm,
+              supportsElicitationUrl: ctx.clientSupportsElicitationUrl,
+              supportsSubagents: ctx.clientSupportsSubagents,
+              supportsCursors: ctx.clientSupportsCursors,
+              supportsRewind: ctx.clientSupportsStandardRewind || ctx.clientSupportsPrivateRewind,
+              supportsEndCursorRewind: ctx.clientSupportsStandardRewind,
+              supportsMcpAttribution: mcpActiveSessions.has(sessionId),
+              supportsTokenUsage: ctx.clientSupportsTokenUsage,
+              cursorDelivery: cursorDeliveryFor(sessionId),
+              onTurnUsage: recordTurnUsage,
+              localCommand: localRecycleBin,
+            }, session);
+          host.sessionTitleChanged = (title) => notifyDuringPrompt(context.client, session, {
+            sessionUpdate: "session_info_update",
+            title,
+          });
+          activePrompt.host = host;
+          session.waitForTurnWork = true;
+          if (ctx.clientIsLegacyT3) {
+            const home = process.env.T3CODE_HOME?.trim() || NodePath.join(homedir(), ".t3");
+            session.workspace.t3AttachmentsDir = NodePath.resolve(home, "userdata", "attachments");
+          }
+          const notices = mcpNotices.get(session);
+          if (!localRecycleBin && notices !== undefined && notices.size > 0) {
+            const text = [...notices.values()].join("");
+            notices.clear();
+            await sendMcpNotice(session, context.client, text);
+          }
+          if (controller.signal.aborted) {
+            promptActive = false;
+            const usage = takeSegmentUsage();
+            return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
+          }
+          const stopReason = await core.prompt(session, content, host, controller.signal);
+          await host.flushLiveDeltas();
           promptActive = false;
-          const usage = toPromptResponseUsage(turnUsage);
-          return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
+          if (stopReason === "end_turn" && !controller.signal.aborted && !localRecycleBin && matchRestoreGitCommand(content) === null) {
+            await core.publishEndCursor(session, host);
+            publishSuggestions(session, context.client);
+          }
+          // ACP clients may release the runtime when the prompt response arrives.
+          const titleDeadline = stopReason === "cancelled" ? AbortSignal.abort() :
+            AbortSignal.any([controller.signal, AbortSignal.timeout(TITLE_UPDATE_GRACE_MS)]);
+          if (!localRecycleBin) await core.waitForSessionTitle(session, titleDeadline);
+          const usage = takeSegmentUsage();
+          return { stopReason, ...(usage === undefined ? {} : { usage }) };
+        } catch (error) {
+          promptActive = false;
+          await core.waitForSessionTitle(session, AbortSignal.abort());
+          await activePrompt.host?.flushLiveDeltas().catch(() => {});
+          if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
+            const usage = takeSegmentUsage();
+            return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
+          }
+          throw toInternalError(error);
+        } finally {
+          promptActive = false;
+          activePrompt.host?.reportCommunicationTiming();
+          context.signal.removeEventListener("abort", abortFromRequest);
+          if (activePrompts.get(sessionId)?.controller === controller) {
+            activePrompts.delete(sessionId);
+            await applyPendingSessionChanges(session);
+          }
         }
-        const stopReason = await core.prompt(session, content, host, controller.signal);
-        await host.flushLiveDeltas();
-        promptActive = false;
-        if (stopReason === "end_turn" && !controller.signal.aborted && !localRecycleBin && matchRestoreGitCommand(content) === null) {
-          await core.publishEndCursor(session, host);
-          publishSuggestions(session, context.client);
-        }
-        // ACP clients may release the runtime when the prompt response arrives.
-        const titleDeadline = stopReason === "cancelled" ? AbortSignal.abort() :
-          AbortSignal.any([controller.signal, AbortSignal.timeout(TITLE_UPDATE_GRACE_MS)]);
-        if (!localRecycleBin) await core.waitForSessionTitle(session, titleDeadline);
-        const usage = toPromptResponseUsage(turnUsage);
-        return { stopReason, ...(usage === undefined ? {} : { usage }) };
-      } catch (error) {
-        promptActive = false;
-        await core.waitForSessionTitle(session, AbortSignal.abort());
-        await activePrompt.host?.flushLiveDeltas().catch(() => {});
-        if (controller.signal.aborted && !(error instanceof acp.RequestError)) {
-          const usage = toPromptResponseUsage(turnUsage);
-          return { stopReason: "cancelled" as const, ...(usage === undefined ? {} : { usage }) };
-        }
-        throw toInternalError(error);
-      } finally {
-        promptActive = false;
-        activePrompt.host?.reportCommunicationTiming();
-        context.signal.removeEventListener("abort", abortFromRequest);
-        if (activePrompts.get(sessionId)?.controller === controller) {
-          activePrompts.delete(sessionId);
-          await applyPendingSessionChanges(session);
-        }
+      };
+      const turnDone = runActiveTurn();
+      // Prevent unhandled rejections if Prompt #1 is superseded by a steer and turnDone later rejects.
+      void turnDone.catch(() => {});
+      activePrompt.turnDone = turnDone;
+      activePrompts.set(sessionId, activePrompt);
+      const outcome = await Promise.race([
+        turnDone.then((result) => ({ kind: "done" as const, result })),
+        initialSupersededPromise,
+      ]);
+      if (outcome.kind === "superseded") {
+        return { stopReason: "end_turn" as const, ...(outcome.usage === undefined ? {} : { usage: outcome.usage }) };
       }
+      return {
+        stopReason: outcome.result.stopReason,
+        ...(outcome.result.usage === undefined ? {} : { usage: outcome.result.usage }),
+      };
     }))
     .onNotification("session/cancel", async (context) => {
       const sessionId = context.params.sessionId;

@@ -67,6 +67,7 @@ export function registerSessionHandlers(app: acp.AgentApp, ctx: AcpAppContext): 
         },
         _meta: {
           "pocket-harness:cancelCommand": true,
+          ...(config.steerMode !== false ? { "pocket-harness:steer": true } : {}),
         },
       } as unknown as acp.AgentCapabilities;
       debugLog(config, `Performance: ACP initialize handler duration_ms=${Math.round(performance.now() - started)} process_uptime_ms=${Math.round(process.uptime() * 1000)}`);

@@ -74,6 +74,8 @@ export const ALL_CONFIG_KEYS = [
   "efficientMode",
   "operatorMode",
   "yapMode",
+  "steerMode",
+  "steerRewindStep",
   "debug",
   "sessionsLog",
 ] as const;
@@ -99,6 +101,8 @@ const BOOLEAN_KEYS = new Set<string>([
   "efficientMode",
   "operatorMode",
   "yapMode",
+  "steerMode",
+  "steerRewindStep",
   "debug",
   "sessionsLog",
 ]);
@@ -857,6 +861,8 @@ export function validateAndSanitizePatch(
   checkBoolean("efficientMode");
   checkBoolean("operatorMode");
   checkBoolean("yapMode");
+  checkBoolean("steerMode");
+  checkBoolean("steerRewindStep");
   checkBoolean("debug");
   checkBoolean("sessionsLog");
   checkBoolean("gitBackups");

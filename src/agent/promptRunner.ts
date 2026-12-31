@@ -16,11 +16,11 @@ import {
 import { effectiveRequestMaxOutputTokens, extractMaxOutputLimit, formatModelUsageLog, hasExplicitExtraBodyOutputLimit, isContextOverflowError, isCreditOutputLimitError, isExplicitContextOverflowError, isExplicitPreviousResponseIdError, isExplicitPromptCacheKeyRejectionError, isExplicitReasoningIncludeRejectionError, isExplicitTrailingSystemRejectionError, isOutputLimitError, isOutputLimitFieldRejectedError, isPreviousResponseIdError, isPromptCacheKeyRejectionError, isReasoningIncludeRejectionError, isTrailingSystemRejectionError, LlmError, sentRequestModel, streamChatCompletion, toolCallsToWire, totalPromptTokens, type LlmResult } from "../llm.js";
 import { RequestBodyLimitError } from "../llm/errors.js";
 import { writeTokenLog } from "../debugLog.js";
-import { modelSupportsImages } from "../providerProfile.js";
-import type { AgentEvent, AgentHost, PromptContent, StopReason, ToolDefinition, WireMessage } from "../types.js";
-import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish } from "./helpers.js";
+import { modelSupportsAudio, modelSupportsImages, modelSupportsPdf } from "../providerProfile.js";
+import type { AgentEvent, AgentHost, PromptContent, StopReason, ToolDefinition, WireContentPart, WireMessage } from "../types.js";
+import { attachTrailingLiveStateFallback, emitModelUsage, errorMessage, isPlainRecord, newId, stopReasonForFinish, transcriptEntry } from "./helpers.js";
 import { toolDefinitionsFingerprint } from "./contextUsage.js";
-import type { AgentSession } from "./types.js";
+import type { ActiveTurnSteerState, AgentSession, SteerSessionResult } from "./types.js";
 import { preparePromptTurn } from "./promptSetup.js";
 import type { AgentRuntime } from "./runtime.js";
 import { titleInput } from "./sessionTitles.js";
@@ -44,6 +44,165 @@ const MAX_AUTO_OUTPUT_LIMIT_RETRIES = 3;
 
 export class PromptRunner {
   constructor(private readonly rt: AgentRuntime) {}
+
+  steer(session: AgentSession, prompt: PromptContent): SteerSessionResult {
+    const cfg = this.rt.context.configForSession(session);
+    if (cfg.steerMode === false) {
+      return { accepted: false, rewinding: false, reason: "disabled" };
+    }
+    const steerState = session.activeTurnSteer;
+    if (session.deleted === true || steerState === undefined) {
+      return { accepted: false, rewinding: false, reason: "not_active" };
+    }
+    const hasContent =
+      prompt.text.trim().length > 0 ||
+      (prompt.images?.length ?? 0) > 0 ||
+      (prompt.parts?.some((part) => part.type !== "text") ?? false);
+    if (!hasContent) {
+      return { accepted: false, rewinding: false, reason: "empty" };
+    }
+    const activeRequestConfig = this.rt.context.sessionConfig(session);
+    const activeModel = sentRequestModel(activeRequestConfig);
+    if (
+      modelSupportsImages(activeRequestConfig, activeModel) === false &&
+      ((prompt.images?.length ?? 0) > 0 || prompt.parts?.some((part) => part.type === "image") === true)
+    ) {
+      return {
+        accepted: false,
+        rewinding: false,
+        reason: "unsupported_attachment",
+        error: `Model "${activeModel}" does not support image input. Remove the image or choose a model that supports images.`,
+      };
+    }
+    if (
+      modelSupportsPdf(activeRequestConfig, activeModel) === false &&
+      prompt.parts?.some(
+        (part) => part.type === "file" && part.mimeType.split(";", 1)[0]!.trim().toLowerCase() === "application/pdf",
+      ) === true
+    ) {
+      return {
+        accepted: false,
+        rewinding: false,
+        reason: "unsupported_attachment",
+        error: `Model "${activeModel}" does not support PDF input. Remove the PDF or choose a model that supports PDFs.`,
+      };
+    }
+    if (
+      modelSupportsAudio(activeRequestConfig, activeModel) === false &&
+      prompt.parts?.some((part) => part.type === "audio") === true
+    ) {
+      return {
+        accepted: false,
+        rewinding: false,
+        reason: "unsupported_attachment",
+        error: `Model "${activeModel}" does not support audio input. Remove the audio or choose a model that supports audio.`,
+      };
+    }
+    const hasPromptHooks = session.hooks?.some((hook) => hook.event === "userPromptSubmit") === true;
+    const rewindEnabled = cfg.steerRewindStep === true;
+    if (hasPromptHooks) {
+      const hookPromise = this.rt.extensions
+        .runHooks(session, "userPromptSubmit", { prompt: prompt.text }, steerState.turnSignal)
+        .catch(() => ({ denied: false, output: "" }));
+      steerState.pending.push({ prompt, hookPromise });
+      if (rewindEnabled) {
+        void hookPromise.then((outcome) => {
+          if (
+            !outcome.denied &&
+            !steerState.turnSignal.aborted &&
+            session.activeTurnSteer === steerState &&
+            steerState.modelStepController !== undefined
+          ) {
+            steerState.rewindRequested = true;
+            steerState.modelStepController.abort();
+          }
+        });
+      }
+      return { accepted: true, rewinding: false };
+    }
+    steerState.pending.push({ prompt });
+    if (rewindEnabled && steerState.modelStepController !== undefined) {
+      steerState.rewindRequested = true;
+      steerState.modelStepController.abort();
+      return { accepted: true, rewinding: true };
+    }
+    return { accepted: true, rewinding: false };
+  }
+
+  private async appendPendingSteers(
+    session: AgentSession,
+    steerState: ActiveTurnSteerState,
+    host: AgentHost,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    let applied = 0;
+    while (steerState.pending.length > 0) {
+      const entry = steerState.pending.shift()!;
+      const item = entry.prompt;
+      throwIfAborted(signal);
+      let text = item.text;
+      const hookOutcome =
+        entry.hookPromise !== undefined
+          ? await entry.hookPromise
+          : await this.rt.extensions.runHooks(
+              session,
+              "userPromptSubmit",
+              { prompt: text },
+              signal,
+            );
+      throwIfAborted(signal);
+      if (hookOutcome.denied) {
+        const notice = `Prompt blocked by hook: ${hookOutcome.reason ?? "no reason given"}`;
+        await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+        continue;
+      }
+      if (hookOutcome.output.length > 0) {
+        text = `${text}\n\nAdditional context from hooks:\n${hookOutcome.output}`;
+      }
+      const parts: WireContentPart[] | undefined =
+        item.parts !== undefined && item.parts.length > 0
+          ? [
+              ...structuredClone(item.parts),
+              ...(hookOutcome.output.length > 0
+                ? [{ type: "text" as const, text: `Additional context from hooks:\n${hookOutcome.output}` }]
+                : []),
+            ]
+          : item.images !== undefined && item.images.length > 0
+            ? [
+                ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
+                ...item.images.map((image) => ({
+                  type: "image" as const,
+                  data: image.data,
+                  mimeType: image.mimeType,
+                })),
+              ]
+            : undefined;
+      session.messages.push({
+        role: "user",
+        content: parts !== undefined ? parts : text,
+      });
+      session.transcript.push(transcriptEntry("user", text, parts));
+      applied += 1;
+    }
+    if (applied > 0) {
+      host.debug?.(`Applied ${applied} steer message(s) to session=${session.id}.`);
+    }
+    return applied > 0;
+  }
+
+  private async notifyUnprocessedSteers(
+    steerState: ActiveTurnSteerState,
+    host: AgentHost,
+  ): Promise<void> {
+    const remaining = steerState.pending.splice(0);
+    if (remaining.length === 0) return;
+    const notice = `\n\n[Turn ended before ${remaining.length} queued steer message(s) could be processed.]\n\n`;
+    try {
+      await host.emit({ type: "message_delta", messageId: newId("msg"), text: notice });
+    } catch {
+      // Ignore if client already disconnected.
+    }
+  }
 
   private resolveAutoMaxOutputTokens(
     requestConfig: HarnessConfig,
@@ -190,8 +349,24 @@ export class PromptRunner {
     host: AgentHost,
     signal: AbortSignal,
   ): Promise<StopReason> {
-    const prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
-    if (prepared.kind === "stop") return prepared.stopReason;
+    const steerState: ActiveTurnSteerState = {
+      pending: [],
+      turnSignal: signal,
+      rewindRequested: false,
+    };
+    session.activeTurnSteer = steerState;
+    let prepared: Awaited<ReturnType<typeof preparePromptTurn>>;
+    try {
+      prepared = await preparePromptTurn(this.rt, session, prompt, host, signal);
+    } catch (error) {
+      if (session.activeTurnSteer === steerState) session.activeTurnSteer = undefined;
+      throw error;
+    }
+    if (prepared.kind === "stop") {
+      if (session.activeTurnSteer === steerState) session.activeTurnSteer = undefined;
+      if (!signal.aborted) await this.notifyUnprocessedSteers(steerState, host);
+      return prepared.stopReason;
+    }
     const { sessionCfg, turnFiles, stopTimedGitBackup } = prepared;
     let firstTitle = prepared.firstTitle;
 
@@ -252,6 +427,8 @@ export class PromptRunner {
     try {
       while (true) {
         if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+          if (session.activeTurnSteer === steerState) session.activeTurnSteer = undefined;
+          await this.notifyUnprocessedSteers(steerState, host);
           const notice = `Stopped after reaching the configured max steps (${sessionCfg.maxSteps}). Send another message to continue.`;
           const noticeId = newId("msg");
           await host.emit({ type: "message_delta", messageId: noticeId, text: notice });
@@ -292,6 +469,7 @@ export class PromptRunner {
         let requestAutoCapIsModelLimit = false;
         let committedLiveState: string | undefined;
         let partialReply: { messageIndex: number; transcriptIndex: number } | undefined;
+        let stepRewoundForSteer = false;
         while (result === undefined) {
           if (payloadRetry === undefined) {
             this.rt.context.repairSessionHistory(session);
@@ -417,9 +595,20 @@ export class PromptRunner {
             }
           }
           if (payloadRetry === undefined) {
+            await this.appendPendingSteers(session, steerState, host, signal);
             payloadRetry = this.prepareProactiveImageReduction(session, requestConfig, tools, host);
             if (payloadRetry !== undefined) payloadRetryOriginalMessageCount = session.messages.length;
+          } else if (steerState.pending.length > 0) {
+            await this.appendPendingSteers(session, steerState, host, signal);
+            payloadRetry = undefined;
+            payloadRetryOriginalMessageCount = 0;
           }
+          const preStepMessagesLength = session.messages.length;
+          const preStepTranscriptLength = session.transcript.length;
+          const preStepProviderResponseState =
+            session.providerResponseState === undefined
+              ? undefined
+              : { ...session.providerResponseState };
           const requestSession = payloadRetry ?? session;
           const summaryCtx = this.rt.context.summaryContext(requestSession);
           localRequestTokens = this.rt.context.localContextTokens(requestSession, tools, summaryCtx);
@@ -530,13 +719,16 @@ export class PromptRunner {
           let streamedText = "";
           const modelStarted = performance.now();
           let firstDeltaMs: number | undefined;
+          const modelStepController = new AbortController();
+          const stepSignal = AbortSignal.any([signal, modelStepController.signal]);
+          steerState.modelStepController = modelStepController;
           if (requestConfig.sessionsLog) host.debug?.(`Performance: model started session=${session.id} step=${stepNumber + 1} model=${requestConfig.model}`);
           try {
             const completion = streamChatCompletion(
               modelCallConfig,
               modelMessages,
               tools,
-              signal,
+              stepSignal,
               async (delta) => {
                 if (delta.text.length > 0 && firstDeltaMs === undefined) firstDeltaMs = Math.round(performance.now() - modelStarted);
                 if (delta.text.length > 0) emittedOutput = true;
@@ -563,6 +755,41 @@ export class PromptRunner {
               firstTitle = undefined;
             }
             result = await completion;
+            if (steerState.modelStepController === modelStepController) {
+              steerState.modelStepController = undefined;
+            }
+            if (
+              requestConfig.steerRewindStep === true &&
+              !signal.aborted &&
+              !steerState.rewindRequested &&
+              steerState.pending.some((entry) => entry.hookPromise !== undefined)
+            ) {
+              const outcomes = await Promise.all(
+                steerState.pending.map((entry) => entry.hookPromise ?? Promise.resolve({ denied: false, output: "" })),
+              );
+              if (outcomes.some((outcome) => !outcome.denied)) {
+                steerState.rewindRequested = true;
+              }
+            }
+            if (steerState.rewindRequested && !signal.aborted) {
+              steerState.rewindRequested = false;
+              session.messages.length = preStepMessagesLength;
+              session.transcript.length = preStepTranscriptLength;
+              session.providerResponseState = preStepProviderResponseState;
+              partialReply = undefined;
+              result = undefined;
+              if (emittedOutput) {
+                await host.emit({
+                  type: "message_delta",
+                  messageId: newId("msg"),
+                  text: "\n\n[Interrupted response rolled back to apply your steer.]\n\n",
+                });
+              }
+              await this.appendPendingSteers(session, steerState, host, signal);
+              stepRewoundForSteer = true;
+              break;
+            }
+            steerState.rewindRequested = false;
             if (payloadRetry !== undefined) {
               throwIfAborted(signal);
               // Overflow recovery can shorten the history. Rebase the live reply onto the new prefix.
@@ -604,8 +831,28 @@ export class PromptRunner {
             }
             if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=completed duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"} tool_calls=${result.toolCalls.length}`);
           } catch (error) {
-            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
+            if (steerState.modelStepController === modelStepController) {
+              steerState.modelStepController = undefined;
+            }
+            if (requestConfig.sessionsLog) host.debug?.(`Performance: model finished session=${session.id} step=${stepNumber + 1} status=${signal.aborted ? "cancelled" : steerState.rewindRequested && modelStepController.signal.aborted ? "steered_rewind" : "failed"} duration_ms=${Math.round(performance.now() - modelStarted)} first_text_ms=${firstDeltaMs ?? "none"}`);
             if (signal.aborted) throw error;
+            if (steerState.rewindRequested && modelStepController.signal.aborted) {
+              steerState.rewindRequested = false;
+              session.messages.length = preStepMessagesLength;
+              session.transcript.length = preStepTranscriptLength;
+              session.providerResponseState = preStepProviderResponseState;
+              partialReply = undefined;
+              if (emittedOutput) {
+                await host.emit({
+                  type: "message_delta",
+                  messageId: newId("msg"),
+                  text: "\n\n[Interrupted response rolled back to apply your steer.]\n\n",
+                });
+              }
+              await this.appendPendingSteers(session, steerState, host, signal);
+              stepRewoundForSteer = true;
+              break;
+            }
             if (!useResponsesChain) chainFallbackWasGeneric = false;
             if (!sendAutoReasoningInclude) {
               reasoningIncludeFallbackWasGeneric = false;
@@ -998,6 +1245,9 @@ export class PromptRunner {
             requestAutoMaxOutputCap = undefined;
           }
         }
+        if (stepRewoundForSteer) {
+          continue;
+        }
         if (result === undefined) {
           break;
         }
@@ -1134,10 +1384,31 @@ export class PromptRunner {
         }
 
         if (result.toolCalls.length === 0 || incompleteToolCalls) {
+          if (!incompleteToolCalls && steerState.pending.length > 0 && !signal.aborted) {
+            if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+              if (session.activeTurnSteer === steerState) {
+                session.activeTurnSteer = undefined;
+              }
+              await this.notifyUnprocessedSteers(steerState, host);
+              stopReason = stopReasonForFinish(result.finishReason);
+              break;
+            }
+            const applied = await this.appendPendingSteers(session, steerState, host, signal);
+            if (applied) continue;
+          }
+          if (session.activeTurnSteer === steerState) {
+            session.activeTurnSteer = undefined;
+          }
+          if (!signal.aborted) await this.notifyUnprocessedSteers(steerState, host);
           stopReason = stopReasonForFinish(result.finishReason);
           break;
         }
 
+        if (sessionCfg.maxSteps !== undefined && stepNumber >= sessionCfg.maxSteps) {
+          if (session.activeTurnSteer === steerState) {
+            session.activeTurnSteer = undefined;
+          }
+        }
         await this.rt.core.persistSessionAsync(session, host, { writeSummary: false });
         const cancelled = await this.rt.promptToolBatch.executePromptToolBatch(
           session,
@@ -1196,6 +1467,9 @@ export class PromptRunner {
         if (!signal.aborted && !session.deleted) throw error;
         stopReason = "cancelled";
       } finally {
+        if (session.activeTurnSteer === steerState) {
+          session.activeTurnSteer = undefined;
+        }
         signal.removeEventListener("abort", stopTurnWork);
         this.rt.turnSubagentsBySignal.delete(signal);
         if (stopReason === "cancelled" || signal.aborted) {

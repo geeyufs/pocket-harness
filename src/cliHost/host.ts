@@ -84,6 +84,25 @@ export class CliHost implements AgentHost {
     return callerPromise;
   }
 
+  private restoreSavedIdleDraft(rl: readline.Interface): void {
+    if (this.savedIdleDraft.length === 0) return;
+    const rawDraft = this.savedIdleDraft;
+    const rawCursor = this.savedIdleCursor;
+    const draft = rawDraft.replace(/[\r\n]+/gu, "");
+    const sanitizedCursor = rawDraft.slice(0, Math.max(0, rawCursor)).replace(/[\r\n]+/gu, "").length;
+    this.savedIdleDraft = "";
+    this.savedIdleCursor = 0;
+    if (draft.length > 0) {
+      rl.write(draft);
+      const targetCursor = Math.min(sanitizedCursor, draft.length);
+      while (rl.cursor > targetCursor) {
+        const before = rl.cursor;
+        rl.write(null, { name: "left" });
+        if (rl.cursor >= before) break;
+      }
+    }
+  }
+
   async readUserPrompt(promptText: string): Promise<string> {
     while (true) {
       while (this.pendingSerializedPrompts > 0) {
@@ -101,23 +120,7 @@ export class CliHost implements AgentHost {
       });
       try {
         const questionPromise = rl.question(promptText, { signal: controller.signal });
-        if (this.savedIdleDraft.length > 0) {
-          const rawDraft = this.savedIdleDraft;
-          const rawCursor = this.savedIdleCursor;
-          const draft = rawDraft.replace(/[\r\n]+/gu, "");
-          const sanitizedCursor = rawDraft.slice(0, Math.max(0, rawCursor)).replace(/[\r\n]+/gu, "").length;
-          this.savedIdleDraft = "";
-          this.savedIdleCursor = 0;
-          if (draft.length > 0) {
-            rl.write(draft);
-            const targetCursor = Math.min(sanitizedCursor, draft.length);
-            while (rl.cursor > targetCursor) {
-              const before = rl.cursor;
-              rl.write(null, { name: "left" });
-              if (rl.cursor >= before) break;
-            }
-          }
-        }
+        this.restoreSavedIdleDraft(rl);
         return await questionPromise;
       } catch (error) {
         if (controller.signal.aborted) {
@@ -133,6 +136,52 @@ export class CliHost implements AgentHost {
         resolveDone();
       }
     }
+  }
+
+  /**
+   * Read an optional steer line while a turn is active on a TTY.
+   * Returns undefined when stopSignal aborts (turn ended) or readline closes.
+   */
+  async readSteerPrompt(stopSignal: AbortSignal): Promise<string | undefined> {
+    while (!stopSignal.aborted) {
+      while (this.pendingSerializedPrompts > 0) {
+        await this.promptQueue;
+        if (stopSignal.aborted) return undefined;
+      }
+      const rl = this.rl;
+      if (rl === undefined) return undefined;
+      const controller = new AbortController();
+      this.idlePromptController = controller;
+      let resolveDone!: () => void;
+      this.idlePromptDone = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      const onStop = () => {
+        const currentLine = rl.line ?? "";
+        if (currentLine.length > 0) {
+          this.savedIdleDraft = currentLine;
+          this.savedIdleCursor = rl.cursor ?? currentLine.length;
+        }
+        controller.abort();
+      };
+      stopSignal.addEventListener("abort", onStop, { once: true });
+      try {
+        const questionPromise = rl.question("", { signal: controller.signal });
+        this.restoreSavedIdleDraft(rl);
+        return await questionPromise;
+      } catch {
+        if (stopSignal.aborted) return undefined;
+        if (controller.signal.aborted) continue;
+        return undefined;
+      } finally {
+        stopSignal.removeEventListener("abort", onStop);
+        if (this.idlePromptController === controller) {
+          this.idlePromptController = undefined;
+        }
+        resolveDone();
+      }
+    }
+    return undefined;
   }
 
   constructor(

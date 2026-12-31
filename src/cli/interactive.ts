@@ -299,13 +299,20 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       `Type a prompt, or /help. Commands: /help, /clear, /config [--no-open|close], /model, /usage, /title [auto|new title], /image FILE, /images, /clear-images, /resume ID, /sessions [all|archived], /undo, /redo, /restore-git, /recycle-bin, /branch [title], /tree, /exit.\n`,
   );
 
+  let queuedNextPrompt: string | undefined;
+
   try {
     while (true) {
       let line: string;
-      try {
-        line = await host.readUserPrompt("› ");
-      } catch {
-        break;
+      if (queuedNextPrompt !== undefined) {
+        line = queuedNextPrompt;
+        queuedNextPrompt = undefined;
+      } else {
+        try {
+          line = await host.readUserPrompt("› ");
+        } catch {
+          break;
+        }
       }
       const trimmed = line.trim();
       if (trimmed.length === 0 && pendingImages.length === 0) continue;
@@ -317,7 +324,7 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
             (customCommands.length > 0
               ? `Custom commands: ${customCommands.map((command) => `/${command.name}`).join(", ")}\n`
               : "") +
-            "Permission prompts accept y/yes. Press Ctrl+C during a turn to cancel it. Question prompts accept a choice or text; leave blank to cancel.\n",
+            "Permission prompts accept y/yes. Type a message during a turn to steer it, or press Ctrl+C to cancel. Question prompts accept a choice or text; leave blank to cancel.\n",
         );
         continue;
       }
@@ -482,7 +489,39 @@ export async function runInteractive(loaded: LoadedConfig, options: CliOptions):
       try {
         const sessionCfg = session.config ?? core.config;
         host.setLogging(sessionCfg.sessionsLog, sessionCfg.dataDir);
-        const stopReason = await core.prompt(session, content, host, controller.signal);
+        const steerStopController = new AbortController();
+        const steerLoop =
+          process.stdin.isTTY === true && !localCommand && sessionCfg.steerMode !== false
+            ? (async () => {
+                while (!steerStopController.signal.aborted) {
+                  const steerLine = await host.readSteerPrompt(steerStopController.signal);
+                  if (steerLine === undefined || steerStopController.signal.aborted) break;
+                  const steerText = steerLine.trim();
+                  if (steerText.length === 0) continue;
+                  const steered = core.steerSession(session, { text: steerText });
+                  if (steered.accepted) {
+                    process.stderr.write(
+                      steered.rewinding
+                        ? "\n  [steer] Rewinding current step with your message...\n"
+                        : "\n  [steer] Queued for next step.\n",
+                    );
+                  } else if (steered.reason === "not_active") {
+                    queuedNextPrompt =
+                      queuedNextPrompt === undefined ? steerText : `${queuedNextPrompt}\n${steerText}`;
+                    process.stderr.write("\n  [steer] Turn finishing; queued as your next message.\n");
+                  } else if (steered.error !== undefined) {
+                    process.stderr.write(`\n  [steer] ${steered.error}\n`);
+                  }
+                }
+              })()
+            : undefined;
+        let stopReason: import("../types.js").StopReason;
+        try {
+          stopReason = await core.prompt(session, content, host, controller.signal);
+        } finally {
+          steerStopController.abort();
+          if (steerLoop !== undefined) await steerLoop;
+        }
         host.endTurn(localCommand ? undefined : session.tokenUsage);
         if (stopReason !== "end_turn") {
           process.stderr.write(`[stopped: ${stopReason}]\n`);

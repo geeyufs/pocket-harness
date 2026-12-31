@@ -5,7 +5,7 @@ import { type HarnessConfig } from "../config.js";
 import { warmCurrentProcessIdentity } from "../fileLock.js";
 import { McpManager } from "../mcp.js";
 import { SessionNotFoundError, SessionStore } from "../sessionStore.js";
-import type { ClientSystemPrompt, TokenUsage } from "../types.js";
+import type { ClientSystemPrompt, StopReason, TokenUsage } from "../types.js";
 import { WorkspaceError } from "../workspace.js";
 import { type AcpCursorDelivery, buildAcpUsageUpdate, debugLog, errorMessage, isRecord } from "./helpers.js";
 import { type AcpHost } from "./host.js";
@@ -17,6 +17,9 @@ export interface ActivePrompt {
   session: AgentSession;
   recordTurnUsage: (usage: TokenUsage) => void;
   host?: AcpHost;
+  turnDone?: Promise<{ stopReason: StopReason; usage?: ReturnType<typeof import("./helpers.js").toPromptResponseUsage> }>;
+  supersededBySteer?: () => void;
+  takeSegmentUsage?: () => ReturnType<typeof import("./helpers.js").toPromptResponseUsage>;
 }
 
 export function createAcpAppContext(

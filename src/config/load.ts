@@ -181,6 +181,8 @@ export function loadConfig(options?: LoadConfigOptions): LoadedConfig {
     efficientMode: pickBoolean("efficientMode", raw, issues) ?? false,
     operatorMode: pickBoolean("operatorMode", raw, issues) ?? false,
     yapMode: pickBoolean("yapMode", raw, issues) ?? false,
+    steerMode: pickBoolean("steerMode", raw, issues) ?? true,
+    steerRewindStep: pickBoolean("steerRewindStep", raw, issues) ?? false,
     debug: pickBoolean("debug", raw, issues) ?? false,
     sessionsLog: pickBoolean("sessionsLog", raw, issues) ?? false,
   };
@@ -310,6 +312,8 @@ export function formatConfigForDoctor(loaded: LoadedConfig): string {
     `efficientMode:      ${config.efficientMode === true}`,
     `operatorMode:       ${config.operatorMode === true}`,
     `yapMode:            ${config.yapMode === true}`,
+    `steerMode:          ${config.steerMode !== false}`,
+    `steerRewindStep:    ${config.steerRewindStep === true}`,
     `debug:              ${config.debug}`,
     `sessionsLog:        ${config.sessionsLog}`,
     `gitBackups:         ${config.gitBackups ?? true}`,

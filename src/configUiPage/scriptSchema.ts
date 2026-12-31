@@ -62,6 +62,23 @@ export const CONFIG_UI_SCRIPT_SCHEMA = `  const ADVANCED_AUTH_FIELDS = [
       defaultVal: false,
       help: "Add a narration instruction to the system prompt (after Efficient Mode and Operator Mode when enabled) so the agent posts a brief 1-2 sentence progress update after reasoning and before calling tools. Can also be toggled per session with /yap-mode.",
     },
+    {
+      key: "steerMode",
+      label: "Steer Mode",
+      type: "boolean",
+      defaultVal: true,
+      rerenderOnChange: true,
+      help: "Allow sending follow-up steering messages while a turn is running. By default, steers are folded in at the next step while keeping running tools and subagents alive.",
+    },
+    {
+      key: "steerRewindStep",
+      label: "Rewind Current Step on Steer",
+      type: "boolean",
+      defaultVal: false,
+      parentBooleanKey: "steerMode",
+      parentDefaultVal: true,
+      help: "When steering during a thinking or reply step (before tools run), stop the in-progress answer, rewind the model's memory to right before that step started, and respond fresh to your steer.",
+    },
   ];
 
   const SESSION_TITLE_SETTINGS = {

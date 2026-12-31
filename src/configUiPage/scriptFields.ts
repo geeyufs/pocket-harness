@@ -57,6 +57,20 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
 
     if (field.type === "boolean") {
       wrap.classList.add("boolean-field");
+      let parentDisabled = false;
+      if (field.parentBooleanKey) {
+        wrap.classList.add("field-suboption");
+        const pDraft = draft[field.parentBooleanKey];
+        const pFallback = pDraft === undefined ? getInheritedFallback(field.parentBooleanKey) : undefined;
+        const parentChecked =
+          typeof pDraft === "boolean"
+            ? pDraft
+            : typeof pFallback === "boolean"
+              ? pFallback
+              : Boolean(field.parentDefaultVal);
+        parentDisabled = !parentChecked;
+        if (parentDisabled) wrap.classList.add("disabled");
+      }
       const sw = document.createElement("label");
       sw.className = "switch";
       const input = document.createElement("input");
@@ -69,9 +83,11 @@ export const CONFIG_UI_SCRIPT_FIELDS = `  function renderField(field) {
             ? effectiveFallback
             : Boolean(field.defaultVal);
       input.checked = checked;
+      input.disabled = parentDisabled;
       input.addEventListener("change", () => {
         draft[field.key] = input.checked;
         setDirty(true);
+        if (field.rerenderOnChange) renderSections();
       });
       const slider = document.createElement("span");
       slider.className = "switch-slider";

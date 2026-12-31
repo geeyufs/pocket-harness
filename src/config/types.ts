@@ -200,6 +200,8 @@ export interface HarnessConfig {
   efficientMode?: boolean;
   operatorMode?: boolean;
   yapMode?: boolean;
+  steerMode?: boolean;
+  steerRewindStep?: boolean;
   debug: boolean;
   sessionsLog: boolean;
   sessionId?: string;

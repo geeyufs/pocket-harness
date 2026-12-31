@@ -7,7 +7,7 @@ import { RequestBodyLimitError } from "../llm/errors.js";
 import type { CacheUsage, PersistedSubagentState, SessionSummary, StoredCursor, TranscriptEntry } from "../sessionStore.js";
 import type { PendingGitPreview, ShellJobManager } from "../tools.js";
 import { TurnFileRecorder } from "../turnFiles.js";
-import type { ClientSystemPrompt, McpToolBinding, PlanItem, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
+import type { ClientSystemPrompt, McpToolBinding, PlanItem, PromptContent, StopReason, TokenUsage, ToolDescriptor, WireContentPart, WireImage, WireMessage } from "../types.js";
 import { Workspace } from "../workspace.js";
 
 export class HarnessError extends Error {
@@ -172,6 +172,25 @@ export function isCompactionSizeFailure(error: unknown): boolean {
     isContextOverflowError(error) || isOutputLimitError(error);
 }
 
+export interface PendingSteerEntry {
+  prompt: PromptContent;
+  hookPromise?: Promise<HookOutcome>;
+}
+
+export interface ActiveTurnSteerState {
+  pending: PendingSteerEntry[];
+  turnSignal: AbortSignal;
+  modelStepController?: AbortController;
+  rewindRequested: boolean;
+}
+
+export interface SteerSessionResult {
+  accepted: boolean;
+  rewinding: boolean;
+  reason?: "disabled" | "not_active" | "empty" | "unsupported_attachment";
+  error?: string;
+}
+
 export interface AgentSession {
   id: string;
   cwd: string;
@@ -273,6 +292,7 @@ export interface AgentSession {
   lastCacheUsage?: CacheUsage;
   tokenUsage?: TokenUsage;
   activePrompts?: number;
+  activeTurnSteer?: ActiveTurnSteerState;
   pendingTokenUsagePersist?: boolean;
   isBackgroundSubagent?: boolean;
   config?: HarnessConfig;

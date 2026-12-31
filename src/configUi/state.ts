@@ -261,6 +261,8 @@ export function buildTestConfig(draft: Record<string, unknown>): { config?: Harn
     efficientMode: typeof sanitized.efficientMode === "boolean" ? sanitized.efficientMode : false,
     operatorMode: typeof sanitized.operatorMode === "boolean" ? sanitized.operatorMode : false,
     yapMode: typeof sanitized.yapMode === "boolean" ? sanitized.yapMode : false,
+    steerMode: typeof sanitized.steerMode === "boolean" ? sanitized.steerMode : true,
+    steerRewindStep: typeof sanitized.steerRewindStep === "boolean" ? sanitized.steerRewindStep : false,
     debug: typeof sanitized.debug === "boolean" ? sanitized.debug : false,
     sessionsLog: typeof sanitized.sessionsLog === "boolean" ? sanitized.sessionsLog : false,
   };

@@ -289,6 +289,14 @@ export const CONFIG_UI_STYLES = `  :root {
     justify-content: space-between;
     gap: 16px;
   }
+  .field.field-suboption {
+    margin-left: 16px;
+    padding-left: 14px;
+    border-left: 2px solid var(--border);
+  }
+  .field.field-suboption.disabled {
+    opacity: 0.55;
+  }
   .field-head {
     display: flex;
     flex-direction: column;

@@ -324,7 +324,7 @@ export const RUNTIME_TOOL_DEFINITIONS: ToolDefinition[] = [
     function: {
       name: "subagent_cancel",
       description:
-        "Cancel a running subagent and any background work it started, waiting up to timeout_ms for it to unwind. If it is still unwinding when timeout_ms elapses, returns immediately so you can check subagent_status later.",
+        "Cancel a running subagent and any background work it started, waiting up to timeout_ms for it to unwind. Never cancel a subagent without checking its progress first with subagent_status. If it is still unwinding when timeout_ms elapses, returns immediately so you can check subagent_status later.",
       parameters: {
         type: "object",
         properties: {

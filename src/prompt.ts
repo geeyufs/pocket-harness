@@ -294,7 +294,7 @@ export function buildSystemPrompt(
       : []),
     ...(!disabledTools.has("subagent")
       ? [
-          "- Use subagent to run an isolated child session (multiple subagents can run in parallel). When waiting for a subagent, use subagent_wait (pass timeout_ms: 0 to wait with no timeout until it finishes or asks a question) or end your turn to wake up automatically — do not poll in a loop or do double work that a subagent is already handling. Issue management calls for the same subagent in separate steps. Use subagent_list and subagent_status to see each subagent's status, activity, waiting-for-reply questions, unread messages, and last message. Use subagent_send to reply to a waiting subagent, steer a running subagent live without stopping its work, or continue a finished/stopped subagent with a follow-up turn.",
+          "- Use subagent to run an isolated child session (multiple subagents can run in parallel). When waiting for a subagent, use subagent_wait (pass timeout_ms: 0 to wait with no timeout until it finishes or asks a question) or end your turn to wake up automatically — do not poll in a loop or do double work that a subagent is already handling. Issue management calls for the same subagent in separate steps. Use subagent_list and subagent_status to see each subagent's status, activity, waiting-for-reply questions, unread messages, and last message. Use subagent_send to reply to a waiting subagent, steer a running subagent live without stopping its work, or continue a finished/stopped subagent with a follow-up turn. Never cancel a subagent without checking its progress first with subagent_status.",
         ]
       : []),
     ...(options?.isSubagent === true && !disabledTools.has("message_parent")

@@ -389,7 +389,7 @@ export class CompactionManager {
             requestSupportsPdf: catalogModel?.supportsPdf,
             requestSupportsAudio: catalogModel?.supportsAudio,
             requestInputModalities: catalogModel?.inputModalities,
-            requestSupportedEfforts: catalogModel?.supportedEfforts,
+            requestSupportedEfforts: catalogModel?.reasoning === false ? [] : catalogModel?.supportedEfforts,
             maxTokens: outputLimit,
             responsesPreviousResponseId: false,
             ...(sendAutoReasoningInclude ? { includeEncryptedReasoning: true } : {}),
@@ -555,7 +555,7 @@ export class CompactionManager {
                 requestSupportsPdf: catalogModel?.supportsPdf,
                 requestSupportsAudio: catalogModel?.supportsAudio,
                 requestInputModalities: catalogModel?.inputModalities,
-                requestSupportedEfforts: catalogModel?.supportedEfforts,
+                requestSupportedEfforts: catalogModel?.reasoning === false ? [] : catalogModel?.supportedEfforts,
                 maxTokens: outputLimit,
                 sendPromptCacheKey: false,
               };

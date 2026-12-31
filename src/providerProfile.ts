@@ -1,6 +1,6 @@
 import { REASONING_EFFORTS, type ChatMaxTokensField, type HarnessConfig, type ReasoningEffort, type SavedModelMetadata } from "./config.js";
 
-type ThinkingControl = "deepseek" | "chat-effort" | "responses-effort" | "openrouter" | "together";
+type ThinkingControl = "deepseek" | "chat-effort" | "responses-effort" | "openrouter" | "together" | "commandcode";
 type ProviderConfig = Pick<HarnessConfig, "baseUrl" | "apiStyle" | "modelCatalog" | "model" | "requestSupportedEfforts">;
 const CHAT_EFFORT_PROVIDERS = new Set(["api.openai.com", "api.mistral.ai", "api.fireworks.ai", "api.cerebras.ai", "api.groq.com", "api.x.ai"]);
 
@@ -75,6 +75,7 @@ export function providerProfile(
   if (profile.thinking === undefined && efforts?.includes("off") && host !== undefined) {
     if (!responses && CHAT_EFFORT_PROVIDERS.has(host)) profile.thinking = "chat-effort";
     if (!responses && host === "api.together.xyz") profile.thinking = "together";
+    if (!responses && host === "api.commandcode.ai") profile.thinking = "commandcode";
     if (responses && (host === "api.openai.com" || host === "api.x.ai")) profile.thinking = "responses-effort";
   }
   if (responses) return profile;
@@ -184,6 +185,9 @@ export function applyThinkingOptions(
     return;
   } else if (profile.thinking === "openrouter") {
     body.reasoning = { effort: effort === "off" ? "none" : effort };
+    return;
+  } else if (profile.thinking === "commandcode" && effort === "off") {
+    body.reasoning_effort = "off";
     return;
   } else if (effort === "off" && profile.thinking !== "chat-effort" && profile.thinking !== "responses-effort") {
     return;

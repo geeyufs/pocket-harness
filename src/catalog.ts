@@ -171,6 +171,18 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     positiveInteger(limits?.output) ??
     positiveInteger(limits?.max_output_tokens) ??
     positiveInteger(topProvider?.max_completion_tokens);
+  const capabilities = isRecord(record.capabilities) ? record.capabilities : undefined;
+  const compat = isRecord(record.compat) ? record.compat : undefined;
+  const reasoning =
+    typeof record.reasoning === "boolean"
+      ? record.reasoning
+      : typeof record.supports_reasoning === "boolean"
+        ? record.supports_reasoning
+        : typeof capabilities?.reasoning === "boolean"
+          ? capabilities.reasoning
+          : typeof compat?.supportsReasoningEffort === "boolean"
+            ? compat.supportsReasoningEffort
+            : undefined;
   const supportedEfforts = parseSupportedEfforts(record);
   const architecture = isRecord(record.architecture) ? record.architecture : undefined;
   const modalities = isRecord(record.modalities) ? record.modalities : undefined;
@@ -206,6 +218,7 @@ function parseModel(entry: unknown, apiStyle: ApiStyle = "chat"): CatalogModel |
     ...(contextLength === undefined ? {} : { contextLength }),
     ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    ...(reasoning === undefined ? {} : { reasoning }),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
     ...(inputModalities === undefined || inputModalities.length === 0 ? {} : { inputModalities }),
     ...(supportsImages === undefined ? {} : { supportsImages }),
@@ -279,7 +292,7 @@ export function applyModelMetadata(
   target.supportsPdf = model?.supportsPdf;
   target.supportsAudio = model?.supportsAudio;
   target.inputModalities = model?.inputModalities;
-  target.supportedEfforts = model?.supportedEfforts;
+  target.supportedEfforts = model?.reasoning === false ? [] : model?.supportedEfforts;
   if (target.reasoningEffort !== undefined && target.reasoningEffort !== "default" &&
       !modelReasoningOptions(config, target.model, model).includes(target.reasoningEffort)) {
     target.reasoningEffort = "default";
@@ -328,6 +341,7 @@ function sanitizeCachedModel(raw: unknown): CatalogModel | undefined {
     ...(contextLength === undefined ? {} : { contextLength }),
     ...(inputLimit === undefined ? {} : { inputLimit }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    ...(typeof raw.reasoning === "boolean" ? { reasoning: raw.reasoning } : {}),
     ...(supportedEfforts === undefined ? {} : { supportedEfforts }),
     ...(inputModalities === undefined || inputModalities.length === 0 ? {} : { inputModalities }),
     ...(typeof raw.supportsImages === "boolean" ? { supportsImages: raw.supportsImages } : {}),

@@ -9,6 +9,7 @@ import type { HarnessConfig } from "../config.js";
 import { writeSessionsLog, writeTokenLog } from "../debugLog.js";
 import { formatModelUsageLog, sentRequestModel, streamChatCompletion, toTokenUsage } from "../llm.js";
 import type { McpManager, McpRoot, McpServerSpec } from "../mcp.js";
+import { providerProfile } from "../providerProfile.js";
 import type { TokenUsage } from "../types.js";
 import type { ActivePrompt } from "./appContext.js";
 import { isReasoningParamRejection, mcpServerSpecs, stripReasoningOverrides } from "./configOptions.js";
@@ -65,7 +66,7 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
       logSessionId: session.id,
       sendPromptCacheKey: false,
       model: session.model,
-      reasoningEffort: "off",
+      reasoningEffort: undefined,
       maxTokens: sessionCfg.maxTokens,
       previousResponseId: undefined,
       responsesPreviousResponseId: false,
@@ -79,6 +80,12 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
           if (controller.signal.aborted || suggestionJobs.get(session.id) !== controller || deps.sessions.get(session.id) !== session) return;
           const catalogModel = models.find((model) => model.id === session.model);
           const supportedEfforts = supportedEffortsForModel(session.model, sessionCfg, catalogModel);
+          const requestSupportedEfforts = catalogModel?.reasoning === false ? [] : catalogModel?.supportedEfforts;
+          const profile = providerProfile(
+            { ...baseRequestConfig, requestSupportedEfforts },
+            session.model,
+            supportedEfforts,
+          );
           const messages = [
             { role: "system" as const, content: "Predict up to three short, concrete next user prompts grounded in what naturally comes next in this conversation. Match the user's language and avoid generic filler. Return only a JSON array of strings. Do not answer the conversation." },
             ...history,
@@ -86,11 +93,13 @@ export function createSuggestionService(deps: SuggestionServiceDeps) {
           ];
           const primaryConfig: HarnessConfig =
             supportedEfforts === undefined || supportedEfforts.includes("off")
-              ? sessionCfg.apiStyle === "responses"
-                ? { ...baseRequestConfig, extraBody: { ...baseExtraBody, reasoning: { effort: "none" } } }
-                : { ...baseRequestConfig, extraBody: { ...baseExtraBody, reasoning_effort: "none" } }
+              ? profile.thinking !== undefined
+                ? { ...baseRequestConfig, reasoningEffort: "off", requestSupportedEfforts }
+                : sessionCfg.apiStyle === "responses"
+                  ? { ...baseRequestConfig, requestSupportedEfforts, extraBody: { ...baseExtraBody, reasoning: { effort: "none" } } }
+                  : { ...baseRequestConfig, requestSupportedEfforts, extraBody: { ...baseExtraBody, reasoning_effort: "none" } }
               : supportedEfforts.includes("low")
-                ? { ...baseRequestConfig, reasoningEffort: "low" }
+                ? { ...baseRequestConfig, reasoningEffort: "low", requestSupportedEfforts }
                 : baseRequestConfig;
           const runSuggestionRequest = async (requestConfig: HarnessConfig) => {
             const streamController = new AbortController();

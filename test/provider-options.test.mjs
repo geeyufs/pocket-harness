@@ -7,7 +7,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { HarnessCore } from "../dist/agent.js";
+import { createSuggestionService } from "../dist/acp/appServices.js";
 import { ModelCatalog, applyModelMetadata } from "../dist/catalog.js";
+import { modelReasoningEfforts, modelReasoningOptions } from "../dist/providerProfile.js";
 import { LlmError, extractMaxOutputLimit, formatModelUsageLog, isContextOverflowError, isExplicitPreviousResponseIdError, isOutputLimitError, isPreviousResponseIdError, normalizeAudioMime, normalizeMimeType, streamChatCompletion, toTokenUsage, totalPromptTokens } from "../dist/llm.js";
 import { SessionStore } from "../dist/sessionStore.js";
 import { toolCallsToWire } from "../dist/llm.js";
@@ -276,6 +278,161 @@ test("OpenRouter enables Claude caching and preserves request overrides", async 
     assert.equal(server.requests[1].body.max_completion_tokens, undefined);
     assert.equal(server.requests[2].body.cache_control, undefined);
     assert.deepEqual(server.requests[3].body.cache_control, { type: "ephemeral" });
+  } finally {
+    await server.close();
+  }
+});
+
+test("Command Code exposes Off for models that advertise it and sends literal reasoning_effort off", async (t) => {
+  const baseUrl = "https://api.commandcode.ai/provider/v1";
+  const server = await startRecordingServer((_, response) => sendChatOk(response));
+  mockProviderTransport(t, baseUrl, server);
+  try {
+    const modelCatalog = {
+      "deepseek/deepseek-v4-pro": { supportedEfforts: ["off", "low", "high", "max"] },
+      "deepseek/deepseek-v4-flash-fast": { supportedEfforts: ["low", "high", "max"] },
+      "MiniMaxAI/MiniMax-M3": { supportedEfforts: ["off"] },
+    };
+    const baseConfig = makeConfig(baseUrl, ".", { model: "deepseek/deepseek-v4-pro", modelCatalog });
+
+    assert.deepEqual(modelReasoningOptions(baseConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
+    assert.deepEqual(modelReasoningEfforts(baseConfig, "deepseek/deepseek-v4-pro"), ["off", "low", "high", "max"]);
+    assert.deepEqual(modelReasoningOptions(baseConfig, "deepseek/deepseek-v4-flash-fast"), ["low", "high", "max"]);
+    assert.deepEqual(modelReasoningOptions(baseConfig, "MiniMaxAI/MiniMax-M3"), ["off"]);
+    assert.deepEqual(
+      modelReasoningOptions({ ...baseConfig, apiStyle: "responses" }, "deepseek/deepseek-v4-pro"),
+      ["low", "high", "max"],
+    );
+    assert.deepEqual(
+      modelReasoningOptions({ ...baseConfig, baseUrl: "https://api.example.com/v1" }, "deepseek/deepseek-v4-pro"),
+      ["low", "high", "max"],
+    );
+
+    const send = (cfg) => streamChatCompletion(cfg, [{ role: "user", content: "Hi" }], [], new AbortController().signal, () => {});
+    await send({ ...baseConfig, reasoningEffort: "off" });
+    await send({ ...baseConfig, reasoningEffort: "high" });
+    await send({ ...baseConfig, reasoningEffort: undefined });
+    await send({ ...baseConfig, model: "deepseek/deepseek-v4-flash-fast", reasoningEffort: "off" });
+    await send({ ...baseConfig, model: "MiniMaxAI/MiniMax-M3", reasoningEffort: "off" });
+
+    assert.equal(server.requests[0].body.reasoning_effort, "off");
+    assert.equal(server.requests[0].body.thinking, undefined);
+    assert.equal(server.requests[0].body.reasoning, undefined);
+    assert.equal(server.requests[1].body.reasoning_effort, "high");
+    assert.equal(server.requests[2].body.reasoning_effort, undefined);
+    assert.equal(server.requests[3].body.reasoning_effort, undefined);
+    assert.equal(server.requests[4].body.reasoning_effort, "off");
+  } finally {
+    await server.close();
+  }
+});
+
+test("Command Code does not expose or send Off for live catalog models with reasoning: false", async (t) => {
+  const baseUrl = "https://api.commandcode.ai/provider/v1";
+  const dataDir = tempDir("commandcode-noreasoning");
+  const requests = [];
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (request.method === "GET" && url.pathname === "/provider/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({
+        data: [
+          { id: "non-reasoning-a", reasoning: false },
+          { id: "non-reasoning-b", supports_reasoning: false },
+          { id: "non-reasoning-c", capabilities: { reasoning: false } },
+          { id: "non-reasoning-d", compat: { supportsReasoningEffort: false } },
+        ],
+      }));
+      return;
+    }
+    const body = await readRequestBody(request);
+    requests.push(body);
+    sendChatOk(response);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const localBase = `http://127.0.0.1:${server.address().port}/provider/v1`;
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input, options) => {
+    const url = String(input);
+    return originalFetch(url.startsWith(baseUrl) ? localBase + url.slice(baseUrl.length) : input, options);
+  });
+  try {
+    const config = makeConfig(baseUrl, dataDir, { model: "non-reasoning-a", reasoningEffort: "off" });
+    const catalog = new ModelCatalog(config);
+    const models = await catalog.ensureLoaded();
+    for (const id of ["non-reasoning-a", "non-reasoning-b", "non-reasoning-c", "non-reasoning-d"]) {
+      const model = models.find((m) => m.id === id);
+      assert.equal(model?.reasoning, false);
+      assert.deepEqual(modelReasoningOptions(config, id, model), []);
+      const target = { model: id, reasoningEffort: "off" };
+      applyModelMetadata(target, config, models);
+      assert.deepEqual(target.supportedEfforts, []);
+      assert.equal(target.reasoningEffort, "default");
+      await streamChatCompletion(
+        { ...config, model: id, reasoningEffort: "off", requestSupportedEfforts: target.supportedEfforts },
+        [{ role: "user", content: "Hi" }],
+        [],
+        new AbortController().signal,
+        () => {},
+      );
+    }
+    assert.equal(requests.length, 4);
+    for (const body of requests) {
+      assert.equal(body.reasoning_effort, undefined);
+      assert.equal(body.thinking, undefined);
+      assert.equal(body.reasoning, undefined);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    removeDir(dataDir);
+  }
+});
+
+test("Command Code prompt suggestions send literal reasoning_effort off instead of none", async (t) => {
+  const baseUrl = "https://api.commandcode.ai/provider/v1";
+  const server = await startRecordingServer((_, response) => sendChatOk(response, '["Next step"]'));
+  mockProviderTransport(t, baseUrl, server);
+  try {
+    const model = "deepseek/deepseek-v4-pro";
+    const config = makeConfig(baseUrl, ".", { model, reasoningEffort: "high" });
+    const session = {
+      id: "sess-cc-suggest",
+      model,
+      config,
+      transcript: [
+        { role: "user", text: "Explain this" },
+        { role: "assistant", text: "Here is the explanation." },
+      ],
+    };
+    let resolveNotified;
+    const notified = new Promise((resolve, reject) => {
+      resolveNotified = resolve;
+      setTimeout(() => reject(new Error("Timed out waiting for prompt_suggestions_update")), 5000).unref();
+    });
+    const service = createSuggestionService({
+      config,
+      core: { recordTokenUsage() {}, async persistSessionAsync() {} },
+      sessions: new Map([[session.id, session]]),
+      activePrompts: new Map(),
+      async modelsForSession() {
+        return [{ id: model, name: model, supportedEfforts: ["off", "low", "high", "max"] }];
+      },
+      async notifyDuringPrompt() {},
+      clientSupportsPromptSuggestions: () => true,
+      clientSupportsTokenUsage: () => false,
+    });
+    const fakeClient = {
+      async notify(_method, params) {
+        if (params?.update?.sessionUpdate === "prompt_suggestions_update") resolveNotified(params.update);
+      },
+    };
+    service.publishSuggestions(session, fakeClient);
+    const update = await notified;
+    assert.deepEqual(update.suggestions.map((s) => s.prompt[0].text), ["Next step"]);
+    assert.equal(server.requests.length, 1);
+    assert.equal(server.requests[0].body.reasoning_effort, "off");
+    assert.equal(server.requests[0].body.thinking, undefined);
+    assert.equal(server.requests[0].body.reasoning, undefined);
   } finally {
     await server.close();
   }
